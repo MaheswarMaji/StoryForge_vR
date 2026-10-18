@@ -7,6 +7,32 @@ to free open-source models (Kokoro TTS, gTTS) and finally the always-free local 
 """
 import asyncio
 import os
+
+# ─── espeak-ng shim ────────────────────────────────────────────────────────
+# espeakng-loader 0.2.4 bundles a libespeak-ng.so built against glibc 2.29+,
+# which cannot dlopen on this host (glibc 2.28). The *package* must remain
+# importable because kokoro/misaki import it at module load time — so we keep
+# it installed but override its path resolution to point at the system
+# library before anything else imports misaki/phonemizer.
+try:
+    import espeakng_loader as _espeakng_loader
+    _SYSTEM_ESPEAK_LIB  = "/lib64/libespeak-ng.so.1"
+    _SYSTEM_ESPEAK_DATA = "/usr/share/espeak-ng-data"
+    _espeakng_loader.get_library_path = lambda: _SYSTEM_ESPEAK_LIB
+    _espeakng_loader.get_data_path    = lambda: _SYSTEM_ESPEAK_DATA
+    for _attr in ("get_library_path", "library_path", "get_espeak_library_path"):
+        if hasattr(_espeakng_loader, _attr):
+            setattr(_espeakng_loader, _attr, lambda: _SYSTEM_ESPEAK_LIB)
+    for _attr in ("get_data_path", "data_path"):
+        if hasattr(_espeakng_loader, _attr):
+            setattr(_espeakng_loader, _attr, lambda: _SYSTEM_ESPEAK_DATA)
+    os.environ.setdefault("PHONEMIZER_ESPEAK_LIBRARY", _SYSTEM_ESPEAK_LIB)
+    os.environ.setdefault("PHONEMIZER_ESPEAK_PATH", _SYSTEM_ESPEAK_DATA)
+except ImportError:
+    os.environ.setdefault("PHONEMIZER_ESPEAK_LIBRARY", "/lib64/libespeak-ng.so.1")
+    os.environ.setdefault("PHONEMIZER_ESPEAK_PATH", "/usr/share/espeak-ng-data")
+
+
 import time
 from pathlib import Path
 
@@ -84,6 +110,32 @@ XTTS_LANGS = {"hi", "en"}
 _xtts_model = None
 _pipes = {}
 
+# kokoro's KPipeline objects (_pipes, keyed by language) and the single global
+# _xtts_model are each ONE shared model instance reused across every call.
+# Raising SEGMENT_CONCURRENCY made multiple segments call synthesize_voice()
+# at the same time, each dispatched to its own OS thread via asyncio.to_thread —
+# so several threads now drive the SAME shared model object concurrently.
+# Neither model was built for concurrent multi-thread inference (mutable
+# internal buffers/generators), so this raced and threw exceptions, which is
+# why kokoro AND xtts both got benched together right after that change.
+# Mirrors the existing pattern for other shared, non-parallel-safe CPU
+# resources in this codebase (see _ollama_semaphore in services/llm.py):
+# serialize actual model inference to 1-at-a-time instead of trying to make
+# the models thread-safe. Voice/image concurrency across segments is
+# untouched — this only serializes the local-TTS inference step itself.
+#
+# IMPORTANT: a lock with no timeout just relocates the original hang — instead
+# of one segment's thread getting stuck, ONE stuck call now holds the lock and
+# freezes every other segment's voice generation behind it too (this is what
+# produced the "stuck after segment 4" repeat: the fix above serialized kokoro/
+# xtts, but a stall inside the locked section had nothing bounding it). Every
+# acquisition below is paired with asyncio.wait_for so a stall inside the lock
+# can never wedge the whole render again — it surfaces as a normal provider
+# failure and the lock is released (`async with` releases on the TimeoutError
+# too), even though the leaked background thread keeps running.
+_LOCAL_TTS_LOCK = asyncio.Lock()
+LOCAL_TTS_TIMEOUT = float(os.environ.get("LOCAL_TTS_TIMEOUT_SECONDS", "120"))
+
 
 HUMANIZE_PROVIDERS = {"kokoro", "xtts", "gtts", "openai"}
 
@@ -157,13 +209,25 @@ async def _kokoro(text: str, voice: str, out_path: Path) -> float:
 
     def run():
         from kokoro import KPipeline
+        # KPipeline wants a SINGLE-LETTER code ('a'=American English, 'h'=Hindi),
+        # NOT the two-letter ISO. Passing 'hi'/'en' raises inside KPipeline, which
+        # was why kokoro failed immediately on every segment.
         lang = "hi" if voice.startswith(("h", "hm_", "hf_")) else "en"
+        code = {"hi": "h", "en": "a"}[lang]
         if lang not in _pipes:
-            _pipes[lang] = KPipeline(lang_code=lang)
+            _pipes[lang] = KPipeline(lang_code=code, repo_id="hexgrad/Kokoro-82M")
         audio = [out for _, _, out in _pipes[lang](text[:900], voice=voice)]
+        if not audio:
+            raise RuntimeError("kokoro returned no audio")
         sf.write(str(out_path), np.concatenate(audio), 24000)
 
-    await asyncio.to_thread(run)
+    # Serialize: _pipes[lang] is one shared KPipeline reused by every caller.
+    # wait_for bounds it — see LOCAL_TTS_TIMEOUT note above _LOCAL_TTS_LOCK.
+    async with _LOCAL_TTS_LOCK:
+        try:
+            await asyncio.wait_for(asyncio.to_thread(run), timeout=LOCAL_TTS_TIMEOUT)
+        except asyncio.TimeoutError:
+            raise RuntimeError(f"kokoro: no result after {LOCAL_TTS_TIMEOUT:.0f}s (stalled, not a normal failure)")
     from services.media import ffprobe_duration
     return ffprobe_duration(out_path)
 
@@ -185,7 +249,15 @@ async def _xtts(text: str, lang: str, out_path: Path) -> float:
         _xtts_model.tts_to_file(text=" ".join(str(text).split())[:800], language=lang,
                                 speaker=speaker, file_path=str(out_path))
 
-    await asyncio.to_thread(run)
+    # Serialize: _xtts_model is one shared Coqui TTS model reused by every caller,
+    # including the lazy-init itself (two threads racing into the `if _xtts_model
+    # is None` branch would each start loading the ~1.8GB model at once).
+    # wait_for bounds it — see LOCAL_TTS_TIMEOUT note above _LOCAL_TTS_LOCK.
+    async with _LOCAL_TTS_LOCK:
+        try:
+            await asyncio.wait_for(asyncio.to_thread(run), timeout=LOCAL_TTS_TIMEOUT)
+        except asyncio.TimeoutError:
+            raise RuntimeError(f"xtts: no result after {LOCAL_TTS_TIMEOUT:.0f}s (stalled, not a normal failure)")
     from services.media import ffprobe_duration
     return ffprobe_duration(out_path)
 

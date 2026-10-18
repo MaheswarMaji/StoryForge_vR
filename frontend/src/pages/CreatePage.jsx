@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
+import { reservedNote, toastApiError, walletChanged } from "@/lib/wallet";
 import {
   ArrowDown, ArrowUp, Clapperboard, Film, Images, LayoutGrid, Loader2,
   Music, Plus, Sparkles, Upload, Wand2, X,
 } from "lucide-react";
-import { api } from "@/lib/api";
+import { api, useChannels } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -13,28 +14,35 @@ import { toast } from "sonner";
 
 const fmtSize = (b) => (b > 1e6 ? `${(b / 1e6).toFixed(1)} MB` : `${Math.round((b || 0) / 1e3)} KB`);
 
-function TypeGrid({ types, vtype, setVtype }) {
+function ChannelGrid({ channels, selectedKey, setSelectedKey }) {
   return (
     <div>
-      <label className="mb-2 block text-xs font-semibold uppercase tracking-wider text-slate-400">Video type — sets voice, music &amp; captions automatically</label>
+      <label className="mb-2 block text-xs font-semibold uppercase tracking-wider text-slate-400">Channel — sets voice, music &amp; captions automatically</label>
       <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
-        {(types || []).map((t) => (
+        {(channels || []).map((c) => (
           <button
-            key={t.key}
-            data-testid={`video-type-${t.key}`}
-            onClick={() => setVtype(t.key)}
-            className={`rounded-xl border p-3.5 text-left transition-colors ${vtype === t.key ? "border-amber-500/60 bg-amber-500/10" : "border-white/10 bg-black/30 hover:border-amber-500/30"}`}
+            key={c.id}
+            data-testid={`channel-pick-${c.key}`}
+            onClick={() => setSelectedKey(c.key)}
+            className={`rounded-xl border p-3.5 text-left transition-colors ${selectedKey === c.key ? "border-amber-500/60 bg-amber-500/10" : "border-white/10 bg-black/30 hover:border-amber-500/30"}`}
           >
-            <div className={`text-xs font-bold ${vtype === t.key ? "text-amber-300" : "text-slate-200"}`}>{t.name}</div>
-            <div className="mt-1 text-[10px] leading-relaxed text-slate-500">{t.audience} · {t.language.toUpperCase()} · {t.music_mood} music</div>
+            <div className={`text-xs font-bold ${selectedKey === c.key ? "text-amber-300" : "text-slate-200"}`}>{c.name}</div>
+            <div className="mt-1 text-[10px] leading-relaxed text-slate-500">
+              {(c.language || "hi").toUpperCase()} · {c.music_mood} music
+            </div>
           </button>
         ))}
+        {!(channels || []).length && (
+          <div className="col-span-full rounded-xl border border-dashed border-white/10 p-6 text-center text-xs text-slate-500">
+            Loading channels…
+          </div>
+        )}
       </div>
     </div>
   );
 }
 
-function ScriptCreator({ title, types, vtype, setVtype, busy, setBusy }) {
+function ScriptCreator({ title, channels, channelKey, setChannelKey, busy, setBusy }) {
   const [source, setSource] = useState("");
   const [mode, setMode] = useState("storyboard");
   const [length, setLength] = useState(90);
@@ -48,7 +56,7 @@ function ScriptCreator({ title, types, vtype, setVtype, busy, setBusy }) {
     setBusy(true);
     try {
       const { data } = await api.post("/stories/create", {
-        title, source_text: source, video_type: vtype, length_seconds: length, mode,
+        title, source_text: source, channel_key: channelKey, length_seconds: length, mode,
       });
       toast.success(data.imported
         ? `${data.imported_segments} supplied scenes loaded exactly — no dialogue or visual regeneration`
@@ -70,7 +78,7 @@ function ScriptCreator({ title, types, vtype, setVtype, busy, setBusy }) {
           className="border-white/10 bg-black/30 text-sm leading-relaxed text-slate-200" />
       </div>
 
-      <TypeGrid types={types} vtype={vtype} setVtype={setVtype} />
+      <ChannelGrid channels={channels} selectedKey={channelKey} setSelectedKey={setChannelKey} />
 
       <div className="grid gap-5 sm:grid-cols-2">
         <div>
@@ -116,7 +124,7 @@ function ScriptCreator({ title, types, vtype, setVtype, busy, setBusy }) {
   );
 }
 
-function ScriptSegmenter({ title, types, vtype, setVtype, busy, setBusy }) {
+function ScriptSegmenter({ title, channels, channelKey, setChannelKey, busy, setBusy }) {
   const [source, setSource] = useState("");
   const [mode, setMode] = useState("storyboard");
   const [length, setLength] = useState(90);
@@ -130,7 +138,7 @@ function ScriptSegmenter({ title, types, vtype, setVtype, busy, setBusy }) {
     setBusy(true);
     try {
       const { data } = await api.post("/stories/create", {
-        title, source_text: source, video_type: vtype, length_seconds: length, mode,
+        title, source_text: source, channel_key: channelKey, length_seconds: length, mode,
         create_mode: "segment",
       });
       toast.success("Segmenting your script on the local CPU model — character sheet, cast, narration & visuals are being built");
@@ -154,7 +162,7 @@ function ScriptSegmenter({ title, types, vtype, setVtype, busy, setBusy }) {
         </p>
       </div>
 
-      <TypeGrid types={types} vtype={vtype} setVtype={setVtype} />
+      <ChannelGrid channels={channels} selectedKey={channelKey} setSelectedKey={setChannelKey} />
 
       <div className="grid gap-5 sm:grid-cols-2">
         <div>
@@ -197,7 +205,7 @@ function ScriptSegmenter({ title, types, vtype, setVtype, busy, setBusy }) {
   );
 }
 
-function MediaStitcher({ title, types, vtype, setVtype, busy, setBusy }) {
+function MediaStitcher({ title, channels, channelKey, setChannelKey, busy, setBusy }) {
   const [items, setItems] = useState([]);
   const [uploading, setUploading] = useState(false);
   const [music, setMusic] = useState(true);
@@ -241,13 +249,14 @@ function MediaStitcher({ title, types, vtype, setVtype, busy, setBusy }) {
     setBusy(true);
     try {
       const { data } = await api.post("/stitch", {
-        title, video_type: vtype, music, endcard, beat_sync: beatSync,
+        title, channel_key: channelKey, music, endcard, beat_sync: beatSync,
         items: items.map((i) => ({ media_id: i.media_id, narration: i.narration, duration: i.dur })),
       });
-      toast.success("Stitching queued — your clips, images, narration and music are being assembled");
+      walletChanged();
+      toast.success(`Stitching queued — your clips, images, narration and music are being assembled${reservedNote(data)}`);
       navigate(`/stories/${data.story_id}`);
     } catch (e) {
-      toast.error(e?.response?.data?.detail || "Stitch failed");
+      toastApiError(e, "Stitch failed");
     } finally {
       setBusy(false);
     }
@@ -313,7 +322,7 @@ function MediaStitcher({ title, types, vtype, setVtype, busy, setBusy }) {
         </div>
       )}
 
-      <TypeGrid types={types} vtype={vtype} setVtype={setVtype} />
+      <ChannelGrid channels={channels} selectedKey={channelKey} setSelectedKey={setChannelKey} />
 
       <div className="grid gap-4 sm:grid-cols-2">
         <div className="flex items-center gap-3 rounded-xl border border-white/10 bg-black/30 px-4 py-2.5">
@@ -342,17 +351,20 @@ function MediaStitcher({ title, types, vtype, setVtype, busy, setBusy }) {
 }
 
 export default function CreatePage() {
-  const [types, setTypes] = useState([]);
+  const { channels } = useChannels();
   const [title, setTitle] = useState("");
-  const [vtype, setVtype] = useState("mythology_moral");
+  const [channelKey, setChannelKey] = useState("");
   const [tab, setTab] = useState("ai");
   const [busy, setBusy] = useState(false);
 
+  // Pick a default channel once channels load. Prefer the vt-mythology_moral
+  // the server always seeds, else the first channel returned.
   useEffect(() => {
-    let live = true;
-    api.get("/video-types").then((r) => { if (live) setTypes(r.data); }).catch(() => {});
-    return () => { live = false; };
-  }, []);
+    if (channelKey) return;
+    if (!channels?.length) return;
+    const preferred = channels.find((c) => c.key === "vt-mythology_moral") || channels[0];
+    setChannelKey(preferred.key);
+  }, [channels, channelKey]);
 
   return (
     <div className="mx-auto max-w-5xl space-y-8 pb-16">
@@ -384,9 +396,9 @@ export default function CreatePage() {
           <Input data-testid="create-title-input" value={title} onChange={(e) => setTitle(e.target.value)} placeholder="e.g. The Boy Who Shared His Last Roti" className="border-white/10 bg-black/30 text-slate-200" />
         </div>
 
-        {tab === "ai" && <ScriptCreator title={title} types={types} vtype={vtype} setVtype={setVtype} busy={busy} setBusy={setBusy} />}
-        {tab === "segment" && <ScriptSegmenter title={title} types={types} vtype={vtype} setVtype={setVtype} busy={busy} setBusy={setBusy} />}
-        {tab === "media" && <MediaStitcher title={title} types={types} vtype={vtype} setVtype={setVtype} busy={busy} setBusy={setBusy} />}
+        {tab === "ai" && <ScriptCreator title={title} channels={channels} channelKey={channelKey} setChannelKey={setChannelKey} busy={busy} setBusy={setBusy} />}
+        {tab === "segment" && <ScriptSegmenter title={title} channels={channels} channelKey={channelKey} setChannelKey={setChannelKey} busy={busy} setBusy={setBusy} />}
+        {tab === "media" && <MediaStitcher title={title} channels={channels} channelKey={channelKey} setChannelKey={setChannelKey} busy={busy} setBusy={setBusy} />}
       </div>
     </div>
   );

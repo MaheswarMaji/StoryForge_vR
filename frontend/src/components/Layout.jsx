@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { LayoutDashboard, UploadCloud, BookOpen, Video, Sliders, Flame, Activity, DollarSign, Newspaper, Radio, Plug, LogOut, Users, Clapperboard } from "lucide-react";
+import { LayoutDashboard, UploadCloud, BookOpen, Video, Sliders, Flame, Activity, DollarSign, Newspaper, Radio, Plug, LogOut, Users, Clapperboard, Wallet, Coins } from "lucide-react";
 import { NavLink, Outlet, useNavigate, Link } from "react-router-dom";
 import { api, useChannels, usePoll } from "@/lib/api";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -13,6 +13,7 @@ const NAV = [
   { to: "/social", label: "Engagement Agent", icon: Radio, id: "nav-social-link" },
   { to: "/channels", label: "Channels", icon: Sliders, id: "nav-channels-link" },
   { to: "/settings", label: "Integrations", icon: Plug, id: "nav-integrations-link" },
+  { to: "/wallet", label: "Wallet & Tokens", icon: Wallet, id: "nav-wallet-link" },
 ];
 
 export default function Layout() {  const { channels, selected, setSelected } = useChannels();
@@ -22,7 +23,12 @@ export default function Layout() {  const { channels, selected, setSelected } = 
   const queue = dash?.queue || {};
 
   useEffect(() => {
-    api.get("/auth/me").then((r) => setUser(r.data)).catch(() => {});
+    // Re-read the balance after recharges/redeems and periodically while renders settle.
+    const loadMe = () => api.get("/auth/me").then((r) => setUser(r.data)).catch(() => {});
+    loadMe();
+    window.addEventListener("wallet:changed", loadMe);
+    const timer = setInterval(loadMe, 30000);
+    return () => { window.removeEventListener("wallet:changed", loadMe); clearInterval(timer); };
   }, []);
 
   const logout = async () => {
@@ -105,6 +111,18 @@ export default function Layout() {  const { channels, selected, setSelected } = 
           </Select>
 
           <div className="flex items-center gap-3">
+            {user && (
+              <Link
+                data-testid="header-balance"
+                to="/wallet"
+                title="Wallet & Tokens"
+                className="flex shrink-0 items-center gap-2 rounded-full border border-amber-500/25 bg-[#12141F] px-3 py-1.5 text-sm text-amber-200 transition-colors hover:border-amber-500/50 sm:px-4"
+              >
+                <Coins className="h-4 w-4 text-amber-400" />
+                <span className="font-mono2 font-semibold">{user.balance ?? 0}</span>
+                <span className="hidden text-slate-500 sm:inline">tokens</span>
+              </Link>
+            )}
             <div data-testid="api-cost-pill" className="flex shrink-0 items-center gap-2 rounded-full border border-amber-500/25 bg-amber-500/10 px-3 py-1.5 text-sm text-amber-300 sm:px-4">
               <DollarSign className="h-4 w-4" />
               <span className="font-mono2">{(dash?.cost?.total || 0).toFixed(2)}</span>

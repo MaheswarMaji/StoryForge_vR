@@ -1,37 +1,54 @@
-"""YouTube (Data API v3, OAuth refresh token) & Instagram (Graph API) publishing + comments."""
+"""YouTube (Data API v3, OAuth refresh token) & Instagram (Graph API) publishing + comments.
+
+Channel/account credentials are PER STORYFORGE ACCOUNT (see services/social_accounts.py).
+The active account's credentials are bound to a ContextVar for each request / job,
+so every call below acts on that account's own YouTube channel / Instagram account.
+The Google OAuth app (YOUTUBE_CLIENT_ID / SECRET) is shared, app-level config.
+"""
 import os
 import time
+from contextvars import ContextVar
 from pathlib import Path
 
 import httpx
 
 IG_GRAPH_HOSTS = ("https://graph.instagram.com", "https://graph.facebook.com/v21.0")
 
-# Instagram credentials: .env fallback + runtime values persisted from the Settings page (db-backed)
-IG_STATE = {
-    "access_token": os.environ.get("INSTAGRAM_ACCESS_TOKEN", "").strip(),
-    "user_id": os.environ.get("INSTAGRAM_USER_ID", "").strip(),
-    "source": "env" if os.environ.get("INSTAGRAM_ACCESS_TOKEN", "").strip() else "",
-}
+_EMPTY = {"yt_refresh": "", "ig_token": "", "ig_user": ""}
+_active: ContextVar = ContextVar("social_creds", default=_EMPTY)
 
 
-def set_ig_creds(token: str, user_id: str, source: str = "settings"):
-    IG_STATE["access_token"] = (token or "").strip()
-    IG_STATE["user_id"] = (user_id or "").strip()
-    IG_STATE["source"] = source if IG_STATE["access_token"] else ""
+def bind(creds: dict):
+    """Bind one account's credentials to the current context. Returns a reset token."""
+    return _active.set({k: str((creds or {}).get(k) or "").strip() for k in _EMPTY})
 
 
-def get_ig_creds() -> dict:
-    return dict(IG_STATE)
+def unbind(token) -> None:
+    try:
+        _active.reset(token)
+    except Exception:
+        pass
+
+
+def _yt_refresh() -> str:
+    tok = _active.get()["yt_refresh"]
+    if not tok:
+        raise RuntimeError("YouTube channel not connected — connect it in Settings → Integrations")
+    return tok
+
+
+def _ig() -> tuple:
+    c = _active.get()
+    return c["ig_token"], c["ig_user"]
 
 
 def cred_status():
+    c = _active.get()
+    oauth_setup = all(os.environ.get(k, "").strip() for k in ("YOUTUBE_CLIENT_ID", "YOUTUBE_CLIENT_SECRET"))
     return {
-        "youtube": all(os.environ.get(k, "").strip() for k in
-                       ("YOUTUBE_CLIENT_ID", "YOUTUBE_CLIENT_SECRET", "YOUTUBE_REFRESH_TOKEN")),
-        "youtube_oauth_setup": all(os.environ.get(k, "").strip() for k in
-                                   ("YOUTUBE_CLIENT_ID", "YOUTUBE_CLIENT_SECRET")),
-        "instagram": bool(IG_STATE["access_token"] and IG_STATE["user_id"]),
+        "youtube": oauth_setup and bool(c["yt_refresh"]),
+        "youtube_oauth_setup": oauth_setup,
+        "instagram": bool(c["ig_token"] and c["ig_user"]),
     }
 
 
@@ -48,17 +65,19 @@ def ig_validate(token: str, user_id: str) -> str:
     raise RuntimeError(f"token rejected by Instagram Graph API ({last})")
 
 
-def youtube_auth_url(redirect_uri: str) -> str:
+def youtube_auth_url(redirect_uri: str, state: str = "") -> str:
     from urllib.parse import quote
     cid = os.environ["YOUTUBE_CLIENT_ID"].strip()
     return ("https://accounts.google.com/o/oauth2/v2/auth"
             f"?client_id={cid}&redirect_uri={quote(redirect_uri)}&response_type=code"
+            f"&state={quote(state)}"
             "&scope=https://www.googleapis.com/auth/youtube.force-ssl%20"
             "https://www.googleapis.com/auth/yt-analytics.readonly"
             "&access_type=offline&prompt=consent&include_granted_scopes=true")
 
 
-def youtube_exchange_code(code: str, redirect_uri: str) -> dict:
+def youtube_exchange_code(code: str, redirect_uri: str) -> str:
+    """Exchange an OAuth code for the authorising account's refresh token (returned, not stored)."""
     with httpx.Client(timeout=60) as client:
         r = client.post("https://oauth2.googleapis.com/token", data={
             "code": code, "client_id": os.environ["YOUTUBE_CLIENT_ID"].strip(),
@@ -68,17 +87,7 @@ def youtube_exchange_code(code: str, redirect_uri: str) -> dict:
         tok = r.json()
     if not tok.get("refresh_token"):
         raise RuntimeError("no refresh_token returned — revoke the app at myaccount.google.com/permissions and retry with prompt=consent")
-    _save_env_key("YOUTUBE_REFRESH_TOKEN", tok["refresh_token"])
-    os.environ["YOUTUBE_REFRESH_TOKEN"] = tok["refresh_token"]
-    return {"ok": True}
-
-
-def _save_env_key(key: str, value: str):
-    path = Path(__file__).resolve().parent.parent / ".env"
-    lines = path.read_text().splitlines() if path.exists() else []
-    lines = [l for l in lines if not l.startswith(f"{key}=")]
-    lines.append(f'{key}="{value}"')
-    path.write_text("\n".join(lines) + "\n")
+    return tok["refresh_token"]
 
 
 def _yt_client(scopes=None):
@@ -87,7 +96,7 @@ def _yt_client(scopes=None):
 
     creds = Credentials(
         token=None,
-        refresh_token=os.environ["YOUTUBE_REFRESH_TOKEN"].strip(),
+        refresh_token=_yt_refresh(),
         client_id=os.environ["YOUTUBE_CLIENT_ID"].strip(),
         client_secret=os.environ["YOUTUBE_CLIENT_SECRET"].strip(),
         token_uri="https://oauth2.googleapis.com/token",
@@ -176,7 +185,7 @@ def yt_reply(comment_id: str, text: str) -> str:
 
 # ---------- Instagram ----------
 def ig_publish(video_url: str, caption: str, thumb_url: str = None) -> dict:
-    tok, uid = IG_STATE["access_token"], IG_STATE["user_id"]
+    tok, uid = _ig()
     if not tok or not uid:
         raise RuntimeError("Instagram not connected — add credentials in Settings → Integrations")
     graph = IG_GRAPH_HOSTS[1]
@@ -203,7 +212,7 @@ def ig_publish(video_url: str, caption: str, thumb_url: str = None) -> dict:
 
 
 def ig_list_comments(max_media: int = 5):
-    tok, uid = IG_STATE["access_token"], IG_STATE["user_id"]
+    tok, uid = _ig()
     if not tok or not uid:
         raise RuntimeError("Instagram not connected")
     graph = IG_GRAPH_HOSTS[1]
@@ -220,7 +229,7 @@ def ig_list_comments(max_media: int = 5):
 
 
 def ig_reply(comment_id: str, text: str) -> str:
-    tok = IG_STATE["access_token"]
+    tok, _ = _ig()
     if not tok:
         raise RuntimeError("Instagram not connected")
     graph = IG_GRAPH_HOSTS[1]
@@ -288,7 +297,7 @@ def yt_analytics_28d(days: int = 28) -> dict:
     from google.oauth2.credentials import Credentials
 
     creds = Credentials(
-        token=None, refresh_token=os.environ["YOUTUBE_REFRESH_TOKEN"].strip(),
+        token=None, refresh_token=_yt_refresh(),
         client_id=os.environ["YOUTUBE_CLIENT_ID"].strip(),
         client_secret=os.environ["YOUTUBE_CLIENT_SECRET"].strip(),
         token_uri="https://oauth2.googleapis.com/token", scopes=[YT_ANALYTICS_SCOPE])

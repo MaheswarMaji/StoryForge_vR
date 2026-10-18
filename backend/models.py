@@ -38,6 +38,11 @@ class Channel(BaseDocument):
     tone: str = ""
     voice: str = "local:auto"
     voice_speed: float = 1.0
+    # Narration level relative to the mix. 1.0 = neutral. Applied as a volume
+    # multiplier on the voice track before the final loudness normalization,
+    # so raising it does not raise the overall output — it shifts the balance
+    # toward the voice and away from the music bed.
+    voice_volume: float = 1.0
     music_mood: str = "devotional"
     music_volume: float = 0.16
     safety_level: str = "general"
@@ -128,6 +133,7 @@ class Job(BaseDocument):
 
 class SocialComment(BaseDocument):
     platform: str = ""
+    owner_id: str = ""
     story_id: str = ""
     video_id: str = ""
     comment_id: str = ""

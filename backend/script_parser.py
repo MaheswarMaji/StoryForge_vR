@@ -23,8 +23,8 @@ import re
 
 
 SCENE_RE = re.compile(
-    r"(?im)^\s*(?:[🎬🎞️🎥]\s*)?"
-    r"(?:सीन|दृश्य|scene)\s*(\d+)"
+    r"(?im)^[\s#*_]*?(?:[🎬🎞️🎥]\s*)?"
+    r"(?:सीन|दृश्य|scene|shot)\s*(\d+)"
     r"(?:\s*\([^)]*\))?"
     r"\s*(?:[|:.\-–—]\s*)?"
     r"([^\n]*)$"
@@ -51,6 +51,15 @@ VISUAL_RE = re.compile(
 
 VIDEO_PROMPT_RE = re.compile(
     r"(?im)(?:🎥\s*)?(?:वीडियो\s*प्रॉम्प्ट|video\s*prompt)\s*:"
+)
+
+SFX_RE = re.compile(
+    r"(?im)(?:🔊\s*)?"
+    r"(?:"
+    r"(?:SFX|SOUND\s*EFFECTS?)\s*:"
+    r"|"
+    r"^[ \t#>*_]*\*{0,2}(?:SFX|SOUND\s*EFFECTS?)\*{0,2}[ \t]*$"
+    r")"
 )
 
 # Cast line examples:
@@ -173,7 +182,7 @@ def _spoken_text(body: str) -> str:
     matches = list(SPEECH_RE.finditer(body))
     for i, marker in enumerate(matches):
         end = matches[i + 1].start() if i + 1 < len(matches) else len(body)
-        for stopper in (VISUAL_RE, VIDEO_PROMPT_RE, NOTES_RE, DIALOGUE_HEADER_RE, CAST_RE):
+        for stopper in (VISUAL_RE, VIDEO_PROMPT_RE, NOTES_RE, DIALOGUE_HEADER_RE, CAST_RE, SFX_RE):
             m = stopper.search(body, marker.end(), end)
             if m and m.start() < end:
                 end = m.start()
@@ -205,13 +214,40 @@ def _prompt_text(body: str, marker) -> str:
     if not match:
         return ""
     end = len(body)
-    for stopper in (SPEECH_RE, VISUAL_RE, VIDEO_PROMPT_RE, NOTES_RE, DIALOGUE_HEADER_RE, CAST_RE):
+    for stopper in (SPEECH_RE, VISUAL_RE, VIDEO_PROMPT_RE, NOTES_RE, DIALOGUE_HEADER_RE, CAST_RE, SFX_RE):
         if stopper is marker:
             continue
         m = stopper.search(body, match.end())
         if m and m.start() < end:
             end = m.start()
     return _clean(body[match.end():end])
+
+
+def _auto_visual(body: str) -> str:
+    """If _prompt_text found nothing because the scene has no ### Visual
+    marker, take the prose between the scene header and the first
+    recognised sub-header (### NARRATION, ### SFX, ### VISUAL, etc.).
+    This handles scripts that write visual description as plain text.
+    """
+    lines = body.splitlines()
+    buf = []
+    for ln in lines:
+        stripped = ln.strip()
+        # Stop at the first markdown header that isn't the visual one
+        if stripped.startswith("#") and any(
+            w in stripped.upper() for w in
+            ("NARRATION", "NARRATOR", "VOICEOVER", "VISUAL", "SFX",
+             "SOUND", "VIDEO PROMPT", "IMAGE PROMPT", "CAST", "DIALOGUE")
+        ):
+            break
+        # Skip pure metadata lines like "### 0:09-0:14" — also handle the
+        # unicode en-dash (–) and em-dash (—) used in the source scripts.
+        if stripped.startswith("#") and any(d in stripped for d in ("-", "–", "—")):
+            continue
+        if stripped:
+            buf.append(stripped)
+    text = " ".join(buf).strip()
+    return text[:4000]
 
 
 def _extract_cast_ids(body: str):
@@ -280,7 +316,57 @@ def _title(text: str) -> str:
     return "Imported scene script"
 
 
+def count_scene_markers(text: str) -> int:
+    """Count scene/shot headers in a free-form script. Used to tell the LLM
+    segmenter how many chunks to produce, so it does not merge shots."""
+    if not text:
+        return 0
+    return len(SCENE_RE.findall(text))
+
+
+def _normalize_md_headers(text: str) -> str:
+    """Convert markdown-style scene headers (### VISUAL, ### NARRATOR, ...)
+    into the colon form the parser already understands. Only touches lines
+    that consist entirely of a header word (plus optional #/*/_ prefix and
+    optional suffix such as ', whispering'). Content lines are unchanged.
+    """
+    if not text:
+        return text
+
+    # Visual / visuals / image prompt / scene visual / विज़ुअल / इमेज प्रॉम्प्ट
+    text = re.sub(
+        r'(?im)^[ \t#>*_]*\*{0,2}'
+        r'(VISUAL|VISUALS|विज़ुअल|विजुअल|IMAGE\s*PROMPT|इमेज\s*प्रॉम्प्ट|SCENE\s+VISUAL)'
+        r'\*{0,2}[ \t]*$',
+        lambda m: f"{m.group(1)}:",
+        text)
+
+    # Video prompt / वीडियो प्रॉम्प्ट
+    text = re.sub(
+        r'(?im)^[ \t#>*_]*\*{0,2}(VIDEO\s*PROMPT|वीडियो\s*प्रॉम्प्ट)\*{0,2}[ \t]*$',
+        lambda m: f"{m.group(1)}:",
+        text)
+
+    # Narrator / narration / voiceover — allow trailing ', whispering' etc.
+    # Capture the base word only; the trailing modifier is dropped.
+    text = re.sub(
+        r'(?im)^[ \t#>*_]*\*{0,2}'
+        r'(NARRATOR|NARRATION|VOICEOVER|वॉइसओवर|वॉयसओवर|नैरेशन)'
+        r'[^\n:]*?\*{0,2}[ \t]*$',
+        lambda m: f"{m.group(1)}:",
+        text)
+
+    # SFX / sound effects — become a marker the parser can stop on
+    text = re.sub(
+        r'(?im)^[ \t#>*_]*\*{0,2}(SFX|SOUND\s*EFFECTS?)\*{0,2}[ \t]*$',
+        lambda m: "SFX:",
+        text)
+
+    return text
+
+
 def parse_scene_script(text: str):
+    text = _normalize_md_headers(text)
     matches = list(SCENE_RE.finditer(text))
     if not matches:
         return None
@@ -295,6 +381,13 @@ def parse_scene_script(text: str):
         voiceover    = _spoken_text(body)
         visual       = _prompt_text(body, VISUAL_RE)
         video_prompt = _prompt_text(body, VIDEO_PROMPT_RE) or visual
+        # AUTO_VISUAL: fallback — if no ### Visual marker, take prose between
+        # the scene header and the first sub-header (NARRATION, SFX, etc.)
+        if not visual and not video_prompt:
+            auto = _auto_visual(body)
+            if auto:
+                visual = auto
+                video_prompt = auto
 
         if not (voiceover or visual or video_prompt):
             continue
@@ -320,10 +413,10 @@ def parse_scene_script(text: str):
             "needs_visual":        not bool(visual),
             "needs_video_prompt":  not bool(video_prompt),
         }
-        # Store 'cast' key ONLY when explicitly declared so studio_local can
-        # distinguish [] (env-only) from absence (no declaration -> use _mentions()).
-        if cast_ids is not None:
-            chunk["cast"] = cast_ids
+        # build_request requires an explicit "cast" key on every chunk.
+        # Absence is rejected at image time. Empty list = environment-only,
+        # auto-filled by the pipeline pre-flight from the roster.
+        chunk["cast"] = cast_ids if cast_ids is not None else []
 
         chunks.append(chunk)
 

@@ -1,6 +1,10 @@
 import json
 
-from services.llm import ask_json, ask_json_fast, ask_json_reasoning, estimate_llm_cost, pick_creative_model
+from services.llm import (ask_json, ask_json_fast, ask_json_reasoning,
+                          estimate_llm_cost, pick_creative_model)
+from services.pipeline_guard import (normalize_metadata, normalize_qa,
+                                     normalize_script)
+
 
 # ── System prompts ────────────────────────────────────────────────────────────
 
@@ -40,6 +44,20 @@ IMPROVE_SYSTEM = (
     "zero edits over churn. You always respond with valid JSON only."
 )
 
+SEGMENT_SYSTEM = (
+    "You are a video pre-production supervisor. You take a WRITER'S EXISTING script (narration, "
+    "dialogue and stage directions) and break it into ~10-second vertical-video scenes WITHOUT "
+    "inventing new plot. You preserve the author's narration and dialogue wording faithfully, build "
+    "one character-consistency sheet, assign the visible cast per scene, and write vivid English "
+    "image/video prompts. You always respond with valid JSON only."
+)
+
+CAST_PLAN_SYSTEM = (
+    "You plan character rosters for short story videos. Given a story premise you list exactly the "
+    "characters physically present in at least one scene — nobody else. You never include the narrator "
+    "or characters who are only mentioned in dialogue. You always respond with valid JSON only."
+)
+
 
 # ── Story identification ──────────────────────────────────────────────────────
 
@@ -60,22 +78,142 @@ Return JSON: {{"stories": [ ... ]}}. If no suitable story is found return {{"sto
 
 OCR TEXT:
 {text[:22000]}"""
-    # Creative/analytical task → main model (qwen2.5:72b)
     data = await ask_json(STORY_SYSTEM, prompt, session="story-id")
     cost = estimate_llm_cost(prompt, json.dumps(data))
     stories = data.get("stories", []) if isinstance(data, dict) else []
     return stories, cost
 
 
-# ── Script writing ────────────────────────────────────────────────────────────
+# ── Cast planning (Phase 1 of script generation) ─────────────────────────────
+#
+# The pipeline splits script generation into two LLM calls:
+#   Phase 1 (plan_cast)     — decide the character roster before any chunks exist.
+#   Phase 2 (write_script)  — write scenes with the roster pinned as the ONLY
+#                             allowed cast IDs.
+# This eliminates the "unknown cast ID at image time" class of failure at the
+# source: chunks can only reference IDs the roster has already agreed on.
 
-async def write_script(story: dict, channel: dict, target_seconds: int = 90):
+async def plan_cast(story: dict, channel: dict):
+    """Return (roster, cost) — a list of {id, name, description} for every
+    character who physically appears in the story. Any seeded characters on
+    the story record are passed through so Phase 2 can use them as given."""
+    seeded = [c for c in (story.get("characters") or [])
+              if isinstance(c, dict) and c.get("name") and c.get("description")]
+
+    story_view = {k: story.get(k) for k in
+                  ("title_english", "title_hindi", "category", "setting",
+                   "conflict", "twist", "climax", "resolution", "moral",
+                   "emotional_tone", "visual_style", "target_audience")
+                  if story.get(k)}
+
+    seed_block = ""
+    if seeded:
+        seed_block = (
+            "\n\nALREADY ESTABLISHED (keep these entries exactly as given — same id, "
+            "same name, same description — and include them in your output):\n"
+            + json.dumps(seeded, ensure_ascii=False, indent=2)
+        )
+
+    prompt = f"""List every character who appears PHYSICALLY in this story.
+
+Story:
+{json.dumps(story_view, ensure_ascii=False, indent=2)}
+{seed_block}
+
+Rules:
+- Include only people visible in at least one scene.
+- Do NOT include the narrator, off-screen voices, or people merely mentioned in dialogue.
+- Include the antagonist and any supporting characters who share a scene.
+- Each "id" is a short lowercase identifier (letters, digits, underscores) unique within the list.
+- Each "description" is a dense VISUAL description: age, face, hair, clothing colors, build, accessories.
+
+Return ONLY JSON: {{"characters": [{{"id": "...", "name": "...", "description": "..."}}]}}"""
+
+    data = await ask_json(CAST_PLAN_SYSTEM, prompt, session="plan-cast", fast=True)
+    cost = estimate_llm_cost(prompt, json.dumps(data, ensure_ascii=False))
+    roster = [c for c in (data.get("characters") or [])
+              if isinstance(c, dict)
+              and isinstance(c.get("id"), str) and c["id"].strip()
+              and isinstance(c.get("name"), str) and c["name"].strip()
+              and isinstance(c.get("description"), str) and c["description"].strip()]
+    if not roster:
+        roster = seeded
+    return roster, cost
+
+
+# ── Script writing (Phase 2 of script generation) ────────────────────────────
+
+async def write_script(story: dict, channel: dict, target_seconds: int = 90,
+                       roster: list = None, reject_ids: list = None,
+                       quality_nudge: dict = None):
+    """Write the retention script. If `roster` is given, every cast ID in every
+    chunk MUST be one of the roster's ids — the prompt says so explicitly, and
+    llm._SCRIPT_SCHEMA enforces the array-of-strings shape at the sampler level.
+    `reject_ids` names IDs that a previous attempt emitted but that were not in
+    the roster; the model is told to avoid them this time."""
     target_seconds = max(30, min(240, int(target_seconds or 90)))
-    n_chunks = max(3, round(target_seconds / 10))
+    # If the source text has explicit scene headers, one chunk per scene —
+    # do not compress. Otherwise aim for the target duration.
+    if preserve_scenes and preserve_scenes >= 3:
+        n_chunks = min(preserve_scenes, 40)
+    else:
+        n_chunks = max(3, round(target_seconds / 10))
     kids = channel.get("is_kids")
-    story_view = {k: v for k, v in story.items() if k not in ("source_text", "script", "media")}
+    story_view = {k: v for k, v in story.items()
+                  if k not in ("source_text", "script", "media")}
     source = (story.get("source_text") or "").strip()
-    source_block = f"\n\nSOURCE SCRIPT/PROMPT (user-provided — follow this content faithfully):\n{source[:12000]}" if source else ""
+    source_block = (
+        f"\n\nSOURCE SCRIPT/PROMPT (user-provided — follow this content faithfully):\n{source[:12000]}"
+        if source else ""
+    )
+
+    roster = roster or []
+    roster_ids = [c.get("id") for c in roster
+                  if isinstance(c, dict) and isinstance(c.get("id"), str) and c["id"].strip()]
+    roster_block = ""
+    if roster_ids:
+        roster_block = (
+            "\n\nCHARACTER ROSTER (FIXED — every cast ID in every chunk MUST be one of these):\n"
+            + json.dumps(roster, ensure_ascii=False, indent=2)
+            + "\nAllowed cast IDs: " + ", ".join(f'"{i}"' for i in roster_ids)
+            + "\nUse these exact IDs in every chunk's \"cast\" array. Do NOT invent "
+              "new IDs. If a scene genuinely needs a character who is not listed, "
+              "add them to the top-level \"characters\" array with a matching id — "
+              "but prefer sticking to the roster."
+        )
+
+    nudge_block = ""
+    if quality_nudge:
+        lines = ["\n\nPREVIOUS ATTEMPT HAD THESE PROBLEMS — this attempt must not:"]
+        if "duplicate_voiceovers" in quality_nudge:
+            lines.append(
+                "- Voiceovers were repeated verbatim across chunks. "
+                "EVERY chunk must have a DISTINCT voiceover. Do not reuse a line. "
+                "Each chunk advances the story; if you cannot think of new text for "
+                "a chunk, DELETE that chunk rather than duplicate."
+            )
+        if "chunk_count_out_of_range" in quality_nudge:
+            actual, lo, hi = quality_nudge["chunk_count_out_of_range"]
+            lines.append(
+                f"- You produced {actual} chunks. You MUST produce between "
+                f"{lo} and {hi} chunks. Count them before responding."
+            )
+        if "missing_beats" in quality_nudge:
+            lines.append(
+                f"- These beats were missing: "
+                f"{', '.join(quality_nudge['missing_beats'])}. "
+                f"Every beat must appear at least once."
+            )
+        nudge_block = "\n".join(lines)
+
+    reject_block = ""
+    if reject_ids:
+        reject_block = (
+            "\n\nPREVIOUS ATTEMPT REJECTED. Your last output used these cast IDs that "
+            "were not in the allowed roster: " + ", ".join(f'"{i}"' for i in reject_ids) +
+            ". This attempt MUST use only the allowed IDs listed above."
+        )
+
     prompt = f"""Create a ~{target_seconds} second vertical video script for this story, for the channel "{channel.get('name')}".
 
 CHANNEL DIRECTION:
@@ -87,52 +225,77 @@ CHANNEL DIRECTION:
 {source_block}
 STORY JSON:
 {json.dumps(story_view, ensure_ascii=False, default=str)}
+{roster_block}{reject_block}{nudge_block}
 
 REQUIREMENTS:
 - EXACTLY {n_chunks} chunks of ~10 seconds each (total ≈ {target_seconds}s; may run ±15%).
 - Across the chunks, cover ALL SIX beats in order: hook (first chunk), story, twist, climax, action, lesson. Multiple chunks may share a beat (e.g. two 'story' chunks), but hook is only chunk 1 and lesson is the last chunk which must end with the CTA woven naturally.
-- Each chunk: "beat" (hook|story|twist|climax|action|lesson), "voiceover" (max 28 words, spoken word for word; chunk 1 must be an irresistible question or shocking line), "visual" (one-line scene summary), "video_prompt" (DETAILED English prompt for AI image generation: style, subject, action, setting, lighting, mood; 9:16 vertical; visuals must REVEAL information the narration does not state verbatim), "camera" (zoom_in|zoom_out|pan_left|pan_right|static), "emotion", "music_mood" (devotional|suspense|horror|moral|action|sad|happy), "cast" (list of character IDs from the character sheet who are PHYSICALLY VISIBLE in this scene — use exact IDs, empty list [] for environment-only scenes).
+- Each chunk:
+    "beat" (hook|story|twist|climax|action|lesson),
+    "voiceover" (max 28 words, spoken word for word; chunk 1 must be an irresistible question or shocking line),
+    "visual" (one-line scene summary),
+    "video_prompt" (DETAILED English prompt for AI image generation: style, subject, action, setting, lighting, mood; 9:16 vertical; visuals must REVEAL information the narration does not state verbatim),
+    "camera" (zoom_in|zoom_out|pan_left|pan_right|static),
+    "emotion",
+    "music_mood" (devotional|suspense|horror|moral|action|sad|happy),
+    "cast" (array of character IDs who are PHYSICALLY VISIBLE in this scene — use exact IDs from the roster above, or an empty array [] for environment-only scenes).
 - "character_sheet": {{"anchor": a single dense paragraph describing EVERY recurring character's exact appearance (age, face, hair, clothing colors, build, accessories) plus the global art style and color palette — this anchor will be reused verbatim for every generated image to keep characters identical across segments.}}
+- "characters": [{{"id": "<short lowercase identifier>", "name": "<display name>", "description": "<dense VISUAL description>"}}] — one entry per recurring character who appears in any chunk's "cast". If the roster above is provided, mirror it here (same ids).
 - "voice": {{"language", "tone"}}, "music": {{"instruments": [..]}}, "cta_text".
 
 Return ONLY valid JSON."""
-    # Creative writing → main model (qwen2.5:72b)
+
     data = await ask_json(SCRIPT_SYSTEM, prompt, session="script")
-    cost = estimate_llm_cost(prompt, json.dumps(data))
+    data = normalize_script(data, story)
+    cost = estimate_llm_cost(prompt, json.dumps(data, ensure_ascii=False))
     return data, cost
 
 
-# ── Segment an existing script (LLM, CPU) ──────────────────────────────────────
+# ── Segment an existing script (LLM, CPU) ─────────────────────────────────────
 
-SEGMENT_SYSTEM = (
-    "You are a video pre-production supervisor. You take a WRITER'S EXISTING script (narration, "
-    "dialogue and stage directions) and break it into ~10-second vertical-video scenes WITHOUT "
-    "inventing new plot. You preserve the author's narration and dialogue wording faithfully, build "
-    "one character-consistency sheet, assign the visible cast per scene, and write vivid English "
-    "image/video prompts. You always respond with valid JSON only."
-)
-
-
-async def segment_script(story: dict, channel: dict, target_seconds: int = 90):
-    """Turn a pasted freeform script into a character sheet + per-scene cast/narration/visuals.
-
-    Unlike write_script (which invents a story from a prompt), this preserves the author's
-    existing narration/dialogue and only STRUCTURES it. Runs on a CPU-fit Ollama model.
-    """
+async def segment_script(story: dict, channel: dict, target_seconds: int = 90,
+                        preserve_scenes: int = 0):
     target_seconds = max(30, min(240, int(target_seconds or 90)))
     n_chunks = max(3, round(target_seconds / 10))
     lang = channel.get("language", "hi")
+
+    # Hard preservation directive when the source has scene headers.
+    if preserve_scenes and preserve_scenes >= 3:
+        scene_rules = (
+            f"The source script has EXACTLY {preserve_scenes} scene headers "
+            f"(SHOT 1, SHOT 2, ... or Scene 1, Scene 2, ...). "
+            f"Produce EXACTLY {preserve_scenes} chunks, one per scene header, "
+            "in the same order as the source.\n"
+            "- DO NOT merge adjacent scenes, even if one is short.\n"
+            "- DO NOT drop a scene. If narration is sparse, still emit a chunk "
+            "with whatever voiceover and visual the source provides.\n"
+            "- DO NOT invent scenes that are not in the source.\n"
+            "- Each chunk's 'voiceover' must come from that scene's NARRATOR "
+            "or dialogue block. Do not paraphrase; copy the source wording.\n"
+            "- Each chunk's 'visual' must come from that scene's VISUAL block.\n"
+            "- If a scene has no voiceover, use an empty string — the pipeline "
+            "will fill it in later."
+        )
+    else:
+        scene_rules = (
+            f"Aim for about {n_chunks} scenes of ~10 seconds each (may run "
+            "+15%). You may merge tiny passages or split long ones."
+        )
+
     source = (story.get("source_text") or "").strip()
     if not source:
         raise ValueError("no script text to segment")
     prompt = f"""Segment the EXISTING script below into a shot list for a ~{target_seconds}s vertical video on channel "{channel.get('name')}".
 
-DO NOT invent a new story or change the plot. Preserve the author's narration/dialogue wording (translate into {lang} ONLY if it is not already in that language). Split long passages and merge tiny ones; aim for about {n_chunks} scenes of ~10 seconds each (may run ±15%).
+DO NOT invent a new story or change the plot. Preserve the author's narration/dialogue
+wording faithfully (translate into {lang} ONLY if it is not already in that language).
+
+{scene_rules}
 
 Return ONLY valid JSON:
 {{
   "title": "<short title taken from the script>",
-  "characters": [{{"name": "<name>", "description": "<dense VISUAL description: age, face, hair, clothing colors, build, accessories>", "aliases": ["<other spellings>"]}}],
+  "characters": [{{"id": "<lowercase identifier>", "name": "<name>", "description": "<dense VISUAL description: age, face, hair, clothing colors, build, accessories>"}}],
   "character_sheet": {{"anchor": "<ONE dense paragraph describing EVERY recurring character's exact appearance PLUS the global art style and color palette — reused verbatim for every generated image so characters stay identical>"}},
   "chunks": [
     {{
@@ -143,14 +306,14 @@ Return ONLY valid JSON:
       "camera": "zoom_in|zoom_out|pan_left|pan_right|static",
       "emotion": "<emotion>",
       "music_mood": "devotional|suspense|horror|moral|action|sad|happy",
-      "cast": ["<exact character name from the characters list who is PHYSICALLY VISIBLE in this scene>"]
+      "cast": ["<exact id from the characters list who is PHYSICALLY VISIBLE in this scene>"]
     }}
   ]
 }}
 
 RULES:
 - Chunk 1 beat = hook. The last chunk beat = lesson and weaves the CTA "{channel.get('cta_text', '')}" in naturally.
-- "cast" lists ONLY people physically visible in the frame (empty list [] for environment-only scenes). Use the SAME names as in "characters".
+- "cast" lists ONLY people physically visible in the frame (empty array [] for environment-only scenes). Use the SAME ids as in "characters".
 - Visual style for every prompt: {channel.get('style_prefix')}
 - Safety: {"STRICT for kids (7+): gentle, no gore or terror" if channel.get('is_kids') else "General audience 13+"}
 
@@ -158,26 +321,25 @@ SCRIPT:
 {source[:16000]}"""
     model = pick_creative_model()
     data = await ask_json(SEGMENT_SYSTEM, prompt, session="segment-script", model=model)
+    data = normalize_script(data, story)
     cost = estimate_llm_cost(prompt, json.dumps(data, ensure_ascii=False))
     if not isinstance(data, dict) or not isinstance(data.get("chunks"), list) or not data["chunks"]:
         raise ValueError("script segmentation returned no scenes")
     return data, cost
 
 
-
-
 async def regenerate_chunk(story: dict, channel: dict, index: int):
     chunks = (story.get("script") or {}).get("chunks") or []
     if index < 0 or index >= len(chunks):
         raise ValueError("invalid segment index")
-    current  = chunks[index]
+    current = chunks[index]
     previous = chunks[index - 1] if index > 0 else {}
     following = chunks[index + 1] if index + 1 < len(chunks) else {}
     prompt = f"""Rewrite only segment {index + 1} of this short vertical video script.
 
 Keep the story facts, beat ({current.get('beat', 'story')}), language, recurring characters, and continuity intact.
 Make the narration natural to speak in about 8-12 seconds. Make the visual reveal a specific cinematic moment rather than repeating the narration.
-Return ONLY JSON with exactly these string fields: voiceover, visual, video_prompt, cast (list of visible character IDs for this scene — empty list [] for environment-only).
+Return ONLY JSON with exactly these string fields: voiceover, visual, video_prompt, cast (array of visible character IDs for this scene — empty array [] for environment-only).
 The video_prompt must be a detailed English prompt for a high-quality 9:16 image/video frame: clear subject, action, setting, lighting, mood, anatomy, composition, no text, no watermark.
 
 CHANNEL: {json.dumps({k: channel.get(k) for k in ('name', 'language', 'tone', 'is_kids')}, ensure_ascii=False)}
@@ -185,8 +347,10 @@ CHARACTER SHEET: {(story.get('character_sheet') or {}).get('anchor', '')[:1800]}
 PREVIOUS SEGMENT: {json.dumps(previous, ensure_ascii=False, default=str)}
 CURRENT SEGMENT: {json.dumps(current, ensure_ascii=False, default=str)}
 NEXT SEGMENT: {json.dumps(following, ensure_ascii=False, default=str)}"""
-    # Creative rewrite → main model (qwen2.5:72b)
     data = await ask_json(SCRIPT_SYSTEM, prompt, session=f"segment-script-{index}")
+    if isinstance(data, dict) and "cast" in data:
+        from services.pipeline_guard import as_string_list
+        data["cast"] = as_string_list(data.get("cast"))
     cost = estimate_llm_cost(prompt, json.dumps(data, ensure_ascii=False))
     if not isinstance(data, dict) or not data.get("voiceover") or not data.get("video_prompt"):
         raise ValueError("segment rewrite returned incomplete data")
@@ -202,7 +366,7 @@ Reviewer notes:
 {notes[:4000]}
 
 Return ONLY JSON with:
-- edits: a list of at most 6 objects, each with index (integer) and any changed string fields among voiceover, visual, video_prompt, camera, emotion, cast (list of visible character IDs for that scene)
+- edits: a list of at most 6 objects, each with index (integer) and any changed string fields among voiceover, visual, video_prompt, camera, emotion, cast (array of visible character IDs for that scene)
 - summary: one short sentence describing what was changed
 
 Only edit the segments needed by the notes. Preserve source facts, recurring-character continuity, the beat order, and the channel language. Keep video_prompt detailed, cinematic, English, vertical 9:16, with no text or watermark.
@@ -210,7 +374,6 @@ Only edit the segments needed by the notes. Preserve source facts, recurring-cha
 CHANNEL: {json.dumps({k: channel.get(k) for k in ('name', 'language', 'tone', 'is_kids')}, ensure_ascii=False)}
 CHARACTER SHEET: {(story.get('character_sheet') or {}).get('anchor', '')[:1800]}
 SCRIPT: {json.dumps(story.get('script') or {}, ensure_ascii=False, default=str)}"""
-    # Editing/reasoning → deepseek-r1:32b
     data = await ask_json_reasoning(EDITOR_SYSTEM, prompt, session="review-edits")
     cost = estimate_llm_cost(prompt, json.dumps(data, ensure_ascii=False))
     if not isinstance(data, dict) or not isinstance(data.get("edits"), list):
@@ -240,8 +403,8 @@ SCRIPT: {script}"""
                       ensure_ascii=False, default=str),
         script=json.dumps(story.get("script", {}), ensure_ascii=False, default=str),
     )
-    # QA/evaluation → deepseek-r1:32b
     data = await ask_json_reasoning(QA_SYSTEM, prompt, session="qa")
+    data = normalize_qa(data)
     cost = estimate_llm_cost(prompt, json.dumps(data))
     return data, cost
 
@@ -256,8 +419,8 @@ Script hook: {story.get('script', {}).get('chunks', [{}])[0].get('voiceover', ''
 Channel: {channel.get('name')}
 
 Return JSON: {{"title": str (<=95 chars, curiosity gap, Hinglish welcome), "description": str (2-3 lines + moral + call to action), "hashtags": [str] (12-18 relevant, mix broad + niche, no # symbol), "thumbnail_text": str (<=5 punchy words for the thumbnail, matching narration language or English)}}"""
-    # Simple structured output → llama3.1:8b
     data = await ask_json_fast(METADATA_SYSTEM, prompt, session="meta")
+    data = normalize_metadata(data, story, channel)
     cost = estimate_llm_cost(prompt, json.dumps(data))
     return data, cost
 
@@ -276,9 +439,11 @@ SCRIPT:
 CHANNEL: {json.dumps({k: channel.get(k) for k in ("name", "language", "is_kids", "safety_level")}, ensure_ascii=False, default=str)}
 
 TASKS:
-1. FACT CHECK — verify every event, character, object and their order against the source (who did what to whom; e.g. WHO received/ate/gave the fruit, WHO gave birth to whom). List every segment whose voiceover or visuals need correction. Correct the script to MATCH THE SOURCE, never the other way around.
-2. EDITORIAL PASS — make the hook (segment 0) an irresistible information gap in the narration language; ensure the twist is set up, the lesson pays off emotionally, and visual prompts REVEAL information instead of repeating the narration word-for-word. Do not invent facts.
-3. VIRAL SCORE (0-100, weighted): concept 20, curiosity 15, emotion 15, novelty 10, thumbnail 10, title 10, hook 10, retention structure 5, shareability 5.
+1. REPETITION CHECK (do this FIRST, it is a hard error) — read every voiceover in order. If ANY two chunks have the same or near-identical voiceover, or if two consecutive chunks both recycle a phrase, you MUST return a correction for the later one with a genuinely different line that advances the story. Repetition is the single worst failure mode for retention. Do not accept "similar enough" — each chunk's voiceover must be distinct in wording and content.
+2. FACT CHECK — verify every event, character, object and their order against the source (who did what to whom; e.g. WHO received/ate/gave the fruit, WHO gave birth to whom). List every segment whose voiceover or visuals need correction. Correct the script to MATCH THE SOURCE, never the other way around.
+3. BEAT COVERAGE — every beat in {hook, story, twist, climax, action, lesson} must appear in the chunk "beat" fields. If any is missing, correct chunk beats or merge/split chunks so all six are present. The twist must be a genuine reversal; the lesson must pay off emotionally.
+4. EDITORIAL PASS — make the hook (segment 0) an irresistible information gap in the narration language; ensure visual prompts REVEAL information instead of repeating the narration word-for-word. Do not invent facts.
+5. VIRAL SCORE (0-100, weighted): concept 20, curiosity 15, emotion 15, novelty 10, thumbnail 10, title 10, hook 10, retention structure 5, shareability 5.
 
 Return ONLY valid JSON:
 {{"factual_ok": bool,
@@ -287,7 +452,6 @@ Return ONLY valid JSON:
  "silence_before_index": int (segment index AFTER which 0.6s dramatic silence plays; -1 if none),
  "viral_score": {{"total": int, "concept": int, "curiosity": int, "emotion": int, "novelty": int, "thumbnail": int, "title": int, "hook": int, "structure": int, "shareability": int, "verdict": str (one line: reject <60 | weak 60-70 | interesting 70-80 | strong 80-90 | produce first 90+)}},
  "editor_notes": [str] (max 5 short human-readable notes)}}"""
-    # Fact-checking/reasoning → deepseek-r1:32b
     data = await ask_json_reasoning(EDITOR_SYSTEM, prompt, session="editor")
     cost = estimate_llm_cost(prompt, json.dumps(data))
     return data, cost
@@ -319,7 +483,6 @@ RULES:
 
 Return ONLY valid JSON:
 {{"scope": str, "why": str (one line), "edits": [{{"index": int, "voiceover": str, "visual": str, "video_prompt": str, "reason": str}}], "hook_line": str (improved chunk-0 voiceover, or "" if already strong), "expected_gain": int}}"""
-    # Reasoning → deepseek-r1:32b
     data = await ask_json_reasoning(IMPROVE_SYSTEM, prompt, session="improve")
     cost = estimate_llm_cost(prompt, json.dumps(data))
     return data, cost

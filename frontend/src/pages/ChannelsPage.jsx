@@ -57,7 +57,9 @@ export default function ChannelsPage() {
     try {
       await api.put(`/channels/${id}`, {
         name: c.name, description: c.description, language: c.language, tone: c.tone,
-        voice: c.voice, voice_speed: Number(c.voice_speed), music_mood: c.music_mood,
+        voice: c.voice, voice_speed: Number(c.voice_speed),
+        voice_volume: Number(c.voice_volume ?? 1.0),
+        music_mood: c.music_mood,
         music_volume: Number(c.music_volume), safety_level: c.safety_level,
         style_prefix: c.style_prefix, cta_text: c.cta_text, is_kids: !!c.is_kids,
         expressive_voice: c.expressive_voice !== false,
@@ -125,9 +127,16 @@ export default function ChannelsPage() {
                       {previewState.id === c.id ? (previewState.phase === "playing" ? "Stop" : "Loading voice…") : "Preview voice"}
                     </Button>
                   </div>
-                  <div>
-                    <Label className="text-slate-400">Voice speed — {Number(c.voice_speed).toFixed(2)}×</Label>
-                    <Slider data-testid="channel-voice-speed" value={[c.voice_speed]} onValueChange={([v]) => set(c.id, "voice_speed", v)} min={0.7} max={1.3} step={0.05} className="mt-3" />
+                  <div className="space-y-4">
+                    <div>
+                      <Label className="text-slate-400">Voice speed — {Number(c.voice_speed).toFixed(2)}×</Label>
+                      <Slider data-testid="channel-voice-speed" value={[c.voice_speed]} onValueChange={([v]) => set(c.id, "voice_speed", v)} min={0.7} max={1.3} step={0.05} className="mt-3" />
+                    </div>
+                    <div>
+                      <Label className="text-slate-400">Voice volume — {Number(c.voice_volume ?? 1.0).toFixed(2)}×</Label>
+                      <Slider data-testid="channel-voice-volume" value={[c.voice_volume ?? 1.0]} onValueChange={([v]) => set(c.id, "voice_volume", v)} min={0.5} max={2.0} step={0.05} className="mt-3" />
+                      <p className="mt-1.5 text-[11px] leading-relaxed text-slate-500">Narration level relative to the music bed. Final loudness stays at -16 LUFS; higher values reduce the music in the mix.</p>
+                    </div>
                   </div>
                   <div className="flex items-center gap-3 rounded-xl border border-white/10 bg-black/30 px-4 py-2.5 md:col-span-2">
                     <Switch data-testid="channel-expressive-switch" checked={c.expressive_voice !== false} onCheckedChange={(v) => set(c.id, "expressive_voice", v)} />

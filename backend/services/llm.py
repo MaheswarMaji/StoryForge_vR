@@ -13,8 +13,16 @@ All four are overridable via env:
 Local-only policy
 -----------------
 When OLLAMA_BASE_URL is set, cloud APIs (Gemini/OpenAI/HF) are NEVER called for
-text generation.  If Ollama is unreachable the job fails with a clear error.
+text generation. If Ollama is unreachable the job fails with a clear error.
 Cloud keys are still used for images, video and TTS.
+
+JSON Schema enforcement
+-----------------------
+Every structured call passes a JSON Schema via Ollama's `format` parameter, so
+the sampler cannot emit a non-conforming shape (e.g. character_sheet as a
+plain string instead of {"anchor": "..."}). If the local Ollama build rejects
+schema, the call transparently falls back to `format="json"` — the pipeline
+normalizers in services/pipeline_guard.py keep the run alive either way.
 """
 import asyncio
 import json
@@ -24,7 +32,7 @@ from pathlib import Path
 
 # Cloud fallback model (used only when OLLAMA_BASE_URL is empty)
 _CLOUD_MODEL = os.environ.get("OPENAI_TEXT_MODEL", "gpt-5.4")
-LLM_IN_PRICE  = 2.5e-6
+LLM_IN_PRICE = 2.5e-6
 LLM_OUT_PRICE = 1.0e-5
 
 
@@ -35,32 +43,26 @@ def ollama_url() -> str:
 
 
 def ollama_main_model() -> str:
-    """Script writing, story generation — large creative model."""
     return (os.environ.get("OLLAMA_MODEL") or "qwen2.5:72b").strip()
 
 
 def ollama_fast_model() -> str:
-    """Metadata, light JSON parsing — small/fast model."""
     return (os.environ.get("OLLAMA_FAST_MODEL") or "llama3.1:8b").strip()
 
 
 def ollama_reasoning_model() -> str:
-    """QA, editor pass, fact-checking — reasoning model."""
     return (os.environ.get("OLLAMA_REASONING_MODEL") or "deepseek-r1:32b").strip()
 
 
 def ollama_vision_model() -> str:
-    """Image-prompt enrichment, visual understanding — VL model."""
     return (os.environ.get("OLLAMA_VISION_MODEL") or "qwen3-vl:32b-instruct").strip()
 
 
 def is_local_only() -> bool:
-    """True when OLLAMA_BASE_URL is configured — cloud LLM calls disabled."""
     return bool(ollama_url())
 
 
 def _free_ram_gb() -> float:
-    """Best-effort available system RAM in GiB (0.0 if it can't be read)."""
     try:
         with open("/proc/meminfo") as f:
             for line in f:
@@ -72,18 +74,12 @@ def _free_ram_gb() -> float:
 
 
 def pick_creative_model() -> str:
-    """Pick the largest creative model that fits in free CPU RAM.
-
-    qwen2.5:72b needs ~48 GiB resident on CPU; when RAM is tighter we drop to
-    deepseek-r1:32b (~20 GiB).  Every text call runs on CPU (num_gpu=0) so the
-    GPU stays free for the Studio image/video worker.
-    """
-    big   = ollama_main_model()       # qwen2.5:72b
-    small = ollama_reasoning_model()  # deepseek-r1:32b
+    big = ollama_main_model()
+    small = ollama_reasoning_model()
     return big if _free_ram_gb() >= 48.0 else small
 
 
-def _select_model(fast: bool = False, reasoning: bool = False, vision: bool = False) -> str:
+def _select_model(fast=False, reasoning=False, vision=False) -> str:
     if vision:
         return ollama_vision_model()
     if reasoning:
@@ -93,32 +89,346 @@ def _select_model(fast: bool = False, reasoning: bool = False, vision: bool = Fa
     return ollama_main_model()
 
 
+# ─────────────────────────────── JSON Schemas ────────────────────────────────
+# Enforced by Ollama's sampler via the `format` field. A model cannot emit a
+# response that violates the schema. If the local Ollama build doesn't support
+# schema in `format`, the call falls back to "json" (see _ollama_json).
+
+_CHARACTER_SCHEMA = {
+    "type": "object",
+    "required": ["id", "name", "description"],
+    "properties": {
+        "id":          {"type": "string"},
+        "name":        {"type": "string"},
+        "description": {"type": "string"},
+    },
+}
+
+_SCRIPT_SCHEMA = {
+    "type": "object",
+    "required": ["chunks"],
+    "properties": {
+        "chunks": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+                "type": "object",
+                "required": ["beat", "voiceover", "visual", "cast"],
+                "properties": {
+                    "beat":         {"type": "string"},
+                    "voiceover":    {"type": "string", "minLength": 1},
+                    "visual":       {"type": "string", "minLength": 10},
+                    "video_prompt": {"type": "string"},
+                    "camera":       {"type": "string"},
+                    "emotion":      {"type": "string"},
+                    "music_mood":   {"type": "string"},
+                    "cast":         {"type": "array", "items": {"type": "string"}},
+                },
+            },
+        },
+        "characters": {
+            "type": "array",
+            "items": _CHARACTER_SCHEMA,
+        },
+        "character_sheet": {
+            "type": "object",
+            "properties": {"anchor": {"type": "string"}},
+        },
+        "voice":    {"type": "object"},
+        "music":    {"type": "object"},
+        "cta_text": {"type": "string"},
+    },
+}
+
+_PLAN_CAST_SCHEMA = {
+    "type": "object",
+    "required": ["characters"],
+    "properties": {"characters": {"type": "array", "items": _CHARACTER_SCHEMA}},
+}
+
+_METADATA_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "title":          {"type": "string"},
+        "description":    {"type": "string"},
+        "hashtags":       {"type": "array", "items": {"type": "string"}},
+        "thumbnail_text": {"type": "string"},
+    },
+}
+
+_QA_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "passed": {"type": "boolean"},
+        "score":  {"type": "number"},
+        "checks": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "name":   {"type": "string"},
+                    "passed": {"type": "boolean"},
+                    "detail": {"type": "string"},
+                },
+            },
+        },
+        "issues":      {"type": "array", "items": {"type": "string"}},
+        "suggestions": {"type": "array", "items": {"type": "string"}},
+    },
+}
+
+_EDITOR_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "factual_ok": {"type": "boolean"},
+        "corrections": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["index"],
+                "properties": {
+                    "index":        {"type": "integer"},
+                    "voiceover":    {"type": "string"},
+                    "visual":       {"type": "string"},
+                    "video_prompt": {"type": "string"},
+                    "reason":       {"type": "string"},
+                },
+            },
+        },
+        "hook_line":            {"type": "string"},
+        "silence_before_index": {"type": "integer"},
+        "viral_score":          {"type": "object"},
+        "editor_notes":         {"type": "array", "items": {"type": "string"}},
+    },
+}
+
+_IMPROVE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "scope": {"type": "string"},
+        "why":   {"type": "string"},
+        "edits": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["index"],
+                "properties": {
+                    "index":        {"type": "integer"},
+                    "voiceover":    {"type": "string"},
+                    "visual":       {"type": "string"},
+                    "video_prompt": {"type": "string"},
+                    "reason":       {"type": "string"},
+                },
+            },
+        },
+        "hook_line":     {"type": "string"},
+        "expected_gain": {"type": "integer"},
+    },
+}
+
+_REVIEW_EDIT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "edits": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["index"],
+                "properties": {
+                    "index":     {"type": "integer"},
+                    "voiceover": {"type": "string"},
+                    "visual":    {"type": "string"},
+                    "video_prompt": {"type": "string"},
+                    "camera":    {"type": "string"},
+                    "emotion":   {"type": "string"},
+                    "cast":      {"type": "array", "items": {"type": "string"}},
+                },
+            },
+        },
+        "summary": {"type": "string"},
+    },
+}
+
+# Keyed by session name (preferred) or generation kind.
+_CAST_METADATA_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "casts": {
+            "type": "object",
+            "additionalProperties": {
+                "type": "array",
+                "items": {"type": "string"},
+            },
+        },
+    },
+}
+
+_SCHEMAS = {
+    "script":          _SCRIPT_SCHEMA,
+    "segment-script":  _SCRIPT_SCHEMA,
+    "plan-cast":       _PLAN_CAST_SCHEMA,
+    "cast-metadata-fix": _CAST_METADATA_SCHEMA,
+    "meta":            _METADATA_SCHEMA,
+    "qa":              _QA_SCHEMA,
+    "editor":          _EDITOR_SCHEMA,
+    "improve":         _IMPROVE_SCHEMA,
+    "review-edits":    _REVIEW_EDIT_SCHEMA,
+}
+
+
+def _schema_for(session: str, kind: str):
+    if session and session in _SCHEMAS:
+        return _SCHEMAS[session]
+    # Session names like "segment-script-3" map to "segment-script"
+    if session:
+        base = re.sub(r"-\d+$", "", session)
+        if base in _SCHEMAS:
+            return _SCHEMAS[base]
+    return _SCHEMAS.get(kind, "json")
+
+
 # ─────────────────────────────── Ollama call ─────────────────────────────────
 
-async def _ollama_json(system: str, prompt: str, model: str = "") -> dict:
-    """One JSON chat completion via Ollama."""
+_GEN_BOUNDS = {
+    "fast":      {"num_ctx": 4096,  "num_predict": 900,  "temperature": 0},
+    # Script writing / story segmentation / book-splitting: these must hold the full source
+    # text PLUS emit a potentially long structured shot list (many chunks × several fields
+    # each, plus a character list). 3000/8192 was routinely too small for scripts with more
+    # than a handful of scenes — the model hit the num_predict ceiling mid-JSON-string,
+    # producing truncated output that failed to parse on every one of its 3 retries (each
+    # retry re-running the full generation to the same ceiling, so the old budget was also
+    # the slower option, not just the wrong one). Both bounds are env-tunable.
+    "default":   {"num_ctx": int(os.environ.get("OLLAMA_DEFAULT_NUM_CTX", "16384")),
+                  "num_predict": int(os.environ.get("OLLAMA_DEFAULT_NUM_PREDICT", "6000")),
+                  "temperature": 0.2},
+    # reasoning budget is env-tunable: qwen2.5:14b benefits from a larger cap
+    # than deepseek-r1's 3000 (which is mostly eaten by <think> tokens).
+    "reasoning": {"num_ctx": 12288,
+                  "num_predict": int(os.environ.get("OLLAMA_REASONING_NUM_PREDICT", "3000")),
+                  "temperature": 0},
+    "vision":    {"num_ctx": 8192,  "num_predict": 1600, "temperature": 0},
+}
+
+
+def _ollama_num_thread() -> int:
+    try:
+        env = os.environ.get("OLLAMA_NUM_THREAD", "").strip()
+        if env:
+            return max(1, int(env))
+    except ValueError:
+        pass
+    cores = os.cpu_count() or 8
+    return max(4, cores - 8)
+
+
+def _ollama_concurrency() -> int:
+    try:
+        return max(1, int(os.environ.get("OLLAMA_CONCURRENCY", "1")))
+    except ValueError:
+        return 1
+
+
+_OLLAMA_SEM = None
+
+
+def _ollama_semaphore() -> asyncio.Semaphore:
+    global _OLLAMA_SEM
+    if _OLLAMA_SEM is None:
+        _OLLAMA_SEM = asyncio.Semaphore(_ollama_concurrency())
+    return _OLLAMA_SEM
+
+
+async def _ollama_json(system: str, prompt: str, model: str = "",
+                       kind: str = "default", session: str = "") -> dict:
+    """One JSON chat completion via Ollama, with schema enforcement + cache."""
+    import time
+
     import httpx
+
     base = ollama_url()
     if not base:
         raise RuntimeError("OLLAMA_BASE_URL is not set")
     _model = (model or ollama_main_model()).strip()
+    bounds = _GEN_BOUNDS.get(kind, _GEN_BOUNDS["default"])
+
+    # Content-addressed cache
+    from services.llm_cache import get as _cache_get, put as _cache_put
+    cached = await _cache_get(_model, system, prompt, kind)
+    if cached is not None:
+        print(f"[llm] <- ollama {_model} cache hit kind={kind}", flush=True)
+        return cached
+
+    format_value = _schema_for(session, kind)
     payload = {
-        "model":   _model,
-        "stream":  False,
-        "format":  "json",
-        "keep_alive": "10m",
-        # CPU-only: the GPU is reserved for the Studio image/video worker.
-        "options": {"num_gpu": 0},
+        "model":       _model,
+        "stream":      False,
+        "format":      format_value,
+        "keep_alive":  "10m",
+        "options":     {"num_gpu": 0, "num_thread": _ollama_num_thread(), **bounds},
         "messages": [
             {"role": "system", "content": system},
             {"role": "user",   "content": prompt},
         ],
     }
-    async with httpx.AsyncClient(timeout=600) as client:
-        r = await client.post(f"{base}/api/chat", json=payload)
+    prompt_len = len(system) + len(prompt)
+    t0 = time.monotonic()
+    sem = _ollama_semaphore()
+    if sem.locked():
+        print(f"[llm] .. ollama {_model} kind={kind} waiting on CPU slot "
+              f"(concurrency={_ollama_concurrency()})", flush=True)
+    async with sem:
+        wait_elapsed = time.monotonic() - t0
+        schema_note = " schema" if format_value != "json" else ""
+        print(f"[llm] -> ollama {_model} start kind={kind}{schema_note} "
+              f"(prompt≈{prompt_len} chars, num_ctx={bounds['num_ctx']}, "
+              f"num_predict={bounds['num_predict']}, num_gpu=0, "
+              f"waited {wait_elapsed:.1f}s for CPU slot)", flush=True)
+        gen_t0 = time.monotonic()
+        async with httpx.AsyncClient(timeout=600) as client:
+            r = await client.post(f"{base}/api/chat", json=payload)
+
+        # Ollama builds that don't support JSON Schema in `format` return 400
+        # with a message about "format" or "grammar". Fall back to "json" and
+        # continue — the pipeline normalizers keep shape drift from breaking
+        # the run.
+        if r.status_code == 400 and format_value != "json":
+            body_low = r.text[:400].lower()
+            if any(w in body_low for w in ("format", "schema", "grammar")):
+                print("[llm] ollama rejected JSON schema — retrying with format=json",
+                      flush=True)
+                payload["format"] = "json"
+                async with httpx.AsyncClient(timeout=600) as client:
+                    r = await client.post(f"{base}/api/chat", json=payload)
+
+        elapsed = time.monotonic() - gen_t0
         r.raise_for_status()
-        content = r.json()["message"]["content"]
-        return parse_json(content)
+        body = r.json()
+        content = body["message"]["content"]
+        eval_count = body.get("eval_count")
+        eval_dur = body.get("eval_duration")
+        tok_per_s = (eval_count / (eval_dur / 1e9)) if eval_count and eval_dur else 0
+        truncated = body.get("done_reason") == "length"
+        print(f"[llm] <- ollama {_model} done in {elapsed:.1f}s "
+              f"(response≈{len(content)} chars, eval_count={eval_count}, "
+              f"~{tok_per_s:.1f} tok/s, done_reason={body.get('done_reason')}"
+              f"{' **HIT num_predict CEILING — response may be truncated/incomplete JSON**' if truncated else ''})",
+              flush=True)
+        if truncated:
+            # Don't hand truncated content to parse_json — it will fail with a
+            # confusing low-level error ("Unterminated string...") that looks like
+            # a malformed-response bug rather than what it actually is: the model
+            # ran out of budget before finishing. Say that plainly so retries with
+            # the same budget aren't mistaken for an Ollama/connectivity problem.
+            raise ValueError(
+                f"Ollama hit its num_predict ceiling ({bounds['num_predict']} tokens, "
+                f"num_ctx={bounds['num_ctx']}) for kind={kind} before finishing valid JSON "
+                f"(response was {len(content)} chars). Increase the num_predict/num_ctx bounds "
+                f"for kind={kind} in services/llm.py's _GEN_BOUNDS, or reduce input size — "
+                "this is a budget problem, not an Ollama/connectivity issue."
+            )
+        result = parse_json(content)
+        await _cache_put(_model, system, prompt, kind, result)
+        return result
 
 
 # ──────────────────────────── Cloud helpers (fallback) ───────────────────────
@@ -192,7 +502,6 @@ def parse_json(text: str):
     text = text.strip()
     text = re.sub(r"^```(?:json)?\s*", "", text)
     text = re.sub(r"```\s*$", "", text).strip()
-    # Strip deepseek-r1 <think>…</think> reasoning block
     text = re.sub(r"<think>[\s\S]*?</think>", "", text).strip()
     m = re.search(r"[\[{]", text)
     if not m:
@@ -202,7 +511,6 @@ def parse_json(text: str):
 
 
 def candidate_keys():
-    """OpenAI API keys to try, in priority order."""
     from services.keys import get as _get
     key = _get("OPENAI_API_KEY")
     return [key] if key else []
@@ -214,33 +522,27 @@ async def ask_json(system: str, prompt: str, session: str = "job",
                    retries: int = 2, prefer_local: bool = False,
                    fast: bool = False, reasoning: bool = False,
                    vision: bool = False, model: str = "") -> dict:
-    """Ask the LLM for a JSON response.
-
-    Model selection (Ollama only when OLLAMA_BASE_URL is set):
-      fast=True      → OLLAMA_FAST_MODEL   (llama3.1:8b)
-      reasoning=True → OLLAMA_REASONING_MODEL (deepseek-r1:32b)
-      vision=True    → OLLAMA_VISION_MODEL (qwen3-vl:32b-instruct)
-      default        → OLLAMA_MODEL        (qwen2.5:72b)
+    """Ask the LLM for a JSON response, constrained by a schema keyed on
+    session (preferred) or generation kind.
 
     When OLLAMA_BASE_URL is set, cloud APIs are NEVER called for text.
     When not set, falls through to Gemini → OpenAI → HF.
     """
     last_err = None
 
-    # ── 1. LOCAL OLLAMA ───────────────────────────────────────────────────────
     if ollama_url():
         _model = model or _select_model(fast=fast, reasoning=reasoning, vision=vision)
+        _kind = "vision" if vision else "reasoning" if reasoning else "fast" if fast else "default"
         for attempt in range(retries + 1):
             try:
-                result = await _ollama_json(system, prompt, model=_model)
-                return result
+                return await _ollama_json(system, prompt, model=_model,
+                                          kind=_kind, session=session)
             except Exception as exc:
                 last_err = exc
                 print(f"[llm] ollama {_model} attempt {attempt + 1}/{retries + 1}: "
                       f"{str(exc)[:140]}", flush=True)
                 if attempt < retries:
                     await asyncio.sleep(min(4.0, 1.5 ** attempt))
-        # STRICT: Ollama configured → no silent cloud fallback
         from services.generation import redact
         raise ValueError(
             f"Ollama LLM failed after {retries + 1} attempts "
@@ -249,7 +551,6 @@ async def ask_json(system: str, prompt: str, session: str = "job",
             "Ensure Ollama is running and the model is pulled."
         )
 
-    # ── 2. CLOUD CHAIN (only when Ollama is not configured) ──────────────────
     from services import gemini
 
     if gemini.gemini_key():
@@ -288,11 +589,12 @@ async def ask_json(system: str, prompt: str, session: str = "job",
     )
 
 
-async def ask_json_fast(system: str, prompt: str, session: str = "job", retries: int = 2) -> dict:
-    """Metadata, light JSON — uses llama3.1:8b."""
-    return await ask_json(system, prompt, session=session, retries=retries, fast=True)
+async def ask_json_fast(system: str, prompt: str, session: str = "job",
+                        retries: int = 2, model: str = "") -> dict:
+    return await ask_json(system, prompt, session=session, retries=retries,
+                          fast=True, model=model)
 
 
-async def ask_json_reasoning(system: str, prompt: str, session: str = "job", retries: int = 2) -> dict:
-    """QA, editor, fact-check — uses deepseek-r1:32b."""
+async def ask_json_reasoning(system: str, prompt: str, session: str = "job",
+                             retries: int = 2) -> dict:
     return await ask_json(system, prompt, session=session, retries=retries, reasoning=True)

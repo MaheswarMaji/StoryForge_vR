@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useParams } from "react-router-dom";
 import { Play, RefreshCw, Download, CheckCircle2, XCircle, AlertTriangle, Loader2, Wand2, Sparkles, TrendingUp, Clapperboard, Square } from "lucide-react";
 import { api, usePoll, useChannels, MEDIA } from "@/lib/api";
+import { reservedNote, toastApiError, walletChanged } from "@/lib/wallet";
 import { BEATS, beatMeta, PIPELINE_STEPS, statusMeta } from "@/lib/ui";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -465,9 +466,9 @@ export default function StoryDetailPage() {
   const media = story.media || {};
   const hasVideo = !!media.final;
 
-  const act = async (fn) => { setBusy(true); try { await fn(); refresh(); } catch (e) { toast.error(e?.response?.data?.detail || "Action failed"); } finally { setBusy(false); } };
+  const act = async (fn) => { setBusy(true); try { await fn(); refresh(); } catch (e) { toastApiError(e); } finally { setBusy(false); } };
   const genScript = () => act(() => api.post(`/stories/${id}/script`).then(() => toast.success("Script generation queued")));
-  const produce = () => act(() => api.post(`/stories/${id}/produce`).then(() => toast.success("Production pipeline started — voices, frames, clips, stitch, QA")));
+  const produce = () => act(() => api.post(`/stories/${id}/produce`).then((r) => { walletChanged(); toast.success(`Production pipeline started — voices, frames, clips, stitch, QA${reservedNote(r.data)}`); }));
   const regen = (i, kind = "all") => act(() => api.post(`/stories/${id}/segments/${i}/regenerate`, { kind }).then(() => toast.success(`${kind === "visual" ? "Image / clip" : kind[0].toUpperCase() + kind.slice(1)} regeneration queued for segment ${i + 1}`)));
   const review = (action, note = "") => act(() => api.post(`/stories/${id}/review`, { action, notes: note }).then(() => toast.success(action === "request_edits" ? "Edit request queued — the studio will apply your notes" : `Review recorded: ${action.replace("_", " ")}`)));
   const improve = () => act(() => api.post(`/stories/${id}/improve`).then(() => toast.success("Improvement Coach queued — targeted edits, kept only if the score improves")));

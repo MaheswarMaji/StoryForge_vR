@@ -15,6 +15,7 @@ import SocialPage from "@/pages/SocialPage";
 import NewsDeskPage from "@/pages/NewsDeskPage";
 import CreatePage from "@/pages/CreatePage";
 import AdminPage from "@/pages/AdminPage";
+import WalletPage from "@/pages/WalletPage";
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 const queryClient = new QueryClient({ defaultOptions: { queries: { retry: 1, refetchOnWindowFocus: false } } });
 
@@ -33,6 +34,7 @@ function AppRouter() {
         <Route path="/social" element={<SocialPage />} />
         <Route path="/channels" element={<ChannelsPage />} />
         <Route path="/settings" element={<SettingsPage />} />
+        <Route path="/wallet" element={<WalletPage />} />
         <Route path="/admin" element={<AdminPage />} />
       </Route>
     </Routes>

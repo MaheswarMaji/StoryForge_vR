@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 from pathlib import Path
 
 from db import db
@@ -62,6 +63,8 @@ async def _editor_pass(story_id, story, channel, set_story):
     editor = {}
     try:
         editor, edit_cost = await agents.editor_pass(story, channel, await _source_text(story))
+        from services.pipeline_guard import normalize_editor_output
+        editor = normalize_editor_output(editor, story["script"]["chunks"])
         await _save_cost(story_id, "llm", edit_cost)
         chunks = story["script"]["chunks"]
         applied = 0
@@ -98,7 +101,13 @@ async def _editor_pass(story_id, story, channel, set_story):
         await set_story(script=story["script"])
         return story["script"]["chunks"], editor
     except Exception as e:
-        print(f"[pipeline] editor pass unavailable: {str(e)[:120]}", flush=True)
+        print(f"[pipeline] editor pass unavailable ({str(e)[:140]}) — "
+              f"proceeding with the raw script", flush=True)
+        story["script"]["editor"] = {"unavailable": True, "reason": str(e)[:200]}
+        try:
+            await set_story(script=story["script"])
+        except Exception:
+            pass
         return story["script"].get("chunks") or [], editor
 
 
@@ -144,10 +153,18 @@ async def _render_segment(ctx, i, chunk, audio_urls, frame_urls, sem, setp, job_
             raise JobCancelled()
         audio_dir = MEDIA_ROOT / "audio" / aid
         aud = audio_dir / f"{i:02d}.mp3"
-        if aud.exists():
-            adur = media.ffprobe_duration(aud)
-        else:
-            adur = await media.synthesize_voice(
+        frame = MEDIA_ROOT / "frames" / aid / f"{i:02d}.png"
+
+        # Voice (CPU, via asyncio.to_thread inside synthesize_voice) and the image
+        # (GPU, serialized process-wide by studio_local's _GLOBAL lock) don't depend
+        # on each other — the image prompt is built from the chunk text, not the
+        # rendered audio. Run them concurrently instead of one-after-the-other so a
+        # CPU-busy TTS pass overlaps with GPU-busy image generation instead of
+        # stacking their wall-clock costs.
+        async def _voice():
+            if aud.exists():
+                return media.ffprobe_duration(aud)
+            d = await media.synthesize_voice(
                 chunk.get("voiceover", ""), channel.get("voice", ""),
                 channel.get("voice_speed", 1.0), aud, lang_hint=channel.get("language", "hi"),
                 direction=f"{chunk.get('emotion') or 'storytelling'} emotion, "
@@ -156,11 +173,12 @@ async def _render_segment(ctx, i, chunk, audio_urls, frame_urls, sem, setp, job_
             await _save_cost(aid, "tts", media.tts_cost(chunk.get("voiceover", "")))
             budget = ctx.get("seg_budget", 0.0)
             if budget:  # gently speed narration so the video hits its target length
-                adur = await media.fit_audio_to_budget(aud, budget)
-        dur = max(6.0, min(16.0, adur + 0.6))
+                d = await media.fit_audio_to_budget(aud, budget)
+            return d
 
-        frame = MEDIA_ROOT / "frames" / aid / f"{i:02d}.png"
-        if not frame.exists():
+        async def _image():
+            if frame.exists():
+                return None
             res = await router.image(
                 f"STRICT CONTINUITY LOCK — copy every visible recurring character from the attached reference image and this bible exactly: {ctx['anchor']} "
                 f"ART DIRECTION LOCK: {ctx['style']}. "
@@ -173,6 +191,10 @@ async def _render_segment(ctx, i, chunk, audio_urls, frame_urls, sem, setp, job_
                 require_reference=True, quality_required=True, segment_index=i)
             if res.get("provider") not in ("procedural",):
                 await _save_cost(aid, "image", media.IMAGE_PRICE)
+            return res
+
+        adur, _img_res = await asyncio.gather(_voice(), _image())
+        dur = max(6.0, min(16.0, adur + 0.6))
 
         cap = MEDIA_ROOT / "tmp" / f"{aid}-{i:02d}.png"
         await asyncio.to_thread(media.render_caption, chunk.get("voiceover", ""), cap)
@@ -199,25 +221,34 @@ async def _render_segment(ctx, i, chunk, audio_urls, frame_urls, sem, setp, job_
             hook_card = await asyncio.to_thread(
                 media.render_hook_card, chunks[0].get("voiceover", ""),
                 MEDIA_ROOT / "tmp" / f"{aid}-hook.png")
+        _voice_volume = float(channel.get("voice_volume") or 1.0)
         if vid_res.get("provider") == "kenburns":
             await media.make_segment_clip(frame, aud, cap, clip, chunk.get("camera", "zoom_in"),
                                           dur + silence_pad, rate_mult=rate_mult,
-                                          hook_card=hook_card, silence_pad=silence_pad)
+                                          hook_card=hook_card, silence_pad=silence_pad,
+                                          voice_volume=_voice_volume)
         else:
             await media.compose_ai_clip(MEDIA_ROOT / "tmp" / f"{aid}-raw-{i:02d}.mp4",
                                         aud, cap, clip, dur + silence_pad,
-                                        hook_card=hook_card)
+                                        hook_card=hook_card, voice_volume=_voice_volume)
             await _save_cost(aid, "video", round(0.05 * dur, 3))
         audio_urls.append((i, f"/api/media/audio/{aid}/{i:02d}.mp3"))
         frame_urls.append((i, f"/api/media/frames/{aid}/{i:02d}.png"))
         await setp(8 + int((i + 1) / len(chunks) * 50), f"Segments {i + 1}/{len(chunks)}")
 
 
+def _segment_concurrency() -> int:
+    try:
+        return max(1, int(os.environ.get("SEGMENT_CONCURRENCY", "2")))
+    except ValueError:
+        return 2
+
+
 async def _render_all_segments(ctx, setp, job_id):
     from job_queue import is_cancelled, JobCancelled
 
     audio_urls, frame_urls = [], []
-    sem = asyncio.Semaphore(2)
+    sem = asyncio.Semaphore(_segment_concurrency())
     await asyncio.gather(*[
         _render_segment(ctx, i, c, audio_urls, frame_urls, sem, setp, job_id)
         for i, c in enumerate(ctx["chunks"])])
@@ -346,6 +377,41 @@ async def produce_video(story_id: str, setp, job_id=""):
         chunks, editor = await _editor_pass(story_id, story, channel, set_story)
     chunks = chunks[:24]
 
+    # ── Pre-flight: guarantee chunks have cast keys and the roster exists ─
+    # Parser-produced scripts arrive with cast-less chunks and a prose bible.
+    # Build_request rejects missing cast keys; studio_local needs a structured
+    # roster. Produce both here so the character-sheet stage is reached with
+    # valid data.
+    for _ch in (story["script"].get("chunks") or []):
+        if isinstance(_ch, dict) and "cast" not in _ch:
+            _ch["cast"] = []
+    await db.stories.update_one(
+        {"_id": story_id},
+        {"$set": {"script.chunks": story["script"]["chunks"]}})
+
+
+    if story.get("characters"):
+        need_fix = any(isinstance(ch, dict) and not ch.get("cast")
+                       for ch in (story["script"].get("chunks") or []))
+        if need_fix:
+            try:
+                from tasks import _fix_cast_metadata
+                changed = await _fix_cast_metadata(
+                    story["script"], story["characters"])
+                if changed:
+                    await db.stories.update_one(
+                        {"_id": story_id},
+                        {"$set": {"script.chunks": story["script"]["chunks"]}})
+            except Exception as e:
+                print(f"[pipeline] cast fill failed ({str(e)[:140]})",
+                      flush=True)
+    else:
+        empties = sum(1 for ch in (story["script"].get("chunks") or [])
+                      if isinstance(ch, dict) and not ch.get("cast"))
+        total = len(story["script"].get("chunks") or [])
+        print(f"[pipeline] WARNING: no characters — {empties}/{total} scenes "
+              f"will render environment-only", flush=True)
+
     await set_story(status="rendering", stage="Character sheet", error="")
     await setp(5, "Character sheet")
     cs = story.get("character_sheet") or {}
@@ -379,8 +445,29 @@ async def produce_video(story_id: str, setp, job_id=""):
     frame_urls.sort(key=lambda t: t[0])
     for inter in (main, mixed):  # intermediates — final + segments can rebuild them
         Path(inter).unlink(missing_ok=True)
+    # QA hard-fail gate: don't let a script with multiple failing checks sit in
+    # the queue looking approvable. The video still renders (we are past the
+    # point of no return), but the status tells the human what to expect.
+    qa_fail_count = 0
+    if isinstance(qa, dict):
+        for check in (qa.get("checks") or []):
+            if isinstance(check, dict) and check.get("passed") is False:
+                qa_fail_count += 1
+    qa_score = qa.get("score") if isinstance(qa, dict) else None
+    hard_fail = (qa_fail_count >= 3) or (
+        isinstance(qa_score, (int, float)) and qa_score < 5)
+    final_status = "needs_rework" if hard_fail else "in_review"
+    final_stage = (
+        f"QA flagged {qa_fail_count} failing checks (score {qa_score}) — "
+        f"review before approving"
+        if hard_fail else "Awaiting review"
+    )
+    if hard_fail:
+        print(f"[pipeline] QA hard-fail: {qa_fail_count} checks failed, "
+              f"score {qa_score} — marking needs_rework", flush=True)
+
     await set_story(
-        status="in_review", stage="Awaiting review",
+        status=final_status, stage=final_stage,
         character_sheet={**(story.get("character_sheet") or {}), "visuals_stale": False},
         qa=qa if isinstance(qa, dict) else {},
         metadata=meta if isinstance(meta, dict) else {},
@@ -407,6 +494,7 @@ async def regenerate_segment(story_id: str, index: int, setp, kind: str = "all",
         raise RuntimeError("invalid regeneration kind")
     chunk = chunks[index]
     aid = story_id
+    _voice_volume = float(channel.get("voice_volume") or 1.0)
     had_video = bool((story.get("media") or {}).get("final"))
 
     if kind == "script":
@@ -488,11 +576,16 @@ async def regenerate_segment(story_id: str, index: int, setp, kind: str = "all",
             f"SCENE: {chunk.get('video_prompt', chunk.get('visual', ''))}. Match the reference image exactly.",
             frame, raw, dur, preserve_reference=True, segment_index=index)
         if video_res.get("provider") == "kenburns":
-            await media.make_segment_clip(frame, aud, cap, clip, chunk.get("camera", "zoom_in"), dur)
+            await media.make_segment_clip(frame, aud, cap, clip,
+                                          chunk.get("camera", "zoom_in"), dur,
+                                          voice_volume=_voice_volume)
         else:
-            await media.compose_ai_clip(raw, aud, cap, clip, dur)
+            await media.compose_ai_clip(raw, aud, cap, clip, dur,
+                                        voice_volume=_voice_volume)
     else:
-        await media.make_segment_clip(frame, aud, cap, clip, chunk.get("camera", "zoom_in"), dur)
+        await media.make_segment_clip(frame, aud, cap, clip,
+                                      chunk.get("camera", "zoom_in"), dur,
+                                      voice_volume=_voice_volume)
 
     await setp(70, "Re-stitching")
     final = await _restitch(story, channel, aid, chunks)
@@ -790,7 +883,7 @@ async def produce_stitch(story_id: str, setp, job_id=""):
     ctx = {"story_id": story_id, "story": story, "channel": channel,
            "script": script, "chunks": chunks}
     clips = []
-    sem = asyncio.Semaphore(2)
+    sem = asyncio.Semaphore(_segment_concurrency())
     await asyncio.gather(*[
         _stitch_item(ctx, i, c, clips, sem, setp, job_id) for i, c in enumerate(chunks)])
     clips.sort()

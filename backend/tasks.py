@@ -56,10 +56,370 @@ async def run_segment_job(job, setp):
         n += 1
     await db.books.update_one({"_id": book_id}, {"$set": {"status": "segmented", "progress": 100}})
 
-    # auto-generate scripts for every extracted story; user picks which go to production later
     from job_queue import enqueue
     async for s in db.stories.find({"book_id": book_id, "status": "draft"}, {"_id": 1, "title_english": 1}):
         await enqueue("script", s["_id"], f"Script: {s.get('title_english', '')[:40]}")
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Script pipeline helpers
+#
+# The pipeline generates the script in two phases:
+#   Phase 1 (agents.plan_cast)     — decide the character roster.
+#   Phase 2 (agents.write_script)  — write the scenes with the roster pinned.
+# After Phase 2 the cast IDs are verified against the roster; unknown IDs trigger
+# one retry with the offending names rejected. _reconcile_cast is kept as a
+# defence-in-depth fallback for the case where the retry still drifts.
+# ──────────────────────────────────────────────────────────────────────────────
+
+def _as_sheet_dict(sheet) -> dict:
+    """Normalize a character_sheet that may be a dict or a plain string."""
+    if isinstance(sheet, dict):
+        return sheet
+    if isinstance(sheet, str) and sheet.strip():
+        return {"anchor": sheet.strip()}
+    return {}
+
+
+def _find_empty_visuals(script: dict) -> list:
+    """Indices of chunks where both 'visual' and 'video_prompt' are empty.
+    studio_local.build_request rejects those; catching them here avoids a
+    5-minute render that dies at image time."""
+    bad = []
+    for i, ch in enumerate(script.get("chunks") or []):
+        if not isinstance(ch, dict):
+            continue
+        v = (ch.get("visual") or "").strip()
+        vp = (ch.get("video_prompt") or "").strip()
+        if not v and not vp:
+            bad.append(i)
+    return bad
+
+
+async def _fix_cast_metadata(script: dict, characters: list, prefer_model: str = "") -> int:
+    """Re-derive chunk cast arrays from their visual prompts with one batched
+    LLM call. Returns the number of chunks whose cast was updated.
+
+    Rationale: write_script frequently emits cast arrays that disagree with the
+    visual text (e.g. cast=['boy'] for a scene described as "the boy beside his
+    father"). Downstream this causes QA to flag character-consistency, and
+    regenerating such a segment uses the wrong reference image. A single
+    deterministic prompt with the full roster + all visuals fixes it in ~10s.
+    """
+    chunks = script.get("chunks") or []
+    if not chunks or not characters:
+        return 0
+    from services.llm import ask_json_fast
+
+    roster_brief = [
+        {"id": c["id"], "name": c.get("name", ""),
+         "description": (c.get("description") or "")[:160]}
+        for c in characters
+        if isinstance(c, dict) and c.get("id")
+    ]
+    scenes = [
+        {"i": i,
+         "visual": (ch.get("visual") or "")[:400],
+         "video_prompt": (ch.get("video_prompt") or "")[:400],
+         "current_cast": ch.get("cast") or []}
+        for i, ch in enumerate(chunks) if isinstance(ch, dict)
+    ]
+
+    prompt = (
+        "You are fixing the cast metadata of a video script. For each scene, "
+        "the 'visual' and 'video_prompt' text describes what happens on screen. "
+        "Return the correct list of character IDs physically visible in that "
+        "scene.\n\n"
+        f"CHARACTER ROSTER:\n{json.dumps(roster_brief, ensure_ascii=False, indent=2)}\n\n"
+        f"SCENES:\n{json.dumps(scenes, ensure_ascii=False, indent=2)}\n\n"
+        "Rules:\n"
+        "- Use ONLY ids from the roster above.\n"
+        "- Include a character if their name OR role is mentioned in the visual. "
+        "For example, 'his father' means include the character whose role is the "
+        "father; 'the ferryman' means include the character named 'Suresh, the "
+        "ferryman'; 'Anand' means include the character named Anand.\n"
+        "- Include a character if their physical description clearly appears "
+        "(clothing, hair, distinctive features).\n"
+        "- Return [] only for genuinely environment-only scenes.\n"
+        "- If the current_cast already looks correct, keep it.\n"
+        "- Every scene index must appear in your output.\n\n"
+        'Return ONLY JSON: {"casts": {"<i>": ["id", ...]}}'
+    )
+    try:
+        data = await ask_json_fast(
+            "You fix cast metadata. Return ONLY JSON.",
+            prompt, session="cast-metadata-fix", model=prefer_model)
+    except Exception as e:
+        print(f"[script] cast metadata fix skipped ({str(e)[:140]})", flush=True)
+        return 0
+
+    casts = data.get("casts") if isinstance(data.get("casts"), dict) else {}
+    known = {c["id"].lower() for c in characters
+             if isinstance(c, dict) and isinstance(c.get("id"), str)}
+    changed = 0
+    for idx_str, new_cast in casts.items():
+        try:
+            idx = int(idx_str)
+        except (TypeError, ValueError):
+            continue
+        if idx < 0 or idx >= len(chunks):
+            continue
+        if not isinstance(new_cast, list):
+            continue
+        clean, seen = [], set()
+        for cid in new_cast:
+            if not isinstance(cid, str):
+                continue
+            low = cid.lower()
+            if low in known and low not in seen:
+                seen.add(low); clean.append(cid)
+        if clean and clean != chunks[idx].get("cast"):
+            chunks[idx]["cast"] = clean
+            changed += 1
+    if changed:
+        print(f"[script] cast metadata fix: updated {changed}/{len(chunks)} "
+              f"scene(s)", flush=True)
+    return changed
+
+
+def _script_quality_issues(script: dict, target_seconds: int) -> dict:
+    """Deterministic content-quality problems in a script. Empty dict = pass.
+
+    JSON Schema enforces shape (a chunk has a voiceover string, a cast array,
+    etc.) but cannot enforce meaning. The LLM has produced schema-valid scripts
+    where every voiceover was the same line, or where the chunk count was
+    12 for a 9-chunk target. This catches those before they reach render.
+
+    Keys returned:
+      duplicate_voiceovers  — list of (first_idx, dup_idx, text_snippet)
+      chunk_count_out_of_range — tuple (actual, lo, hi)
+      missing_beats         — list of required beats not present
+    """
+    chunks = script.get("chunks") or []
+    issues = {}
+
+    seen, dups = {}, []
+    for i, ch in enumerate(chunks):
+        if not isinstance(ch, dict):
+            continue
+        text = " ".join((ch.get("voiceover") or "").split())
+        if not text:
+            continue
+        key = text.lower()
+        if key in seen:
+            dups.append((seen[key], i, text[:80]))
+        else:
+            seen[key] = i
+    if dups:
+        issues["duplicate_voiceovers"] = dups
+
+    expected = max(3, round(max(30, min(240, int(target_seconds or 90))) / 10))
+    lo, hi = int(expected * 0.85), int(expected * 1.15)
+    if not (lo <= len(chunks) <= hi):
+        issues["chunk_count_out_of_range"] = (len(chunks), lo, hi)
+
+    present = {c.get("beat") for c in chunks if isinstance(c, dict)}
+    required = {"hook", "story", "twist", "climax", "action", "lesson"}
+    missing = sorted(required - present)
+    if missing:
+        issues["missing_beats"] = missing
+
+    return issues
+
+
+def _find_unknown_casts(script: dict, roster: list) -> set:
+    """Cast IDs referenced in chunks that are not in the roster (case-insensitive)."""
+    known = {c["id"].lower() for c in roster
+             if isinstance(c, dict) and isinstance(c.get("id"), str) and c["id"].strip()}
+    out = set()
+    for ch in (script.get("chunks") or []):
+        if not isinstance(ch, dict):
+            continue
+        cast = ch.get("cast")
+        if not isinstance(cast, list):
+            continue
+        for cid in cast:
+            if isinstance(cid, str) and cid.strip() and cid.lower() not in known:
+                out.add(cid)
+    return out
+
+
+async def _reconcile_cast(script: dict, characters: list) -> tuple:
+    """Defence-in-depth fallback: an LLM pass that maps unknown cast IDs to
+    existing characters or adds new ones. Called after Phase 2's own retry;
+    ideally never fires. If it does fire, it appends new character descriptions
+    so the caller can extend the continuity anchor.
+
+    Mutates script["chunks"] in place. Returns
+    (characters, script, added_anchor_descriptions)."""
+    from services.llm import ask_json_fast
+
+    chunks = script.get("chunks")
+    if not isinstance(chunks, list) or not chunks:
+        return characters, script, []
+
+    known = {c["id"].lower() for c in characters
+             if isinstance(c, dict) and isinstance(c.get("id"), str) and c["id"].strip()}
+
+    unknown = {}
+    for i, ch in enumerate(chunks):
+        if not isinstance(ch, dict):
+            continue
+        cast = ch.get("cast")
+        if not isinstance(cast, list):
+            continue
+        for cid in cast:
+            if not isinstance(cid, str) or not cid.strip():
+                continue
+            if cid.lower() in known:
+                continue
+            excerpt = (ch.get("visual") or ch.get("video_prompt") or ch.get("voiceover") or "")[:200]
+            unknown.setdefault(cid, []).append(
+                f"  scene {i} ({ch.get('beat', '?')}): {excerpt}")
+
+    if not unknown:
+        return characters, script, []
+
+    print(f"[script] reconciling {len(unknown)} unknown cast id(s): {sorted(unknown)}",
+          flush=True)
+
+    seeded_str = "\n".join(
+        f"  {c['id']} | {c.get('name', '')} | {(c.get('description') or '')[:140]}"
+        for c in characters
+    ) or "  (none — this story has no seeded characters)"
+
+    unknown_str = "\n".join(
+        f"'{cid}':\n" + "\n".join(excerpts[:4])
+        for cid, excerpts in unknown.items()
+    )
+
+    prompt = f"""A story script uses cast IDs that are not in the character roster.
+
+SEEDED CHARACTERS (id | name | description):
+{seeded_str}
+
+UNKNOWN IDs AND WHERE THEY APPEAR:
+{unknown_str}
+
+For each unknown ID, choose ONE action:
+- "map" — it is clearly an alias for a seeded character: same person, same role,
+  described identically in the scene text. Provide the closest seeded id.
+- "add" — it is a genuinely new character. Write a dense VISUAL description.
+
+Prefer "add" when in doubt. A wrong merge silently corrupts two characters for
+the whole render; an extra character entry is harmless.
+
+Return ONLY valid JSON:
+{{
+  "map": {{"<unknown_id>": "<seeded_id>"}},
+  "add": [
+    {{"id": "<unknown_id>", "name": "<display name>",
+      "description": "<dense VISUAL description>"}}
+  ]
+}}"""
+
+    try:
+        data = await ask_json_fast(
+            "You reconcile a story's cast list. Return ONLY JSON.",
+            prompt, session="cast-reconcile")
+    except Exception as e:
+        print(f"[script] cast reconcile LLM unavailable ({str(e)[:140]}) — "
+              f"dropping unknown cast ids", flush=True)
+        for ch in chunks:
+            if isinstance(ch, dict) and isinstance(ch.get("cast"), list):
+                ch["cast"] = [c for c in ch["cast"]
+                              if isinstance(c, str) and c.lower() in known]
+        script["chunks"] = chunks
+        return characters, script, []
+
+    id_map = data.get("map") if isinstance(data.get("map"), dict) else {}
+    new_chars = data.get("add") if isinstance(data.get("add"), list) else []
+
+    renamed = 0
+    for ch in chunks:
+        if not isinstance(ch, dict) or not isinstance(ch.get("cast"), list):
+            continue
+        new_cast = []
+        for cid in ch["cast"]:
+            if not isinstance(cid, str):
+                continue
+            mapped = id_map.get(cid, cid)
+            if mapped != cid:
+                renamed += 1
+            new_cast.append(mapped)
+        seen, deduped = set(), []
+        for cid in new_cast:
+            key = cid.lower()
+            if key not in seen:
+                seen.add(key)
+                deduped.append(cid)
+        ch["cast"] = deduped
+
+    added, added_anchor_descriptions = 0, []
+    for c in new_chars:
+        if not isinstance(c, dict):
+            continue
+        cid = (c.get("id") or "").strip()
+        name = (c.get("name") or "").strip()
+        desc = (c.get("description") or "").strip()
+        if not cid or not name or not desc or cid.lower() in known:
+            continue
+        characters.append({"id": cid, "name": name, "description": desc})
+        known.add(cid.lower())
+        added += 1
+        added_anchor_descriptions.append(f"{name}: {desc}")
+
+    still_unknown = set()
+    for ch in chunks:
+        if isinstance(ch, dict) and isinstance(ch.get("cast"), list):
+            for cid in ch["cast"]:
+                if isinstance(cid, str) and cid.lower() not in known:
+                    still_unknown.add(cid)
+    if still_unknown:
+        print(f"[script] dropping unresolvable cast ids after reconcile: "
+              f"{sorted(still_unknown)}", flush=True)
+        for ch in chunks:
+            if isinstance(ch, dict) and isinstance(ch.get("cast"), list):
+                ch["cast"] = [c for c in ch["cast"]
+                              if isinstance(c, str) and c.lower() in known]
+
+    script["chunks"] = chunks
+    print(f"[script] cast reconciliation: renamed={renamed}, added={added}", flush=True)
+    return characters, script, added_anchor_descriptions
+
+
+def _fallback_script(story):
+    """Deterministic script built from the story's own fields, used when
+    script generation fails outright. Produces a valid chunk list so produce
+    can still run."""
+    chars = story.get("characters") or []
+    def _line(k, d=""):
+        v = (story.get(k) or "").strip() or d
+        return v[:280]
+    return {
+        "chunks": [
+            {"beat": "hook", "voiceover": _line("conflict", _line("setting")),
+             "visual": story.get("setting", ""), "cast": [],
+             "camera": "zoom_in", "emotion": "storytelling",
+             "music_mood": "devotional", "video_prompt": story.get("setting", "")},
+            {"beat": "story", "voiceover": _line("climax", _line("conflict")),
+             "visual": story.get("setting", ""), "cast": [],
+             "camera": "zoom_in", "emotion": "storytelling",
+             "music_mood": "suspense", "video_prompt": story.get("setting", "")},
+            {"beat": "lesson", "voiceover": _line("moral", _line("resolution")),
+             "visual": story.get("setting", ""), "cast": [],
+             "camera": "static", "emotion": "storytelling",
+             "music_mood": "moral", "video_prompt": story.get("setting", "")},
+        ],
+        "character_sheet": {"anchor": "; ".join(
+            f"{c.get('name')}: {c.get('description')}" for c in chars
+            if isinstance(c, dict) and c.get("name") and c.get("description"))},
+        "characters": chars,
+        "voice": {"language": "hi", "tone": "Warm storytelling"},
+        "music": {"instruments": ["sitar", "tabla"]},
+        "cta_text": "Follow for more stories",
+        "_fallback": True,
+    }
 
 
 async def run_script_job(job, setp):
@@ -68,17 +428,177 @@ async def run_script_job(job, setp):
     if not story:
         raise RuntimeError("story not found")
     channel = await db.channels.find_one({"_id": story["channel_id"]})
-    await db.stories.update_one({"_id": story_id},
-                                {"$set": {"status": "scripting", "stage": "Writing script", "error": ""}})
+
+    await db.stories.update_one(
+        {"_id": story_id},
+        {"$set": {"status": "scripting", "stage": "Writing script", "error": ""}},
+    )
+
+    cost = 0.0
+
+    # ── Phase 1: plan the character roster ───────────────────────────────────
+    await setp(10, "Planning character roster")
+    try:
+        roster, plan_cost = await agents.plan_cast(story, channel or {})
+        cost += plan_cost
+    except Exception as e:
+        print(f"[script] cast planning failed ({str(e)[:140]}) — "
+              f"using the seeded roster only", flush=True)
+        roster = [c for c in (story.get("characters") or [])
+                  if isinstance(c, dict) and c.get("name") and c.get("description")]
+
+    print(f"[script] roster planned: {[c['id'] for c in roster]}", flush=True)
+
+    # ── Phase 2: write the script with the roster pinned ────────────────────
     await setp(20, "Writing retention script")
-    script, cost = await agents.write_script(story, channel or {},
-                                             int(story.get("target_seconds") or 90))
-    cs = script.get("character_sheet") or {}
-    current_sheet = story.get("character_sheet") or {}
-    anchor = (current_sheet.get("anchor") if current_sheet.get("locked") else "") or cs.get("anchor", "")
+    try:
+        script, write_cost = await agents.write_script(
+            story, channel or {}, int(story.get("target_seconds") or 90),
+            roster=roster)
+        cost += write_cost
+    except Exception as e:
+        print(f"[script] LLM write failed ({str(e)[:140]}) — "
+              f"building a minimal script from story fields", flush=True)
+        script = _fallback_script(story)
+
+    # ── Verification: unknown cast IDs → one retry with the offenders named ──
+    unknown = _find_unknown_casts(script, roster)
+    if unknown:
+        print(f"[script] Phase 2 emitted unknown cast IDs: {sorted(unknown)} — "
+              f"retrying once with these rejected", flush=True)
+        try:
+            retry_script, retry_cost = await agents.write_script(
+                story, channel or {}, int(story.get("target_seconds") or 90),
+                roster=roster, reject_ids=sorted(unknown))
+            cost += retry_cost
+            retry_unknown = _find_unknown_casts(retry_script, roster)
+            if len(retry_unknown) < len(unknown):
+                script = retry_script
+                unknown = retry_unknown
+        except Exception as e:
+            print(f"[script] Phase 2 retry failed ({str(e)[:140]})", flush=True)
+
+    # ── Extract characters from Phase 2 (fall back to seeded roster) ────────
+    characters = [c for c in (script.get("characters") or [])
+                  if isinstance(c, dict) and c.get("name") and c.get("description")]
+    if not characters:
+        seed_chars = [c for c in (story.get("characters") or [])
+                      if isinstance(c, dict) and c.get("name") and c.get("description")]
+        if seed_chars:
+            characters = seed_chars
+            print(f"[script] LLM omitted 'characters' — reused {len(seed_chars)} "
+                  f"from the story record", flush=True)
+    # If the roster is populated and Phase 2 returned no characters, seed from
+    # the roster too — it's the same data, produced one call earlier.
+    if not characters and roster:
+        characters = [dict(c) for c in roster]
+        print(f"[script] using planned roster as character set "
+              f"({len(characters)} entries)", flush=True)
+
+    # ── Reconciliation (defence in depth) ───────────────────────────────────
+    characters, script, added_anchor_descriptions = await _reconcile_cast(script, characters)
+
+    # ── Deterministic content-quality gate ───────────────────────────────────
+    # Schema enforces shape; this catches semantic garbage (repeated lines,
+    # wildly wrong chunk count, missing beats). Retry once with the specific
+    # problems named; hard-fail if duplicates persist, because rendering a
+    # video whose narration is the same line 6 times is worse than no video.
+    quality = _script_quality_issues(script, int(story.get("target_seconds") or 90))
+    if quality:
+        print(f"[script] content quality issues: {quality}", flush=True)
+        try:
+            retry_script, retry_cost = await agents.write_script(
+                story, channel or {}, int(story.get("target_seconds") or 90),
+                roster=characters, quality_nudge=quality)
+            cost += retry_cost
+            retry_quality = _script_quality_issues(
+                retry_script, int(story.get("target_seconds") or 90))
+            if len(retry_quality) < len(quality):
+                script = retry_script
+                quality = retry_quality
+                print(f"[script] quality retry improved: "
+                      f"{quality or 'clean'}", flush=True)
+            else:
+                print(f"[script] quality retry did not improve "
+                      f"({retry_quality}); keeping original", flush=True)
+        except Exception as e:
+            print(f"[script] quality retry failed ({str(e)[:140]})", flush=True)
+
+    if quality.get("duplicate_voiceovers") and len(quality["duplicate_voiceovers"]) >= 3:
+        raise ValueError(
+            f"Script has {len(quality['duplicate_voiceovers'])} duplicate "
+            f"voiceovers after retry — refusing to render. Duplicates: "
+            f"{[(a, b, t[:40]) for a, b, t in quality['duplicate_voiceovers'][:3]]}. "
+            f"This is a model failure — retry, or switch OLLAMA_MODEL."
+        )
+    if quality.get("chunk_count_out_of_range"):
+        actual, lo, hi = quality["chunk_count_out_of_range"]
+        print(f"[script] WARNING: {actual} chunks outside expected {lo}..{hi}",
+              flush=True)
+
+    # ── Final gate: after reconciliation there must be no unknown IDs ───────
+    remaining = _find_unknown_casts(script, characters)
+    if remaining:
+        raise ValueError(
+            f"Script generation produced cast IDs unknown to the roster even "
+            f"after reconciliation: {sorted(remaining)}. "
+            f"Roster: {[c.get('id') for c in characters]}. "
+            f"This is a model failure — retry, or switch OLLAMA_MODEL."
+        )
+
+    # ── Empty-visual gate ───────────────────────────────────────────────────
+    empty = _find_empty_visuals(script)
+    if empty:
+        print(f"[script] {len(empty)} chunk(s) have empty visual: {empty} — "
+              f"filling from voiceover", flush=True)
+        for i in empty:
+            ch = script["chunks"][i]
+            voice = (ch.get("voiceover") or "").strip()
+            beat = ch.get("beat") or "story"
+            seed = voice.split(".")[0].split("?")[0].strip()[:200]
+            ch["visual"] = (f"{beat.capitalize()} scene. {seed}"
+                            if seed else f"{beat.capitalize()} scene.")
+            if not (ch.get("video_prompt") or "").strip():
+                ch["video_prompt"] = ch["visual"]
+        print(f"[script] filled {len(empty)} empty visual(s)", flush=True)
+
+    # ── Cast-metadata drift fix (one batched LLM call) ──────────────────────
+    try:
+        await _fix_cast_metadata(script, characters)
+    except Exception as e:
+        print(f"[script] cast metadata fix failed ({str(e)[:140]}) — "
+              f"keeping existing cast", flush=True)
+
+
+    # ── Sheet + anchor ──────────────────────────────────────────────────────
+    raw_sheet = script.get("character_sheet")
+    if isinstance(raw_sheet, str) and raw_sheet.strip():
+        print("[script] LLM returned character_sheet as a string; "
+              "normalizing to {anchor}", flush=True)
+    cs = _as_sheet_dict(raw_sheet)
+
+    current_sheet = _as_sheet_dict(story.get("character_sheet"))
+    if current_sheet.get("locked") and (current_sheet.get("anchor") or "").strip():
+        anchor = current_sheet["anchor"]
+    elif (cs.get("anchor") or "").strip():
+        anchor = cs["anchor"]
+        for extra in added_anchor_descriptions:
+            anchor = (anchor.rstrip("; ") + "; " + extra).strip("; ")
+    elif characters:
+        anchor = "; ".join(f"{c['name']}: {c['description']}" for c in characters)
+    else:
+        anchor = ""
+
+    if not characters and not anchor.strip():
+        raise ValueError("Script generation returned no character descriptions — "
+                         "retry, or check the LLM output.")
     script["character_sheet"] = {**cs, "anchor": anchor}
+
     update = {
-        "script": script, "status": "script_ready", "stage": "Script ready",
+        "script": script,
+        "status": "script_ready",
+        "stage": "Script ready",
+        "characters": characters,
         "character_sheet": {
             "anchor": anchor,
             "text": anchor,
@@ -87,22 +607,40 @@ async def run_script_job(job, setp):
         },
         "updated_at": utcnow(),
     }
-    await db.stories.update_one({"_id": story_id}, {"$set": update, "$inc": {
-        "cost.llm": round(cost, 5), "cost.total": round(cost, 5)}})
+    await db.stories.update_one(
+        {"_id": story_id},
+        {"$set": update, "$inc": {"cost.llm": round(cost, 5),
+                                  "cost.total": round(cost, 5)}},
+    )
+
+
+
+
 
 
 async def run_script_segment_job(job, setp):
-    """LLM-segment a pasted freeform script into scenes + cast + character sheet (CPU model)."""
     story_id = job["ref_id"]
     story = await db.stories.find_one({"_id": story_id})
     if not story:
         raise RuntimeError("story not found")
     channel = await db.channels.find_one({"_id": story["channel_id"]})
-    await db.stories.update_one({"_id": story_id},
-        {"$set": {"status": "scripting", "stage": "Segmenting your script (local CPU LLM)", "error": ""}})
+    await db.stories.update_one(
+        {"_id": story_id},
+        {"$set": {"status": "scripting",
+                  "stage": "Segmenting your script (local CPU LLM)", "error": ""}},
+    )
     await setp(20, "Reading & segmenting your script")
-    data, cost = await agents.segment_script(story, channel or {},
-                                             int(story.get("target_seconds") or 90))
+    # Count explicit scene headers so the LLM produces one chunk per scene
+    # instead of compressing. Falls back to duration-based chunking if the
+    # source has no structure.
+    from script_parser import count_scene_markers
+    preserve = count_scene_markers(story.get("source_text") or "")
+    if preserve >= 3:
+        print(f"[segment] source has {preserve} scene markers — "
+              f"asking LLM for {preserve} chunks, no merging", flush=True)
+    data, cost = await agents.segment_script(
+        story, channel or {}, int(story.get("target_seconds") or 90),
+        preserve_scenes=preserve)
 
     chunks = [c for c in (data.get("chunks") or []) if isinstance(c, dict)][:24]
     for c in chunks:
@@ -124,18 +662,27 @@ async def run_script_segment_job(job, setp):
     await setp(80, f"Structured into {len(chunks)} scenes")
     title = (data.get("title") or "").strip()
     update = {
-        "script": script, "status": "script_ready",
+        "script": script,
+        "status": "script_ready",
         "stage": f"Segmented into {len(chunks)} scenes — ready to render",
         "characters": characters,
-        "character_sheet": {"anchor": anchor, "text": anchor, "locked": bool(anchor),
+        "character_sheet": {"anchor": anchor, "text": anchor,
+                            "locked": bool(anchor),
                             "visuals_stale": False, "version": 1},
         "updated_at": utcnow(),
     }
     if title and not (story.get("title_english") or "").strip():
         update["title_english"] = title[:100]
         update["title_hindi"] = title
-    await db.stories.update_one({"_id": story_id}, {"$set": update, "$inc": {
-        "cost.llm": round(cost, 5), "cost.total": round(cost, 5)}})
+    await db.stories.update_one(
+        {"_id": story_id},
+        {"$set": update, "$inc": {"cost.llm": round(cost, 5),
+                                  "cost.total": round(cost, 5)}},
+    )
+
+
+
+
 
 
 async def run_produce_job(job, setp):
@@ -147,7 +694,8 @@ async def run_segment_fix_job(job, setp):
     from pipeline import regenerate_segment
     payload = job.get("payload") or {}
     await regenerate_segment(job["ref_id"], int(payload.get("index", 0)), setp,
-                             kind=str(payload.get("kind") or "all"), notes=str(payload.get("notes") or ""))
+                             kind=str(payload.get("kind") or "all"),
+                             notes=str(payload.get("notes") or ""))
 
 
 async def run_edit_request_job(job, setp):
@@ -185,7 +733,6 @@ async def run_publish_job(job, setp):
     meta = story.get("metadata", {})
     title = meta.get("title") or story.get("title_english") or story.get("title_hindi", "Story")
     desc = meta.get("description", "")
-    # YouTube requires disclosure for meaningful AI-generated content
     desc = desc + "\n\nThis video contains AI-generated visuals and voice-over."
     tags = meta.get("hashtags", [])
     channel = await db.channels.find_one({"_id": story["channel_id"]})
@@ -194,18 +741,22 @@ async def run_publish_job(job, setp):
     await setp(30, f"Uploading to {platform}")
     if platform == "youtube":
         if not social.cred_status()["youtube"]:
-            raise RuntimeError("YouTube credentials missing in backend/.env (YOUTUBE_CLIENT_ID, YOUTUBE_CLIENT_SECRET, YOUTUBE_REFRESH_TOKEN)")
+            raise RuntimeError("The story owner's YouTube channel is not connected — "
+                               "connect it in Settings → Integrations")
         thumb = MEDIA_ROOT / "thumbs" / f"{story_id}.jpg"
         result = await _aio.to_thread(
             social.yt_upload, video_path, title, desc, tags,
             bool((channel or {}).get("is_kids")), thumb)
     elif platform == "instagram":
         if not social.cred_status()["instagram"]:
-            raise RuntimeError("Instagram not connected — add a long-lived access token + user ID in Settings → Integrations")
+            raise RuntimeError("The story owner's Instagram account is not connected — add a "
+                               "long-lived access token + user ID in Settings → Integrations")
         if not base:
             raise RuntimeError("PUBLIC_BASE_URL not set — Instagram needs a public video URL")
-        video_url = f"{base.rstrip('/')}{final}"
-        thumb_url = f"{base.rstrip('/')}/api/media/thumbs/{story_id}.jpg"
+        # Media requires a session; Instagram fetches via expiring signed links instead.
+        from auth import sign_media_path
+        video_url = f"{base.rstrip('/')}{sign_media_path(final.split('?')[0])}"
+        thumb_url = f"{base.rstrip('/')}{sign_media_path(f'/api/media/thumbs/{story_id}.jpg')}"
         caption = f"{title}\n\n{desc}\n\n" + " ".join(f"#{t}" for t in tags[:12])
         result = await _aio.to_thread(social.ig_publish, video_url, caption, thumb_url)
     else:
@@ -213,7 +764,8 @@ async def run_publish_job(job, setp):
 
     await db.stories.update_one({"_id": story_id}, {"$set": {
         f"publish.{platform}": {**result, "published_at": utcnow().isoformat()},
-        "status": "published", "stage": f"Published to {platform}", "updated_at": utcnow()}})
+        "status": "published", "stage": f"Published to {platform}",
+        "updated_at": utcnow()}})
     await setp(95, f"Published to {platform}")
 
 
@@ -237,7 +789,7 @@ async def run_news_job(job, setp):
     items = await news.fetch_items()
     await setp(20, f"{len(items)} items fetched")
     today = utcnow().strftime("%Y-%m-%d")
-    deadline = _time.time() + 6 * 60  # stay within quota-friendly window
+    deadline = _time.time() + 6 * 60
     created, deferred = 0, 0
     budget = items[:14]
     for i, item in enumerate(budget):

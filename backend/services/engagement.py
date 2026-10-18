@@ -29,6 +29,24 @@ Return JSON: {{"decisions": [{{"index": int, "needs_reply": bool, "action": str,
 
 
 async def sync_once(channel_name: str = "StoryForge") -> dict:
+    """Sync every account that has linked its own channel/account, one at a time."""
+    from services import social_accounts
+    total = {"fetched": 0, "drafts": 0, "skipped": 0}
+    for owner_id in await social_accounts.connected_owners():
+        tok = await social_accounts.bind_owner(owner_id)
+        try:
+            one = await _sync_owner(owner_id, channel_name)
+        except Exception as e:
+            print(f"[engagement] sync for {owner_id} failed: {str(e)[:150]}")
+            continue
+        finally:
+            social.unbind(tok)
+        for k in total:
+            total[k] += one.get(k, 0)
+    return total
+
+
+async def _sync_owner(owner_id: str, channel_name: str) -> dict:
     from db import db
     from models import SocialComment, utcnow
 
@@ -37,10 +55,10 @@ async def sync_once(channel_name: str = "StoryForge") -> dict:
     raw = []
     if creds["youtube"]:
         published = [s for s in await db.stories.find(
-            {"publish.youtube.video_id": {"$exists": True}}).to_list(20)]
+            {"owner_id": owner_id, "publish.youtube.video_id": {"$exists": True}}).to_list(20)]
         for s in published:
             try:
-                raw += [(c, s["id"], "youtube") for c in social.yt_list_comments(s["publish"]["youtube"]["video_id"])]
+                raw += [(c, s.get("id") or s["_id"], "youtube") for c in social.yt_list_comments(s["publish"]["youtube"]["video_id"])]
             except Exception as e:
                 print(f"[engagement] yt comments failed: {str(e)[:120]}")
     if creds["instagram"]:
@@ -73,7 +91,7 @@ async def sync_once(channel_name: str = "StoryForge") -> dict:
         dec = decisions.get(i, {})
         needs_reply = bool(dec.get("needs_reply")) and bool(dec.get("reply"))
         doc = SocialComment(
-            platform=platform, story_id=story_id, video_id=c.get("video_id", ""),
+            platform=platform, story_id=story_id, video_id=c.get("video_id", ""), owner_id=owner_id,
             comment_id=c["comment_id"], author=c.get("author", ""), text=c.get("text", ""),
             likes=c.get("likes", 0),
             triage={"action": dec.get("action", "acknowledge"),

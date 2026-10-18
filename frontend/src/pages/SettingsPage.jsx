@@ -1,5 +1,5 @@
 import { useState, useEffect } from "react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { CheckCircle2, Instagram, KeyRound, Loader2, Plug, RefreshCw, ShieldCheck, ShieldAlert, XCircle, Youtube } from "lucide-react";
 import { api, usePoll } from "@/lib/api";
 import { Badge } from "@/components/ui/badge";
@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { toast } from "sonner";
 import { EngineSettingsCard, GenerationDiagnostics } from '../components/MediaEngines';
+import { connectYouTube, disconnectYouTube } from "@/lib/social";
 
 const KEY_LABELS = {
   STUDIO_API_TOKEN: "Your Studio — only for a future HTTP API; not needed for the local worker on server27",
@@ -158,10 +159,10 @@ function InstagramCard({ ig, refreshIg }) {
 
       {ig?.connected ? (
         <div className="mt-4 space-y-3 text-xs text-slate-400">
-          <div>User ID: <span className="font-mono2 text-slate-200">{ig.user_id}</span> <span className="text-slate-600">({ig.source})</span></div>
+          <div>User ID: <span className="font-mono2 text-slate-200">{ig.user_id}</span></div>
           <div>Token: <span className="font-mono2 text-slate-200">{ig.token_hint}</span></div>
           {ig.error && <div className="text-orange-300">{ig.error}</div>}
-          <p>Reels publish to this account as soon as a story is approved and you hit “Upload to Instagram Reels”.</p>
+          <p>This is <span className="text-slate-200">your own</span> Instagram account — your approved stories publish here when you hit “Upload to Instagram Reels”. Other users link their own.</p>
           <Button data-testid="instagram-disconnect-button" variant="outline" size="sm" className="border-rose-500/40 text-rose-300 hover:bg-rose-500/10" onClick={disconnect}>
             <XCircle className="mr-1.5 h-3.5 w-3.5" /> Disconnect
           </Button>
@@ -183,24 +184,49 @@ function InstagramCard({ ig, refreshIg }) {
   );
 }
 
-function YouTubeCard({ creds }) {
+function YouTubeCard({ creds, refreshCreds }) {
+  const yt = creds?.accounts?.youtube || {};
+  const [busy, setBusy] = useState(false);
+  const disconnect = async () => {
+    if (!window.confirm(`Disconnect ${yt.title || "your YouTube channel"}?`)) return;
+    setBusy(true);
+    try { await disconnectYouTube(); await refreshCreds(); } catch (e) { toast.error("Disconnect failed"); } finally { setBusy(false); }
+  };
   return (
     <div data-testid="youtube-settings-card" className="card-glow rounded-2xl border border-red-500/20 bg-[#12141F] p-6">
       <div className="flex items-center gap-2">
         <Youtube className="h-5 w-5 text-red-500" />
         <h3 className="font-display text-lg font-semibold text-slate-100">YouTube Shorts</h3>
         <Badge data-testid="youtube-status-badge" className={`border text-[10px] ${creds?.youtube ? "border-emerald-600/50 bg-emerald-950/60 text-emerald-300" : "border-amber-500/40 bg-amber-950/30 text-amber-300"}`}>
-          {creds?.youtube ? "connected" : "needs OAuth consent"}
+          {creds?.youtube ? `connected${yt.title ? ` · ${yt.title}` : ""}` : "not connected"}
         </Badge>
       </div>
-      <p className="mt-4 text-xs leading-relaxed text-slate-400">
-        One-time OAuth (Data API v3): add the redirect URI in Google Cloud Console, authorize access, and the refresh token is stored automatically. Shorts upload then works from any approved story. Client ID/Secret can be pasted in the vault above.
-      </p>
-      <Link to="/social">
-        <Button data-testid="youtube-manage-link" variant="outline" size="sm" className="mt-4 border-red-500/40 text-red-300 hover:bg-red-500/10">
-          <ShieldCheck className="mr-1.5 h-3.5 w-3.5" /> Manage connection
-        </Button>
-      </Link>
+      {creds?.youtube ? (
+        <div className="mt-4 space-y-3 text-xs text-slate-400">
+          <p>Your approved stories upload to <span className="text-slate-200">{yt.title || "your channel"}</span>. This link is yours alone — other users connect their own channels.</p>
+          <div className="flex flex-wrap gap-2">
+            <Link to="/social">
+              <Button data-testid="youtube-manage-link" variant="outline" size="sm" className="border-red-500/40 text-red-300 hover:bg-red-500/10">
+                <ShieldCheck className="mr-1.5 h-3.5 w-3.5" /> Comments &amp; engagement
+              </Button>
+            </Link>
+            <Button data-testid="youtube-disconnect-button" variant="outline" size="sm" disabled={busy} onClick={disconnect} className="border-rose-500/40 text-rose-300 hover:bg-rose-500/10">
+              <XCircle className="mr-1.5 h-3.5 w-3.5" /> Disconnect
+            </Button>
+          </div>
+        </div>
+      ) : (
+        <div className="mt-4 space-y-3 text-xs leading-relaxed text-slate-400">
+          <p>Link <span className="text-slate-200">your own</span> YouTube channel: sign in with the Google account that owns the channel and approve access. Shorts from your approved stories then upload there.</p>
+          {creds?.youtube_oauth_setup ? (
+            <Button data-testid="youtube-connect-button" onClick={connectYouTube} className="bg-red-600 font-semibold text-white hover:bg-red-500">
+              <Youtube className="mr-1.5 h-4 w-4" /> Connect my YouTube channel
+            </Button>
+          ) : (
+            <p className="text-amber-300">YouTube connect isn't set up on this server yet (the admin must add YOUTUBE_CLIENT_ID / SECRET).</p>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -280,7 +306,15 @@ function RouterHealthCard({ routerStatus, refresh }) {
 export default function SettingsPage() {
   const [ig, refreshIg] = usePoll("/settings/instagram", 20000);
   const [keys, refreshKeys] = usePoll("/settings/api-keys", 30000);
-  const [creds] = usePoll("/social/credentials", 30000);
+  const [creds, refreshCreds] = usePoll("/social/credentials", 30000);
+  const [params, setParams] = useSearchParams();
+  useEffect(() => {
+    if (params.get("youtube") === "connected") {
+      toast.success("YouTube channel connected");
+      refreshCreds();
+      setParams({}, { replace: true });
+    }
+  }, [params, setParams, refreshCreds]);
   const [routerStatus] = usePoll("/router-status", 30000);
   const [sched, refreshSched] = usePoll("/settings/scheduler", 30000);
 
@@ -297,7 +331,7 @@ export default function SettingsPage() {
 
       <div className="grid gap-5 lg:grid-cols-2">
         <InstagramCard ig={ig} refreshIg={refreshIg} />
-        <YouTubeCard creds={creds} />
+        <YouTubeCard creds={creds} refreshCreds={refreshCreds} />
       </div>
 
       <SchedulerCard sched={sched} refreshSched={refreshSched} />

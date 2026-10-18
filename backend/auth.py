@@ -1,6 +1,9 @@
 """Google Sign-In: the browser gets a Google ID token, we verify it directly with Google."""
 import asyncio
+import hashlib
+import hmac
 import secrets
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 import os
@@ -17,7 +20,8 @@ SESSION_DAYS = 7
 
 auth_router = APIRouter(prefix="/api/auth")
 
-EXEMPT_PREFIXES = ("/api/auth", "/api/oauth/callback", "/api/media-health")
+# The Razorpay webhook is authenticated by its HMAC signature, not a session.
+EXEMPT_PREFIXES = ("/api/auth", "/api/oauth/callback", "/api/media-health", "/api/payments/webhook")
 
 
 def _email_set(var):
@@ -38,11 +42,77 @@ def auth_required():
     return os.environ.get("AUTH_REQUIRED", "").strip().lower() in ("1", "true", "yes")
 
 
-def email_allowed(email):
-    """ALLOWED_EMAILS empty = any verified Google account may sign in. Admins are always allowed."""
-    email = (email or "").strip().lower()
-    allowed = _email_set("ALLOWED_EMAILS")
-    return not allowed or email in allowed or email in admin_emails()
+# ---------- access allowlist ----------
+# Strict: only admins, ALLOWED_EMAILS (.env) and the admin-managed list in
+# db.settings {"key": "access_allowlist"} may use the app. An empty list means
+# admins only. Checked on every request, so removing an email revokes access.
+ALLOWLIST_KEY = "access_allowlist"
+_ALLOW_CACHE = {"emails": set(), "ts": 0.0}
+_ALLOW_TTL = 15.0
+
+
+def normalize_email(email):
+    return (email or "").strip().lower()
+
+
+async def allowlist_emails() -> set:
+    if time.monotonic() - _ALLOW_CACHE["ts"] > _ALLOW_TTL:
+        doc = await db.settings.find_one({"key": ALLOWLIST_KEY}) or {}
+        _ALLOW_CACHE["emails"] = {normalize_email(e) for e in doc.get("emails", []) if e}
+        _ALLOW_CACHE["ts"] = time.monotonic()
+    return _ALLOW_CACHE["emails"]
+
+
+def invalidate_allowlist():
+    _ALLOW_CACHE["ts"] = 0.0
+
+
+async def email_allowed(email):
+    """Admins are always allowed; everyone else must be on the allowlist."""
+    email = normalize_email(email)
+    if not email:
+        return False
+    return (email in admin_emails() or email in _email_set("ALLOWED_EMAILS")
+            or email in await allowlist_emails())
+
+
+# ---------- signed media links (Instagram must fetch videos without a session) ----------
+def _media_secret() -> bytes:
+    return (os.environ.get("MEDIA_URL_SECRET") or os.environ.get("RAZORPAY_WEBHOOK_SECRET")
+            or google_client_id() or "storyforge").encode()
+
+
+def _media_sig(path: str, exp: int) -> str:
+    return hmac.new(_media_secret(), f"{path}|{exp}".encode(), hashlib.sha256).hexdigest()[:32]
+
+
+def sign_media_path(path: str, ttl_seconds: int = 86400) -> str:
+    """Return ``path`` (e.g. /api/media/final/x.mp4) with an expiring signature."""
+    exp = int(time.time()) + ttl_seconds
+    return f"{path}?exp={exp}&sig={_media_sig(path, exp)}"
+
+
+def media_signature_ok(path: str, exp: str, sig: str) -> bool:
+    try:
+        exp_i = int(exp)
+    except (TypeError, ValueError):
+        return False
+    return exp_i >= time.time() and hmac.compare_digest(_media_sig(path, exp_i), sig or "")
+
+
+async def session_access(request: Request):
+    """(user_id, None) for a valid session of an allowed email, else (None, (status, detail)).
+    A session whose email has been removed from the allowlist is deleted."""
+    token = _token_from(request)
+    if not token:
+        return None, (401, "login required")
+    doc = await db.user_sessions.find_one({"session_token": token}, {"_id": 0})
+    if not doc or _utc(doc.get("expires_at")) < datetime.now(timezone.utc):
+        return None, (401, "session expired — sign in again")
+    if not await email_allowed(doc.get("email")):
+        await db.user_sessions.delete_one({"session_token": token})
+        return None, (401, "access revoked — this account is not on the StoryForge access list")
+    return doc.get("user_id"), None
 
 
 def google_client_id():
@@ -78,15 +148,10 @@ async def verify_auth(request: Request):
     path = request.url.path
     if path in ("/api", "/api/") or any(path.startswith(p) for p in EXEMPT_PREFIXES):
         return
-    token = _token_from(request)
-    if not token:
-        raise HTTPException(401, "login required")
-    doc = await db.user_sessions.find_one({"session_token": token}, {"_id": 0})
-    if not doc or _utc(doc.get("expires_at")) < datetime.now(timezone.utc):
-        raise HTTPException(401, "session expired — sign in again")
-    if not email_allowed(doc.get("email")):
-        raise HTTPException(403, "this account is not allowed")
-    request.state.user_id = doc.get("user_id")
+    uid, err = await session_access(request)
+    if err:
+        raise HTTPException(*err)
+    request.state.user_id = uid
 
 
 class SessionBody(BaseModel):
@@ -113,8 +178,9 @@ async def create_session(body: SessionBody, response: Response):
     email = (data.get("email") or "").lower()
     if not email or not data.get("email_verified"):
         raise HTTPException(401, "Google account email is not verified")
-    if not email_allowed(email):
-        raise HTTPException(403, "This Google account is not allowed to use StoryForge")
+    if not await email_allowed(email):
+        print(f"[auth] sign-in blocked (not on allowlist): {email}", flush=True)
+        raise HTTPException(403, f"{email} is not on the StoryForge access list. Ask the admin to add you.")
     user = await db.users.find_one({"email": email}, {"_id": 0})
     if not user:
         user = {"user_id": f"user_{uuid.uuid4().hex[:12]}", "email": email,
@@ -127,6 +193,8 @@ async def create_session(body: SessionBody, response: Response):
             {"user_id": user["user_id"]},
             {"$set": {"name": data.get("name", user.get("name", "")),
                       "picture": data.get("picture", user.get("picture", ""))}})
+    import credits
+    await credits.grant_signup_bonus(user["user_id"])
     session_token = secrets.token_urlsafe(32)
     await db.user_sessions.insert_one({
         "user_id": user["user_id"], "email": email, "session_token": session_token,
@@ -156,14 +224,17 @@ async def me(request: Request):
         if auth_required():
             raise HTTPException(401, "login required")
         return Response(status_code=204)
-    sess = await db.user_sessions.find_one({"session_token": token}, {"_id": 0})
-    if not sess or _utc(sess.get("expires_at")) < datetime.now(timezone.utc):
-        raise HTTPException(401, "session expired — sign in again")
-    user = await db.users.find_one({"user_id": sess["user_id"]}, {"_id": 0})
+    uid, err = await session_access(request)
+    if err:
+        raise HTTPException(*err)
+    user = await db.users.find_one({"user_id": uid}, {"_id": 0})
     if not user:
         raise HTTPException(401, "user not found")
     out = {k: user.get(k) for k in ("user_id", "email", "name", "picture")}
     out["is_admin"] = is_admin_email(user.get("email"))
+    import credits
+    await credits.grant_signup_bonus(user["user_id"])
+    out["balance"] = await credits.get_balance(user["user_id"])
     return out
 
 

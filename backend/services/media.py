@@ -14,6 +14,16 @@ from services import gemini
 from services.ocr import MEDIA_ROOT
 
 SR = 44100
+
+# Loudness targets for speech-led short-form video. -16 LUFS integrated and
+# -1.5 dBTP true peak is the streaming-target envelope that keeps dialogue
+# dominant without clipping on phone speakers or platform transcode.
+_LOUDNORM_TARGET_I  = float(os.environ.get("LOUDNORM_I",  "-16"))
+_LOUDNORM_TARGET_TP = float(os.environ.get("LOUDNORM_TP", "-1.5"))
+_LOUDNORM_FILTER = (
+    f"loudnorm=I={_LOUDNORM_TARGET_I}:TP={_LOUDNORM_TARGET_TP}:LRA=11:"
+    "print_format=summary"
+)
 FPS = 30
 W, H = 1080, 1920
 TTS_PRICE_PER_CHAR = 15e-6  # tts-1 $15 / 1M chars
@@ -141,19 +151,40 @@ async def openai_tts(text: str, voice_spec: str, out_path: Path) -> float:
     raise RuntimeError(f"TTS failed after retries: {str(last_err)[:200]}")
 
 
+GTTS_TIMEOUT = float(os.environ.get("GTTS_TIMEOUT_SECONDS", "20"))
+
+
 async def gtts_tts(text: str, lang: str, out_path: Path) -> float:
+    """Last resort in the local TTS chain — the ONLY one of the three that makes a
+    real network call (translate.google.com). Every other network call in this
+    codebase already has an explicit timeout (httpx/OpenAI clients); this one
+    didn't, so on a box with no outbound internet (e.g. the local trial rig) it
+    hangs forever with no exception — which then permanently occupies a
+    SEGMENT_CONCURRENCY slot and stalls the whole render. Bound it two ways:
+    gTTS's own `timeout=` (if this version supports it) so the request itself
+    gives up, AND an outer wait_for as a backstop that turns "hung forever"
+    into a normal provider failure so the router can move on / surface the
+    error instead of the pipeline looking stuck.
+    """
     from gtts import gTTS
 
     def _gen():
-        gTTS(text=text[:2900], lang=lang if lang in ("hi", "bn", "en") else "en",
-             slow=False).save(str(out_path))
+        kwargs = dict(text=text[:2900], lang=lang if lang in ("hi", "bn", "en") else "en",
+                     slow=False)
+        try:
+            gTTS(timeout=GTTS_TIMEOUT, **kwargs).save(str(out_path))
+        except TypeError:
+            # Older gTTS without a `timeout` kwarg — the outer wait_for below
+            # still bounds our wait, even though the leaked thread/socket
+            # keeps trying in the background.
+            gTTS(**kwargs).save(str(out_path))
 
-    await asyncio.to_thread(_gen)
+    await asyncio.wait_for(asyncio.to_thread(_gen), timeout=GTTS_TIMEOUT + 10)
     return ffprobe_duration(out_path)
 
 
 async def compose_ai_clip(ai_video: Path, narration: Path, caption: Path, out: Path, dur: float,
-                          hook_card: Path = None):
+                          hook_card: Path = None, voice_volume: float = 1.0):
     """Trim/loop a video (AI or user-uploaded) to the narration length, burn captions and mix voice."""
     out.parent.mkdir(parents=True, exist_ok=True)
     fade_out = max(0.0, dur - 0.35)
@@ -177,7 +208,8 @@ async def compose_ai_clip(ai_video: Path, narration: Path, caption: Path, out: P
         inputs += ["-i", str(hook_card)]
     proc = await asyncio.create_subprocess_exec(
         "ffmpeg", "-y", *inputs,
-        "-filter_complex", fc, "-map", vmap, "-map", "1:a", "-af", "apad",
+        "-filter_complex", fc, "-map", vmap, "-map", "1:a", "-af",
+        f"apad,volume={max(0.25, min(3.0, float(voice_volume or 1.0))):.3f}",
         "-t", f"{dur:.2f}", "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
         "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
         str(out) + ".tmp.mp4", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
@@ -403,12 +435,19 @@ def _kenburns_expr(camera: str, frames: int, rate_mult: float = 1.0):
 
 async def make_segment_clip(frame: Path, narration: Path, caption: Path, out: Path,
                             camera: str, dur: float, rate_mult: float = 1.0,
-                            hook_card: Path = None, silence_pad: float = 0.0):
+                            hook_card: Path = None, silence_pad: float = 0.0,
+                            voice_volume: float = 1.0):
     out.parent.mkdir(parents=True, exist_ok=True)
     frames = max(30, round(dur * FPS))
     z, x, y = _kenburns_expr(camera or "zoom_in", frames, rate_mult)
     fade_out = max(0.0, dur - 0.35)
-    af = "apad" if silence_pad <= 0 else f"adelay={int(silence_pad * 1000)}|{int(silence_pad * 1000)},apad"
+    # Voice level: per-channel multiplier applied before the final mix.
+    # The final loudness normalization (in mix_music) brings the whole mix to
+    # -16 LUFS; voice_volume shifts the balance toward voice vs. music bed.
+    # Clamped to 0.25..3.0 so a bad config value can't silence or clip.
+    _vv = max(0.25, min(3.0, float(voice_volume or 1.0)))
+    base_af = "apad" if silence_pad <= 0 else f"adelay={int(silence_pad * 1000)}|{int(silence_pad * 1000)},apad"
+    af = f"{base_af},volume={_vv:.3f}"
     fc = (
         f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},"
         f"zoompan=z='{z}':x='{x}':y='{y}':d={frames}:s={W}x{H}:fps={FPS},"
@@ -500,7 +539,8 @@ async def mix_music(video: Path, music: Path, out: Path, total: float, volume: f
         fc = (
             f"[2:a]volume=0.06[a1];"
             f"[1:a]volume={volume},afade=t=in:st=0:d=1.5,afade=t=out:st={fade_start:.2f}:d=2.4[m];"
-            f"[0:a][m][a1]amix=inputs=3:duration=first:normalize=0[a]"
+            f"[0:a][m][a1]amix=inputs=3:duration=first:normalize=0[amixed];"
+            f"[amixed]{_LOUDNORM_FILTER}[a]"
         )
         await run_ffmpeg(
             "ffmpeg", "-y", "-i", str(video), "-stream_loop", "-1", "-i", str(music),
@@ -510,7 +550,8 @@ async def mix_music(video: Path, music: Path, out: Path, total: float, volume: f
     else:
         fc = (
             f"[1:a]volume={volume},afade=t=in:st=0:d=1.5,afade=t=out:st={fade_start:.2f}:d=2.4[m];"
-            f"[0:a][m]amix=inputs=2:duration=first:normalize=0[a]"
+            f"[0:a][m]amix=inputs=2:duration=first:normalize=0[amixed];"
+            f"[amixed]{_LOUDNORM_FILTER}[a]"
         )
         await run_ffmpeg(
             "ffmpeg", "-y", "-i", str(video), "-stream_loop", "-1", "-i", str(music),

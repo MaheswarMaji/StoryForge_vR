@@ -6,6 +6,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, APIRouter, Request
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
@@ -13,8 +14,14 @@ load_dotenv(Path(__file__).parent / ".env")
 
 from db import db
 from routes import router
-from auth import auth_router, verify_auth, optional_user_id
+from auth import (auth_router, auth_required, media_signature_ok, optional_user_id,
+                  session_access, verify_auth)
 from admin import admin_router
+import billing_admin
+import billing_common
+import coupons as coupons_module
+import payments as payments_module
+import wallet as wallet_module
 from services.ocr import MEDIA_ROOT
 import job_queue
 import tasks as tasks_mod
@@ -24,22 +31,16 @@ async def caller_keys(request: Request):
     """Per-request dependency: loads the signed-in account's key vault into
     the async context so that services/keys.get() returns only that account's
     credentials — never another user's keys."""
-    from services import keys
+    from services import keys, social, social_accounts
     uid = getattr(request.state, "user_id", None) or await optional_user_id(request)
-    if uid:
-        vals = await keys.load_for_owner(uid)
-        token = keys.set_active(vals)
-        try:
-            yield
-        finally:
-            keys.reset(token)
-    else:
-        # Unauthenticated request: set an empty context (no env bleed for provider keys)
-        token = keys.set_active({})
-        try:
-            yield
-        finally:
-            keys.reset(token)
+    # Unauthenticated request: empty contexts (no env bleed for provider keys / channels)
+    token = keys.set_active(await keys.load_for_owner(uid) if uid else {})
+    social_token = await social_accounts.bind_owner(uid) if uid else social.bind({})
+    try:
+        yield
+    finally:
+        keys.reset(token)
+        social.unbind(social_token)
 
 
 app = FastAPI(
@@ -56,11 +57,29 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+@app.middleware("http")
+async def media_gate(request: Request, call_next):
+    """Static media bypasses route dependencies, so enforce login + allowlist here.
+    Expiring signed links (Instagram publishing) are let through without a session."""
+    path = request.url.path
+    if auth_required() and path.startswith("/api/media/"):
+        q = request.query_params
+        if not media_signature_ok(path, q.get("exp"), q.get("sig")):
+            _, err = await session_access(request)
+            if err:
+                return JSONResponse({"detail": err[1]}, status_code=err[0])
+    return await call_next(request)
+
+
 api_router = APIRouter(prefix='/api')
 from routers.engines import router as engine_router
 api_router.include_router(engine_router)
 app.include_router(auth_router)
 app.include_router(admin_router)
+app.include_router(wallet_module.router)
+app.include_router(payments_module.router)
+app.include_router(coupons_module.router)
+app.include_router(billing_admin.router)
 MEDIA_ROOT.mkdir(parents=True, exist_ok=True)
 app.mount("/api/media", StaticFiles(directory=str(MEDIA_ROOT)), name="media")
 
@@ -114,14 +133,36 @@ async def seed_channels():
 
 @app.on_event("startup")
 async def startup():
+    # Local-only run: heavy CPU work (kokoro/xtts synthesis, ffmpeg via asyncio.to_thread)
+    # otherwise shares Python's default executor, capped at min(32, cores+4). Raise it so a
+    # 64-core box can actually run that much work in parallel; tune via THREAD_POOL_WORKERS.
+    from concurrent.futures import ThreadPoolExecutor
+    pool_size = int(os.environ.get("THREAD_POOL_WORKERS", str(min(48, (os.cpu_count() or 8) * 2))))
+    asyncio.get_event_loop().set_default_executor(ThreadPoolExecutor(max_workers=pool_size))
+    print(f"[startup] default executor sized to {pool_size} threads", flush=True)
     await seed_channels()
-    await _load_social_settings()
+    await _seed_billing()
     await _load_key_vault()
     await _seed_video_type_channels()
     from services.tts_defaults import migrate_channel_defaults
     await migrate_channel_defaults(db)
     tasks_mod.register_all()
     asyncio.create_task(_delayed_workers())
+
+
+async def _seed_billing():
+    await billing_common.ensure_indexes()
+    # Expired YouTube connect attempts clean themselves up.
+    await db.oauth_states.create_index("expires_at", expireAfterSeconds=0)
+    # Seed a demo coupon (idempotent) — same as NyAI
+    if not await db.coupons.find_one({"code": "WELCOME10"}):
+        await db.coupons.insert_one({
+            "id": billing_common.new_id(), "code": "WELCOME10", "discount_type": "bonus_percent",
+            "value": 10.0, "minimum_payment": 100.0, "maximum_bonus": 5000,
+            "start_date": None, "expiry_date": None, "max_total_redemptions": 0,
+            "max_user_redemptions": 1, "new_users_only": True, "active": True,
+            "redemptions": 0, "created_at": billing_common.now_iso()})
+    print(f"[startup] payments gateway mode: {payments_module.public_config()['gateway_mode']}", flush=True)
 
 
 async def _load_key_vault():
@@ -158,16 +199,8 @@ async def _seed_video_type_channels():
             print(f"[startup] seeded channel {key}", flush=True)
 
 
-async def _load_social_settings():
-    from services import social
-    doc = await db.settings.find_one({"key": "instagram"})
-    if doc and doc.get("access_token") and doc.get("user_id"):
-        social.set_ig_creds(doc["access_token"], doc["user_id"], "settings")
-        print("[social] Instagram credentials loaded from settings", flush=True)
-
-
 async def _delayed_workers():
-    await job_queue.start_workers(2)
+    await job_queue.start_workers()
     log.info("job queue workers started")
     # engagement defaults to every 6 hours — adjustable live in Settings (db.settings.scheduler)
     asyncio.create_task(_periodic("engagement", 6.0, _engagement_ready))
@@ -187,8 +220,8 @@ async def _scheduler_interval(job_type: str, default: float) -> float:
 
 
 async def _engagement_ready():
-    from services import social
-    return any(social.cred_status().values())
+    from services import social_accounts
+    return bool(await social_accounts.connected_owners())
 
 
 async def _periodic(job_type: str, default_hours: float, ready):

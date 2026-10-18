@@ -6,24 +6,16 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { toast } from "sonner";
+import { connectYouTube } from "@/lib/social";
 
 function YouTubeConnect() {
-  const [info, setInfo] = useState(null);
-  useEffect(() => {
-    api.get("/social/youtube/auth-url").then((r) => setInfo(r.data)).catch(() => {});
-  }, []);
-  if (!info) return null;
   return (
     <div data-testid="youtube-connect-card" className="rounded-2xl border border-cyan-500/25 bg-cyan-950/15 p-5">
-      <div className="font-display text-lg font-semibold text-cyan-200">Connect YouTube (one-time OAuth)</div>
-      <p className="mt-1 text-xs text-slate-400">
-        1. Add this redirect URI in Google Cloud Console → Credentials → your OAuth client:
-        <code className="ml-1 rounded bg-black/40 px-2 py-0.5 font-mono2 text-[11px] text-amber-300">{info.redirect_uri}</code>
-      </p>
-      <a data-testid="youtube-oauth-link" href={info.auth_url} className="mt-3 inline-block rounded-xl bg-cyan-500 px-4 py-2 text-sm font-semibold text-[#090A0F] hover:bg-cyan-400">
+      <div className="font-display text-lg font-semibold text-cyan-200">Connect your YouTube channel</div>
+      <p className="mt-1 text-xs text-slate-400">Sign in with the Google account that owns your channel and approve access. Only your own channel is linked — other users connect theirs.</p>
+      <button data-testid="youtube-oauth-link" onClick={connectYouTube} className="mt-3 inline-block rounded-xl bg-cyan-500 px-4 py-2 text-sm font-semibold text-[#090A0F] hover:bg-cyan-400">
         Authorize YouTube Access →
-      </a>
-      <p className="mt-2 text-[11px] text-slate-500">The refresh token is saved to backend/.env automatically after consent — then direct Shorts upload works from any approved story.</p>
+      </button>
     </div>
   );
 }
@@ -68,7 +60,7 @@ const CredCard = ({ name, label, ok, hint }) => (
       {ok ? <ShieldCheck className="h-5 w-5 text-emerald-400" /> : <ShieldAlert className="h-5 w-5 text-amber-400" />}
       {label}
     </div>
-    <p className="mt-1 text-xs text-slate-400">{ok ? "Connected — publishing and comment monitoring active" : hint}</p>
+    <p className="mt-1 text-xs text-slate-400">{hint}</p>
   </div>
 );
 
@@ -85,8 +77,8 @@ const CredCard = ({ name, label, ok, hint }) => (
       </div>
 
       <div className="grid gap-4 md:grid-cols-2">
-        <CredCard name="youtube" label="YouTube" ok={!!creds?.youtube} hint="Add YOUTUBE_CLIENT_ID/SECRET to backend/.env, then connect below (needs the redirect URI whitelisted in Google Cloud Console)" />
-        <CredCard name="instagram" label="Instagram" ok={!!creds?.instagram} hint="Not connected — open Integrations (Settings) and paste a long-lived access token + Instagram user ID" />
+        <CredCard name="youtube" label="YouTube" ok={!!creds?.youtube} hint={creds?.youtube ? `${creds?.accounts?.youtube?.title || "Your channel"} — publishing and comment monitoring active` : "Your channel is not connected yet — connect it below"} />
+        <CredCard name="instagram" label="Instagram" ok={!!creds?.instagram} hint={creds?.instagram ? `@${creds?.accounts?.instagram?.username || "your account"} — publishing and comment monitoring active` : "Not connected — open Integrations (Settings) and paste your long-lived access token + Instagram user ID"} />
       </div>
 
       {creds?.youtube_oauth_setup && !creds?.youtube && <YouTubeConnect />}

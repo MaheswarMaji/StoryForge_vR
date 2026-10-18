@@ -1,5 +1,10 @@
 """Local-first narration policy. Cloud TTS requires an explicit voice selection."""
-LOCAL_TTS_CHAIN = ('kokoro', 'xtts', 'gtts')
+import os as _os
+LOCAL_TTS_CHAIN = tuple(
+    p.strip() for p in _os.environ.get(
+        "LOCAL_TTS_CHAIN", "kokoro,xtts,gtts"
+    ).split(",") if p.strip()
+)
 DEFAULT_VOICE = 'local:auto'
 MIGRATION_KEY = 'local_tts_defaults_v1'
 OPENAI_VOICES = {'alloy', 'ash', 'coral', 'echo', 'fable', 'nova', 'onyx', 'sage', 'shimmer'}

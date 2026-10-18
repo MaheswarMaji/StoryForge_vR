@@ -71,6 +71,21 @@ async def _claim_next(idx: int):
     )
 
 
+async def _settle_tokens(job, ok: bool, reason: str = ""):
+    """Consume the video's reserved tokens on success, refund them otherwise."""
+    reservation_id = (job.get("payload") or {}).get("reservation_id")
+    if not reservation_id:
+        return
+    import credits
+    try:
+        if ok:
+            await credits.consume_reservation(reservation_id)
+        else:
+            await credits.release_reservation(reservation_id, reason)
+    except Exception as e:
+        log.error("token settlement for job %s failed: %s", job["_id"], e)
+
+
 async def _execute_job(job, idx):
     """Run one claimed job to completion and record its terminal status."""
     job_id = job["_id"]
@@ -93,6 +108,9 @@ async def _execute_job(job, idx):
         owner_id = await _keys.system_owner_id()
     owner_vals = await _keys.load_for_owner(owner_id)
     keys_token = _keys.set_active(owner_vals)
+    # Publishing / replies act on the story owner's own channel & account.
+    from services import social as _social, social_accounts as _social_accounts
+    social_token = await _social_accounts.bind_owner(owner_id)
 
     try:
         HEARTBEAT["active"] += 1
@@ -106,9 +124,11 @@ async def _execute_job(job, idx):
 
         await handler(job, setp)
         await _update(job_id, status="done", progress=100, stage="complete", finished_at=now())
+        await _settle_tokens(job, True)
     except JobCancelled:
         print(f"[queue] job {job_id} cancelled by user", flush=True)
         await _update(job_id, status="cancelled", stage="stopped by user", finished_at=now())
+        await _settle_tokens(job, False, "stopped by user")
         if job.get("ref_id") and job["ref_id"] != "system":
             await db.stories.update_one(
                 {"_id": job["ref_id"], "status": "rendering"},
@@ -118,6 +138,7 @@ async def _execute_job(job, idx):
         log.error("job %s failed: %s", job_id, message)
         await record_event(job['type'], 'pipeline', 'failed', error=e, segment=(job.get('payload') or {}).get('index'))
         await _update(job_id, status="failed", error=message, finished_at=now())
+        await _settle_tokens(job, False, "video render failed")
         coll = FAILURE_COLLECTION.get(job["type"])
         if coll and job.get("ref_id") and job["ref_id"] != "system":
             await db[coll].update_one(
@@ -127,6 +148,7 @@ async def _execute_job(job, idx):
     finally:
         generation_context.reset(context_token)
         _keys.reset(keys_token)
+        _social.unbind(social_token)
         HEARTBEAT["active"] = max(0, HEARTBEAT["active"] - 1)
         HEARTBEAT["last_beat"] = now()
 
@@ -150,9 +172,22 @@ async def recover():
         await _update(j["_id"], status="queued", stage="recovered")
 
 
-async def start_workers(n=2):
+def default_worker_count() -> int:
+    """No hard cap — configurable via JOB_WORKERS. Defaults to a fraction of cores,
+    since most job work is I/O/subprocess-bound (Ollama HTTP calls, ffmpeg, the
+    Studio subprocess) rather than CPU-bound in this process."""
+    env = os.environ.get("JOB_WORKERS", "").strip()
+    if env:
+        return max(1, int(env))
+    return max(2, min(16, (os.cpu_count() or 4)))
+
+
+async def start_workers(n=None):
+    if n is None:
+        n = default_worker_count()
     await recover()
     for i in range(n):
         asyncio.create_task(_worker(i))
     HEARTBEAT["workers"] = n
     HEARTBEAT["last_beat"] = now()
+    print(f"[queue] started {n} workers (JOB_WORKERS={os.environ.get('JOB_WORKERS', 'unset')})", flush=True)

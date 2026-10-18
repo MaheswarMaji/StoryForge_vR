@@ -65,6 +65,37 @@ async def _owned_book(request: Request, book_id: str) -> dict:
     return book
 
 
+# ---------- wallet charging ----------
+async def _active_render(story_id: str) -> bool:
+    return bool(await db.jobs.count_documents(
+        {"type": "produce", "ref_id": story_id, "status": {"$in": ["queued", "running"]}}))
+
+
+async def _reserve(story: dict):
+    """Reserve the per-video token cost from the story owner (402 if short).
+    Ownerless legacy stories are not charged."""
+    import credits
+    owner = story.get("owner_id") or ""
+    return await credits.reserve_for_video(owner, story["_id"]) if owner else None
+
+
+async def _enqueue_produce(story_id: str, label: str, res) -> Optional[str]:
+    import credits
+    job_id = await enqueue("produce", story_id, label,
+                           payload={"reservation_id": res["id"]} if res else None)
+    if not job_id and res:
+        await credits.release_reservation(res["id"], "duplicate render request")
+    return job_id
+
+
+async def _release_queued(job: dict, reason: str = "stopped before render started"):
+    """A queued job that is cancelled never reaches a worker, so refund here.
+    Running jobs are refunded by the worker when it raises JobCancelled."""
+    import credits
+    if job.get("status") == "queued":
+        await credits.release_reservation((job.get("payload") or {}).get("reservation_id"), reason)
+
+
 # ---------- health ----------
 @router.get("/")
 async def root():
@@ -82,8 +113,10 @@ async def list_channels():
 
 @router.put("/channels/{channel_id}")
 async def update_channel(channel_id: str, body: dict):
-    allowed = {"name", "description", "language", "tone", "voice", "voice_speed", "music_mood",
-               "music_volume", "safety_level", "style_prefix", "cta_text", "is_kids", "expressive_voice"}
+    allowed = {"name", "description", "language", "tone", "voice", "voice_speed",
+               "voice_volume", "music_mood",
+               "music_volume", "safety_level", "style_prefix", "cta_text", "is_kids",
+               "expressive_voice"}
     patch = {k: v for k, v in body.items() if k in allowed}
     res = await db.channels.update_one({"_id": channel_id}, {"$set": patch})
     if res.matched_count == 0:
@@ -182,9 +215,12 @@ async def produce(story_id: str, request: Request):
     s = await _owned_story(request, story_id)
     if not s.get("script", {}).get("chunks"):
         raise HTTPException(409, "generate the script first")
+    if await _active_render(story_id):
+        return {"job_id": None}
+    res = await _reserve(s)
     await db.stories.update_one({"_id": story_id}, {"$set": {"status": "rendering", "stage": "Queued", "error": ""}})
-    job_id = await enqueue("produce", story_id, f"Produce: {s.get('title_english') or s.get('title_hindi', story_id)}")
-    return {"job_id": job_id}
+    job_id = await _enqueue_produce(story_id, f"Produce: {s.get('title_english') or s.get('title_hindi', story_id)}", res)
+    return {"job_id": job_id, "tokens_reserved": (res or {}).get("amount", 0)}
 
 
 @router.post("/stories/{story_id}/stop")
@@ -201,6 +237,7 @@ async def stop_story(story_id: str, request: Request):
     await db.jobs.update_one({"_id": j["_id"]}, {"$set": {
         "status": "cancelled", "error": "stopped by user", "finished_at": utcnow()}})
     cancel_job(j["_id"])
+    await _release_queued(j)
     await db.stories.update_one(
         {"_id": story_id, "status": "rendering"},
         {"$set": {"status": "script_ready", "stage": "Stopped by user", "error": ""}})
@@ -225,6 +262,7 @@ async def cancel_job_endpoint(job_id: str, request: Request):
                              {"$set": {"status": "cancelled", "error": "stopped by user",
                                        "finished_at": utcnow()}})
     cancel_job(job_id)
+    await _release_queued(j)
     if ref_id and ref_id != "system":
         await db.stories.update_one(
             {"_id": ref_id, "status": "rendering"},
@@ -311,6 +349,7 @@ class CreateBody(BaseModel):
     title: str = ""
     source_text: str
     video_type: str = "mythology_moral"
+    channel_key: str = ""      # if set, use this channel directly (bypasses video_type)
     length_seconds: int = 90
     mode: str = "slide"  # slide | clip
     create_mode: str = "auto"  # auto (parse-verbatim / AI-write) | segment (LLM segment existing script)
@@ -320,16 +359,43 @@ class CreateBody(BaseModel):
 async def create_story(body: CreateBody, request: Request):
     from script_parser import parse_scene_script
     from services.video_types import VIDEO_TYPES
-    cfg = VIDEO_TYPES.get(body.video_type)
-    if not cfg:
-        raise HTTPException(400, "unknown video_type")
+
+    # Channel-first: if channel_key is provided, use that channel directly.
+    # Otherwise fall back to the video_type template, creating vt-{type} on
+    # first use.
+    if body.channel_key:
+        ch = await db.channels.find_one({"key": body.channel_key})
+        if not ch:
+            raise HTTPException(400, f"unknown channel_key: {body.channel_key}")
+        cfg = {
+            "name": ch.get("name") or body.channel_key,
+            "audience": ch.get("target_audience") or "General",
+            "language": ch.get("language") or "hi",
+            "tone": ch.get("tone") or "",
+            "voice": ch.get("voice") or "local:auto",
+            "music_mood": ch.get("music_mood") or "devotional",
+            "music_volume": ch.get("music_volume", 0.16),
+            "safety_level": ch.get("safety_level") or "general",
+            "is_kids": bool(ch.get("is_kids")),
+            "style_prefix": ch.get("style_prefix") or "",
+            "cta_text": ch.get("cta_text") or "",
+        }
+        skip_create = True
+    else:
+        cfg = VIDEO_TYPES.get(body.video_type)
+        if not cfg:
+            raise HTTPException(400, "unknown video_type")
+        skip_create = False
     if not body.source_text.strip():
         raise HTTPException(400, "paste a script or prompt first")
     target = max(30, min(240, int(body.length_seconds or 90)))
     mode = body.mode if body.mode in ("slide", "clip", "storyboard") else "slide"
     key = f"vt-{body.video_type}"
-    ch = await db.channels.find_one({"key": key})
-    if not ch:
+    if skip_create:
+        pass  # ch resolved from channel_key above
+    else:
+        ch = await db.channels.find_one({"key": key})
+    if not skip_create and not ch:
         ch_doc = Channel(key=key, name=cfg["name"],
                          description=f"{cfg['name']} ({cfg['audience']}) — voice & music auto-selected",
                          language=cfg["language"], tone=cfg["tone"], voice=cfg["voice"],
@@ -642,19 +708,28 @@ class BatchBody(BaseModel):
 @router.post("/stories/batch-produce")
 async def batch_produce(body: BatchBody, request: Request):
     owner_filter = await _owner_filter(request)
-    queued = []
+    queued, short = [], None
     for sid in body.ids[:30]:
         s = await db.stories.find_one({"_id": sid, **owner_filter})
         if not s or not s.get("script", {}).get("chunks"):
             continue
-        if s["status"] in ("rendering",):
+        if s["status"] in ("rendering",) or await _active_render(sid):
             continue
+        try:
+            res = await _reserve(s)
+        except HTTPException as e:
+            if e.status_code != 402:
+                raise
+            short = e.detail
+            break
         await db.stories.update_one({"_id": sid}, {"$set": {"status": "rendering", "stage": "Queued", "error": ""}})
-        await enqueue("produce", sid, f"Produce: {s.get('title_english') or s.get('title_hindi', sid)[:40]}")
-        queued.append(sid)
+        if await _enqueue_produce(sid, f"Produce: {s.get('title_english') or s.get('title_hindi', sid)[:40]}", res):
+            queued.append(sid)
     if not queued:
+        if short:
+            raise HTTPException(402, short)
         raise HTTPException(409, "no script-ready stories in selection")
-    return {"queued": len(queued)}
+    return {"queued": len(queued), "insufficient_tokens": short}
 
 
 # ---------- publishing ----------
@@ -664,9 +739,14 @@ class PublishBody(BaseModel):
 
 @router.post("/stories/{story_id}/publish")
 async def publish_story(story_id: str, body: PublishBody, request: Request):
-    await _owned_story(request, story_id)
+    story = await _owned_story(request, story_id)
     if body.platform not in ("youtube", "instagram"):
         raise HTTPException(400, "platform must be youtube|instagram")
+    from services import social_accounts
+    status = social_accounts.public(await social_accounts.load(story.get("owner_id") or ""))
+    if not status[body.platform]["connected"]:
+        whose = "your" if story.get("owner_id") == await optional_user_id(request) else "the story owner's"
+        raise HTTPException(400, f"Connect {whose} {platform_label(body.platform)} account in Settings → Integrations first")
     job_id = await enqueue("publish", story_id, f"Publish to {platform_label(body.platform)}",
                            payload={"platform": body.platform})
     return {"job_id": job_id}
@@ -677,15 +757,27 @@ def platform_label(p):
 
 
 @router.get("/social/credentials")
-async def social_credentials():
-    from services import social
-    return social.cred_status()
+async def social_credentials(request: Request):
+    """The signed-in account's own YouTube / Instagram link status (no secrets)."""
+    from services import social, social_accounts
+    uid = await optional_user_id(request)
+    return {**social.cred_status(), "accounts": social_accounts.public(await social_accounts.load(uid))}
+
+
+@router.delete("/social/youtube")
+async def disconnect_youtube(request: Request):
+    from services import social_accounts
+    uid = await optional_user_id(request)
+    if not uid:
+        raise HTTPException(401, "sign in first")
+    await social_accounts.clear(uid, "youtube")
+    return {"connected": False}
 
 
 @router.get("/social/comments")
-async def social_comments():
+async def social_comments(request: Request):
     out = []
-    async for c in db.social_comments.find().sort("created_at", -1).limit(80):
+    async for c in db.social_comments.find(await _owner_filter(request)).sort("created_at", -1).limit(80):
         d = fix(dict(c))
         if isinstance(d.get("created_at"), datetime):
             d["created_at"] = d["created_at"].isoformat()
@@ -698,11 +790,13 @@ class ReplyBody(BaseModel):
 
 
 @router.post("/social/comments/{comment_id}/reply")
-async def manual_reply(comment_id: str, body: ReplyBody):
-    doc = await db.social_comments.find_one({"comment_id": comment_id})
+async def manual_reply(comment_id: str, body: ReplyBody, request: Request):
+    doc = await db.social_comments.find_one({"comment_id": comment_id, **(await _owner_filter(request))})
     if not doc:
         raise HTTPException(404, "comment not tracked")
-    from services import social
+    from services import social, social_accounts
+    # Reply from the channel the comment was posted on (its owner's account).
+    tok = await social_accounts.bind_owner(doc.get("owner_id") or "")
     try:
         if doc["platform"] == "youtube":
             social.yt_reply(comment_id, body.text)
@@ -710,6 +804,8 @@ async def manual_reply(comment_id: str, body: ReplyBody):
             social.ig_reply(comment_id, body.text)
     except Exception as e:
         raise HTTPException(502, f"reply failed: {str(e)[:200]}")
+    finally:
+        social.unbind(tok)
     await db.social_comments.update_one(
         {"comment_id": comment_id},
         {"$set": {"reply_text": body.text, "posted": True, "handled": True,
@@ -784,10 +880,6 @@ async def save_api_keys(body: KeysBody, request: Request):
         _keys.set_active(vals)
         from services.generation import reset_provider_health
         reset_provider_health()
-        if "INSTAGRAM_ACCESS_TOKEN" in saved or "INSTAGRAM_USER_ID" in saved:
-            ak = await _keys.load_for_owner(uid)
-            social.set_ig_creds(ak.get("INSTAGRAM_ACCESS_TOKEN", ""),
-                                ak.get("INSTAGRAM_USER_ID", ""), "vault")
     return {"saved": saved}
 
 
@@ -803,24 +895,26 @@ async def delete_api_key(name: str, request: Request):
     await _keys.clear_for_owner(uid, name)
     from services.generation import reset_provider_health
     reset_provider_health()
-    if name in ("INSTAGRAM_ACCESS_TOKEN", "INSTAGRAM_USER_ID"):
-        ak = await _keys.load_for_owner(uid)
-        social.set_ig_creds(ak.get("INSTAGRAM_ACCESS_TOKEN", ""),
-                            ak.get("INSTAGRAM_USER_ID", ""), "vault")
     return {"cleared": name}
 
 
+async def _require_uid(request: Request) -> str:
+    uid = await optional_user_id(request)
+    if not uid:
+        raise HTTPException(401, "sign in first")
+    return uid
+
+
 @router.get("/settings/instagram")
-async def get_ig_settings():
-    from services import social
-    creds = social.get_ig_creds()
-    connected = bool(creds.get("access_token") and creds.get("user_id"))
-    out = {"connected": connected, "user_id": creds.get("user_id", "") if connected else "",
-           "token_hint": (creds.get("access_token", "")[:6] + "…") if creds.get("access_token") else "",
-           "source": creds.get("source", "")}
-    if connected:
+async def get_ig_settings(request: Request):
+    """The signed-in account's own Instagram link."""
+    from services import social, social_accounts
+    doc = await social_accounts.load(await _require_uid(request))
+    out = social_accounts.public(doc)["instagram"]
+    if out["connected"]:
+        ig = doc["instagram"]
         try:
-            out["username"] = await asyncio.to_thread(social.ig_validate, creds["access_token"], creds["user_id"])
+            out["username"] = await asyncio.to_thread(social.ig_validate, ig["access_token"], ig["user_id"])
         except Exception as e:
             out["error"] = f"token check failed: {str(e)[:140]}"
     return out
@@ -832,8 +926,9 @@ class InstagramCredsBody(BaseModel):
 
 
 @router.put("/settings/instagram")
-async def save_ig_settings(body: InstagramCredsBody):
-    from services import social
+async def save_ig_settings(body: InstagramCredsBody, request: Request):
+    from services import social, social_accounts
+    owner = await _require_uid(request)
     token, uid = body.access_token.strip(), body.user_id.strip()
     if not token or not uid:
         raise HTTPException(400, "access_token and user_id are required")
@@ -841,19 +936,14 @@ async def save_ig_settings(body: InstagramCredsBody):
         username = await asyncio.to_thread(social.ig_validate, token, uid)
     except Exception as e:
         raise HTTPException(400, f"Instagram rejected these credentials: {str(e)[:200]}")
-    await db.settings.update_one(
-        {"key": "instagram"},
-        {"$set": {"key": "instagram", "access_token": token, "user_id": uid, "updated_at": utcnow()}},
-        upsert=True)
-    social.set_ig_creds(token, uid, "settings")
+    await social_accounts.save_instagram(owner, token, uid, username)
     return {"connected": True, "username": username, "user_id": uid}
 
 
 @router.delete("/settings/instagram")
-async def delete_ig_settings():
-    from services import social
-    await db.settings.delete_one({"key": "instagram"})
-    social.set_ig_creds("", "", "")
+async def delete_ig_settings(request: Request):
+    from services import social_accounts
+    await social_accounts.clear(await _require_uid(request), "instagram")
     return {"connected": False}
 
 
@@ -874,28 +964,45 @@ async def news_items(request: Request):
 
 
 @router.get("/social/youtube/auth-url")
-async def yt_auth_url():
-    from services import social
+async def yt_auth_url(request: Request):
+    """Google consent URL for the signed-in account to link ITS OWN YouTube channel."""
+    from services import social, social_accounts
+    uid = await _require_uid(request)
     if not social.cred_status()["youtube_oauth_setup"]:
         raise HTTPException(400, "YOUTUBE_CLIENT_ID / YOUTUBE_CLIENT_SECRET missing in backend/.env")
     base = (os.environ.get("PUBLIC_BASE_URL") or os.environ.get("REACT_APP_BACKEND_URL") or "").rstrip("/")
-    return {"auth_url": social.youtube_auth_url(f"{base}/api/oauth/callback"),
+    state = await social_accounts.new_oauth_state(uid)
+    return {"auth_url": social.youtube_auth_url(f"{base}/api/oauth/callback", state),
             "redirect_uri": f"{base}/api/oauth/callback",
             "note": "Add this redirect URI in Google Cloud Console > Credentials > your OAuth client, then open auth_url, approve, and the refresh token is saved automatically"}
 
 
 @router.get("/oauth/callback")
-async def oauth_callback(code: str = None, error: str = None):
-    from fastapi.responses import HTMLResponse
-    from services import social
+async def oauth_callback(code: str = None, error: str = None, state: str = ""):
+    from html import escape
+    from fastapi.responses import HTMLResponse, RedirectResponse
+    from services import social, social_accounts
     if error:
-        return HTMLResponse(f"<h3>OAuth failed: {error}</h3>", status_code=400)
+        return HTMLResponse(f"<h3>OAuth failed: {escape(error)}</h3>", status_code=400)
+    uid = await social_accounts.pop_oauth_state(state)
+    if not uid:
+        return HTMLResponse("<h3 style='font-family:sans-serif'>This YouTube connect link expired or was already used — "
+                            "start again from Settings → Integrations.</h3>", status_code=400)
     base = (os.environ.get("PUBLIC_BASE_URL") or os.environ.get("REACT_APP_BACKEND_URL") or "").rstrip("/")
     try:
-        social.youtube_exchange_code(code, f"{base}/api/oauth/callback")
-        return HTMLResponse("<h2 style='font-family:sans-serif'>✓ YouTube connected — refresh token saved. You can close this tab and upload Shorts directly.</h2>")
+        refresh = await asyncio.to_thread(social.youtube_exchange_code, code, f"{base}/api/oauth/callback")
+        tok = social.bind({"yt_refresh": refresh})
+        try:
+            channel = await asyncio.to_thread(social.yt_channel_info)
+        finally:
+            social.unbind(tok)
+        if not channel:
+            raise RuntimeError("this Google account has no YouTube channel — create one at youtube.com first")
+        await social_accounts.save_youtube(uid, refresh, channel)
+        print(f"[social] {uid} linked YouTube channel {channel.get('title')!r}", flush=True)
+        return RedirectResponse("/settings?youtube=connected", status_code=303)
     except Exception as e:
-        return HTMLResponse(f"<h3 style='font-family:sans-serif'>Token exchange failed: {str(e)[:300]}</h3>", status_code=400)
+        return HTMLResponse(f"<h3 style='font-family:sans-serif'>YouTube connect failed: {escape(str(e)[:300])}</h3>", status_code=400)
 
 
 @router.get("/router-status")
@@ -950,6 +1057,7 @@ class StitchItemIn(BaseModel):
 class StitchBody(BaseModel):
     title: str = ""
     video_type: str = "mythology_moral"
+    channel_key: str = ""
     items: List[StitchItemIn]
     music: bool = True
     endcard: bool = True
@@ -966,9 +1074,27 @@ async def stitch_create(body: StitchBody, request: Request):
         raise HTTPException(400, "upload at least one image or video clip")
     if len(body.items) > 30:
         raise HTTPException(400, "max 30 media items per video")
-    cfg = VIDEO_TYPES.get(body.video_type)
-    if not cfg:
-        raise HTTPException(400, "unknown video_type")
+    if body.channel_key:
+        ch_lookup = await db.channels.find_one({"key": body.channel_key})
+        if not ch_lookup:
+            raise HTTPException(400, f"unknown channel_key: {body.channel_key}")
+        cfg = {
+            "name": ch_lookup.get("name") or body.channel_key,
+            "audience": ch_lookup.get("target_audience") or "General",
+            "language": ch_lookup.get("language") or "hi",
+            "tone": ch_lookup.get("tone") or "",
+            "voice": ch_lookup.get("voice") or "local:auto",
+            "music_mood": ch_lookup.get("music_mood") or "devotional",
+            "music_volume": ch_lookup.get("music_volume", 0.16),
+            "safety_level": ch_lookup.get("safety_level") or "general",
+            "is_kids": bool(ch_lookup.get("is_kids")),
+            "style_prefix": ch_lookup.get("style_prefix") or "",
+            "cta_text": ch_lookup.get("cta_text") or "",
+        }
+    else:
+        cfg = VIDEO_TYPES.get(body.video_type)
+        if not cfg:
+            raise HTTPException(400, "unknown video_type")
 
     chunks, total = [], 0
     for it in body.items:
@@ -1013,9 +1139,10 @@ async def stitch_create(body: StitchBody, request: Request):
                   script={"chunks": chunks, "music": body.music, "endcard": body.endcard,
                           "beat_sync": body.beat_sync},
                   status="script_ready", stage="Queued for stitching")
+    res = await _reserve({"_id": story.id, "owner_id": story.owner_id})
     await db.stories.insert_one(story.to_mongo())
-    job_id = await enqueue("produce", story.id, f"Stitch: {(body.title or 'my media')[:40]}")
-    return {"story_id": story.id, "job_id": job_id}
+    job_id = await _enqueue_produce(story.id, f"Stitch: {(body.title or 'my media')[:40]}", res)
+    return {"story_id": story.id, "job_id": job_id, "tokens_reserved": (res or {}).get("amount", 0)}
 
 
 # ---------- voice preview ----------

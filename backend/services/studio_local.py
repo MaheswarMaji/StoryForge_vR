@@ -159,14 +159,14 @@ def characters_from(story: dict) -> list:
     char_list = []
     for c in story.get("characters") or []:
         if isinstance(c, dict) and (c.get("name") or "").strip() and (c.get("description") or "").strip():
-            char_list.append((c["name"].strip(), c["name"].strip(), c["description"].strip()))
+            char_list.append(((c.get("id") or c["name"]).strip(), c["name"].strip(), c["description"].strip()))
 
     if char_list:
         out, taken = [], set()
         for name, display, desc in char_list:
             key = _slug(name, taken)
             taken.add(key)
-            out.append((key, display, desc[:1500]))
+            out.append((key, display, desc))
         if len(out) > 12:
             raise ProviderFailure("Studio supports at most 12 character definitions.", code="INVALID_REQUEST")
         return out
@@ -192,7 +192,7 @@ def characters_from(story: dict) -> list:
         for name, desc in colon_rows:
             key = _slug(name, taken)
             taken.add(key)
-            out.append((key, name, desc[:1500]))
+            out.append((key, name, desc))
         if len(out) > 12:
             raise ProviderFailure("Studio supports at most 12 character definitions.", code="INVALID_REQUEST")
         return out
@@ -239,115 +239,80 @@ def _aliases(key: str, name: str, story: dict) -> list:
         "उत्तानपाद": ["Uttanapada", "uttanapada"],
         "उत्तम":     ["Uttama", "uttama"],
     }
-    found += bilingual.get(name, [])
+    existing = {value.casefold() for value in found}
+    for hindi, english in bilingual.items():
+        group = [hindi, *english]
+        if existing.intersection(value.casefold() for value in group):
+            found.extend(group)
     return found
 
 
 # ───────────────────────────────────── request building ──────────────────────
 
-def build_request(story: dict, channel: dict, project_id: str,
-                  prefs_refs=None, allow_unresolved: bool = False) -> dict:
-    style = (channel.get("style_prefix") or story.get("visual_style") or "Indian miniature painting style").strip()
-    if "9:16" not in style:
-        style += ", vertical 9:16"
+def _contract_characters(story):
+    rows=story.get('characters') or []
+    if rows:
+        ids=[]
+        for c in rows:
+            if not isinstance(c,dict) or not isinstance(c.get('name'),str) or not c['name'].strip() or not isinstance(c.get('description'),str) or not c['description'].strip():
+                raise ProviderFailure('Each character needs a name and description; incomplete entries cannot be discarded.',code='INVALID_REQUEST')
+            raw=c.get('id') or c['name']
+            if not isinstance(raw,str) or raw.casefold() in ids:
+                raise ProviderFailure('Duplicate/invalid character identity.',code='INVALID_REQUEST')
+            ids.append(raw.casefold())
+        return characters_from(story)
+    anchor=(story.get('character_sheet') or {}).get('anchor') or ''
+    table=_parse_table_characters(anchor)
+    if table:
+        out=[];taken=set()
+        for key,name,desc in table:
+            normalized=_slug(key,set())
+            if normalized in taken:raise ProviderFailure('Duplicate table character ID.',code='INVALID_REQUEST')
+            taken.add(normalized);out.append((normalized,name,desc))
+        if len(out)>12:raise ProviderFailure('At most 12 identities.',code='INVALID_REQUEST')
+        return out
+    result=characters_from(story)
+    attributes={'style','clothing','skin','hair','eyes','appearance','restrictions','voice','format','setting'}
+    if any(name.casefold() in attributes for _,name,_ in result):
+        raise ProviderFailure('Character guide parsed as attributes. Supply structured characters or the ID/name/appearance table.',code='INVALID_REQUEST')
+    return result
 
-    chars  = characters_from(story)
-    chunks = ((story.get("script") or {}).get("chunks") or [])
-    if len(chunks) > MAX_SCENES:
-        raise ProviderFailure("At most 24 scenes supported by this adapter.", code="INVALID_REQUEST")
-    if not chars:
-        raise ProviderFailure("Named character descriptions are required.", code="INVALID_REQUEST")
-
-    scenes = []
+def build_request(story, channel, project_id, prefs_refs=None, allow_unresolved=False):
+    style=(channel.get("style_prefix") or story.get("visual_style") or "Indian miniature painting style").strip()
+    if "9:16" not in style: style += ", vertical 9:16"
+    chunks=((story.get("script") or {}).get("chunks") or [])
+    if not 1 <= len(chunks) <= MAX_SCENES:
+        raise ProviderFailure("Supply 1..24 scenes; none will be silently dropped.", code="INVALID_REQUEST")
+    has_roster=bool(story.get("characters") or (story.get("character_sheet") or {}).get("anchor"))
+    chars=_contract_characters(story) if has_roster else []
+    if len(style)>600 or any(len(d)>1500 for _,_,d in chars):
+        raise ProviderFailure("Style exceeds 600 characters or identity exceeds 1500; shorten explicitly.", code="INVALID_REQUEST")
+    scenes=[]
     for i, chunk in enumerate(chunks):
-
-        # ── Text blob for mention-based fallback ──────────────────────────────
-        text = " ".join(
-            str(chunk.get(k) or "")
-            for k in ("image_prompt", "visual", "video_prompt", "voiceover", "source_label")
-        )
-
-        # ── Declared cast: distinguish key-absent from empty list ─────────────
-        # 'cast' key absent       → no declaration  → _mentions() fallback
-        # 'cast' = []             → env-only scene  → no characters rendered
-        # 'cast' = ["id", …]      → explicit list   → matched against roster
-        if "cast" in chunk:
-            declared = chunk["cast"]
-        elif "character_ids" in chunk:
-            declared = chunk["character_ids"]
+        if "cast" in chunk: declared=chunk["cast"]
+        elif "character_ids" in chunk: declared=chunk["character_ids"]
         else:
-            declared = None
-
-        if declared is not None and (
-            not isinstance(declared, list)
-            or any(not isinstance(x, str) for x in declared)
-        ):
-            raise ProviderFailure(
-                f"Scene {i + 1} cast must be a list of name/ID strings.", code="INVALID_REQUEST"
-            )
-
-        # ── Resolve cast ──────────────────────────────────────────────────────
-        if declared is not None:
-            if len(declared) == 0:
-                cast = []   # explicit environment-only scene — valid
-            else:
-                cast = []
-                for item in declared:
-                    matched = [
-                        k for k, name, _ in chars
-                        if any(item.casefold() == a.casefold()
-                               for a in _aliases(k, name, story))
-                    ]
-                    if len(matched) != 1:
-                        raise ProviderFailure(
-                            f"Unknown or ambiguous cast member \"{item}\" in scene {i + 1}. "
-                            f"Available character IDs: {[k for k, _, _ in chars]}",
-                            code="INVALID_REQUEST",
-                        )
-                    if matched[0] not in cast:
-                        cast.append(matched[0])
-        else:
-            # No declared cast → infer from text mentions
-            cast = [k for k, name, _ in chars
-                    if any(_mentions(text, a) for a in _aliases(k, name, story))]
-
-        # ── Validate cast size ────────────────────────────────────────────────
-        if declared is not None:
-            # Declared cast: 0 (env-only) or 1–4
-            if len(cast) > 4:
-                raise ProviderFailure(
-                    f"Scene {i + 1} declares {len(cast)} characters (max 4). "
-                    "Reduce the cast list or split the scene.",
-                    code="INVALID_REQUEST",
-                )
-        else:
-            # Inferred cast: must be 1–4 unless allow_unresolved
-            if not 1 <= len(cast) <= 4 and not allow_unresolved:
-                raise ProviderFailure(
-                    f"Scene {i + 1} inferred {len(cast)} characters. "
-                    "Add an explicit \"**Visible cast:**\" line with backtick-quoted IDs, "
-                    "or an empty cast for environment-only scenes.",
-                    code="INVALID_REQUEST",
-                )
-
-        prompt = (chunk.get("image_prompt") or chunk.get("visual") or "").strip()
-        if not prompt:
-            raise ProviderFailure(
-                f"Scene {i + 1} needs an image_prompt or visual description.", code="INVALID_REQUEST"
-            )
-
-        scenes.append({"id": f"S{i + 1:03d}", "cast": cast, "image_prompt": prompt[:3000]})
-
-    request = {
-        "project_id": project_id,
-        "style":      style[:600],
-        "characters": {k: d for k, _, d in chars},
-        "scenes":     scenes,
-    }
-    refs = _safe_references(prefs_refs or {}, {k for k, _, _ in chars})
-    if refs:
-        request["character_reference_paths"] = refs
-    return request
+            raise ProviderFailure(f"Scene {i+1}: explicit cast required; use [] for environment only. Narration is never used to infer cast.", code="INVALID_REQUEST")
+        if not isinstance(declared,list) or any(not isinstance(x,str) for x in declared) or len(declared)>4:
+            raise ProviderFailure(f"Scene {i+1}: cast must be a list of 0..4 IDs.", code="INVALID_REQUEST")
+        cast=[]
+        for item in declared:
+            matched=[k for k,n,_ in chars if item.casefold() in [v.casefold() for v in _aliases(k,n,story)]]
+            if len(matched)!=1 or matched[0] in cast:
+                raise ProviderFailure(f"Scene {i+1}: unknown, ambiguous or duplicate cast ID {item!r}.", code="INVALID_REQUEST")
+            cast.append(matched[0])
+        if "cast" in chunk and "character_ids" in chunk and chunk['cast']!=chunk['character_ids']:
+            raise ProviderFailure(f"Scene {i+1}: conflicting cast fields.", code="INVALID_REQUEST")
+        prompt=chunk.get("image_prompt") or chunk.get("visual")
+        if not isinstance(prompt,str) or not prompt.strip() or len(prompt)>3000:
+            raise ProviderFailure(f"Scene {i+1}: image_prompt/visual must contain 1..3000 characters.", code="INVALID_REQUEST")
+        scenes.append({"id":f"S{i+1:03d}","cast":cast,"image_prompt":prompt.strip()})
+    result={"project_id":project_id,"style":style,"characters":{k:d for k,_,d in chars},"scenes":scenes}
+    refs=_safe_references(prefs_refs or {},set(result['characters']))
+    if len(refs)!=len(prefs_refs or {}):
+        raise ProviderFailure("Invalid reference mapping: check IDs, allowed paths and files.",code="INVALID_REQUEST")
+    if refs:result['character_reference_paths']=refs
+    return result
 
 
 # ──────────────────── CPU director: cast resolution for unresolved scenes ────
@@ -453,56 +418,8 @@ def _resolve_cast_cached(payload: dict, cache_dir: Path) -> dict:
             ) from exc
 
 
-async def resolved_request(story: dict, channel: dict, project: str,
-                            refs: dict, base: Path) -> dict:
-    request = build_request(story, channel, project, refs, allow_unresolved=True)
-    # Collect scenes that are neither resolved (1–4) nor explicitly empty (env-only)
-    needed = {
-        s["id"]: s["image_prompt"]
-        for s in request["scenes"]
-        if len(s["cast"]) == 0 and "cast" not in (
-            ((story.get("script") or {}).get("chunks") or [])[int(s["id"][1:]) - 1]
-            if int(s["id"][1:]) - 1 < len((story.get("script") or {}).get("chunks") or [])
-            else {}
-        )
-    } | {
-        s["id"]: s["image_prompt"]
-        for s in request["scenes"]
-        if not 0 <= len(s["cast"]) <= 4 or (
-            len(s["cast"]) == 0 and
-            "cast" not in (
-                ((story.get("script") or {}).get("chunks") or [])[int(s["id"][1:]) - 1]
-                if 0 < int(s["id"][1:]) <= len((story.get("script") or {}).get("chunks") or [])
-                else {}
-            )
-        )
-    }
-    # Simpler: just collect scenes with inferred-empty cast (no declaration, nothing mentioned)
-    chunks_list = ((story.get("script") or {}).get("chunks") or [])
-    needed = {}
-    for s in request["scenes"]:
-        idx = int(s["id"][1:]) - 1
-        chunk = chunks_list[idx] if 0 <= idx < len(chunks_list) else {}
-        has_declared = "cast" in chunk or "character_ids" in chunk
-        if not has_declared and len(s["cast"]) == 0:
-            # Inferred empty — no declared cast and mentions found nothing → needs director
-            needed[s["id"]] = s["image_prompt"]
-        elif len(s["cast"]) > 4:
-            needed[s["id"]] = s["image_prompt"]
-
-    if not needed:
-        return request
-
-    payload = {
-        "characters": {key: {"name": name, "description": desc}
-                       for key, name, desc in characters_from(story)},
-        "scenes": needed,
-    }
-    casts = await asyncio.to_thread(_resolve_cast_cached, payload, base / "cast_resolution")
-    for scene in request["scenes"]:
-        if scene["id"] in casts:
-            scene["cast"] = casts[scene["id"]]
-    return request
+async def resolved_request(story, channel, project, refs, base):
+    return build_request(story,channel,project,refs)
 
 
 # ───────────────────────────────── reference path safety ─────────────────────
@@ -563,7 +480,7 @@ class Launch:
                 self.log_path.parent.mkdir(parents=True, exist_ok=True)
                 with open(self.log_path, "ab") as log:
                     self.proc = await asyncio.create_subprocess_exec(
-                        *self.argv, cwd=str(self.cwd),
+                        self.argv[0], str(Path(self.argv[1]).with_name("supervisor.py")), *self.argv, cwd=str(self.cwd),
                         env=dict(os.environ, CUDA_VISIBLE_DEVICES="0"),
                         stdin=asyncio.subprocess.DEVNULL,
                         stdout=log, stderr=log,
@@ -651,12 +568,15 @@ async def _wait_for(launch: Launch, response_path: Path, scene_id: str, config, 
         found = _find_output(data, scene_id)
         if found:
             return found
-        fresh = bool(data) and _mtime(response_path) >= launch.started_at - 2
-        if launch.done.is_set() or (fresh and (data or {}).get("status") == "FAILED"):
+        fresh = bool(data)
+        if launch.done.is_set() or (fresh and (data or {}).get("status") in ("FAILED", "PARTIAL", "COMPLETE")) or any(e.get("scene_id")==scene_id for e in (data or {}).get("errors", [])):
             data  = _read_json(response_path)
             found = _find_output(data, scene_id)
             if found:
                 return found
+            ledger_path=Path(launch.log_path).parent/'jobs'/(hashlib.sha256(json.dumps(launch.argv).encode()).hexdigest()+'.json')
+            ledger=_read_json(ledger_path) or {}
+            launch.error=ledger.get('error') or launch.error
             errors = "; ".join(str(e)[:300] for e in ((data or {}).get("errors") or [])[:3])
             raise ProviderFailure(
                 f"Studio did not produce scene {scene_id}. "
@@ -664,17 +584,23 @@ async def _wait_for(launch: Launch, response_path: Path, scene_id: str, config, 
                 code="STUDIO_FAILED",
                 action=f"Check the worker log: {launch.log_path}",
             )
+        stage_data=_read_json(Path(response_path).parent / "progress.json") or {}
+        stage=stage_data.get('stage','QUEUED')
+        if stage != getattr(launch,'last_visible_stage',None):
+            launch.last_visible_stage=stage
+            if ctx.get('job_id'):
+                await db.jobs.update_one({'_id':ctx['job_id']},{'$set':{'stage':f'Studio {scene_id}: {stage}'}})
         progress = (
             len((data or {}).get("outputs") or []),
             _mtime(Path(response_path).parent / "progress.json"),
             _mtime(launch.log_path),
             _mtime(Path(response_path).parent.parent / "queue_progress.json"),
         )
-        if progress != seen or not launch.started.is_set():
+        if progress != seen:
             seen, last_progress = progress, time.monotonic()
         if time.monotonic() - last_progress > stall:
             raise ProviderFailure(
-                f"No Studio progress for {stall}s (scene {scene_id}). "
+                f"No Studio progress for {stall}s (scene {scene_id}, stage {stage}). "
                 "Worker left running; retry will reattach to recorded work.",
                 code="POLL_TIMEOUT",
             )
@@ -847,6 +773,8 @@ async def generate_image(prompt, out_path, config, segment=None):
         if not request_path.exists():
             request_path.write_text(json.dumps(request, ensure_ascii=False, indent=2), encoding="utf-8")
 
+    report={"schema_version":12,"scene_count":len(request['scenes']),"character_ids":list(request['characters']),"scenes":[{"id":x['id'],"cast":x['cast'],"basis":"explicit"} for x in request['scenes']]}
+    (base/f'cast_report_{sig}.json').write_text(json.dumps(report,ensure_ascii=False,indent=2))
     state_id = f"{story_id}:{sig}"
     state    = await db.studio_runs.find_one({"_id": state_id}) or {}
     revision = (state.get("scenes") or {}).get(scene_id, "r001")
@@ -889,7 +817,7 @@ async def generate_image(prompt, out_path, config, segment=None):
             await _record(story_id, sig, record_scene_id, segment, "running", run_dir.name, revision)
             launch = _launch(launch_key, argv, root, run_dir / "storyforge_worker.log")
             output = await _wait_for(launch, response_path, scene_id, config, ctx)
-        if auxiliary == "character_sheet":
+        if auxiliary == "character_sheet" and request["characters"]:
             output = _character_sheet_artifact(run_dir, request)
         await _deliver(output, out_path)
     except Exception as error:

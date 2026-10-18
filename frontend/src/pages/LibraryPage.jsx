@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { toast } from "sonner";
+import { toastApiError, walletChanged } from "@/lib/wallet";
 
 export default function LibraryPage() {
   const { channels, selected } = useChannels();
@@ -29,10 +30,12 @@ export default function LibraryPage() {
     setBusy(true);
     try {
       const r = await api.post("/stories/batch-produce", { ids: scriptReadySelected });
+      walletChanged();
       toast.success(`${r.data.queued} videos queued for production`);
+      if (r.data.insufficient_tokens) toastApiError({ response: { status: 402, data: { detail: `Some videos were not queued: ${r.data.insufficient_tokens}` } } });
       setChecked({});
       refresh();
-    } catch (e) { toast.error(e?.response?.data?.detail || "Failed"); } finally { setBusy(false); }
+    } catch (e) { toastApiError(e, "Failed"); } finally { setBusy(false); }
   };
 
   const scriptAll = async () => {
