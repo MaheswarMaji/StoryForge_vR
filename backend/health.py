@@ -217,16 +217,21 @@ async def snapshot(db) -> dict:
 
 
 def telegram(text: str) -> bool:
+    """Send via StoryForge's own bot (@StoryForge_admn_bot); fall back to the RLKB bot when it cannot deliver
+    (e.g. the owner has not pressed Start in the new bot yet — Telegram then answers "chat not found")."""
     import httpx
-    tok, chat = os.environ.get("SF_ALERT_TELEGRAM_BOT_TOKEN"), os.environ.get("SF_ALERT_TELEGRAM_CHAT_ID")
-    if not (tok and chat):
-        return False
-    try:
-        r = httpx.post(f"https://api.telegram.org/bot{tok}/sendMessage", timeout=30,
-                       data={"chat_id": chat, "text": text[:3900], "disable_web_page_preview": "true"})
-        return r.status_code == 200
-    except Exception:
-        return False
+    chat = os.environ.get("SF_ALERT_TELEGRAM_CHAT_ID")
+    for tok in (os.environ.get("SF_ALERT_TELEGRAM_BOT_TOKEN"), os.environ.get("SF_ALERT_TELEGRAM_FALLBACK_TOKEN")):
+        if not (tok and chat):
+            continue
+        try:
+            r = httpx.post(f"https://api.telegram.org/bot{tok}/sendMessage", timeout=30,
+                           data={"chat_id": chat, "text": text[:3900], "disable_web_page_preview": "true"})
+            if r.status_code == 200:
+                return True
+        except Exception:
+            pass
+    return False
 
 
 # ---------- alerts: the RLKB state machine (rlkb/alerts.py _alert) ----------
