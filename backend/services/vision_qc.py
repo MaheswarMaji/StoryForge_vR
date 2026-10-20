@@ -334,3 +334,44 @@ MOTION_SCHEMA = {"type": "object", "required": ["visible", "motion"], "propertie
 async def motion(scene: str, frame: Path) -> dict:
     return await _ask([frame], MOTION_SYSTEM, f"Scene text: {scene}\nList what is visible, then the motion prompt.",
                       MOTION_SCHEMA, max_tokens=400)
+
+
+# ---------- repair support: who got the wrong head, and where ----------
+LOCATE_SCHEMA = {"type": "object", "required": ["character", "head_box", "reason"], "properties": {
+    "character": {"type": "string"}, "head_box": {"type": "array", "items": {"type": "integer"}}, "reason": {"type": "string"}}}
+
+
+def identity_anchor(story: dict, c: dict) -> str:
+    """Contrasting identity text: who has a human face and who has which animal head."""
+    kind = character_head(c)
+    others = {character_head(o) for o in story.get("characters") or [] if o is not c} - {"human"}
+    if kind == "human":
+        bad = ", ".join(sorted(others | {"elephant"}))
+        return (f"{c.get('name')} has a HUMAN face and head (human nose, eyes, mouth and ears) — absolutely no trunk, "
+                f"no tusks, no {bad} features")
+    return f"{c.get('name')} has a {kind} head (the only {kind}-headed figure)"
+
+
+async def locate_impugned(story: dict, frame: Path, counts: dict) -> dict:
+    """Which bible character carries a head it should not have, and that head's box (0-1000). {} when unsure."""
+    allowed = bible_head_counts(story)
+    kinds = [k for k, n in counts.items() if k != "total_figures" and n > allowed.get(k, 0)]
+    if not kinds:
+        return {}
+    chars = story.get("characters") or []
+    human = [c for c in chars if character_head(c) == "human"]
+    animal = [c for c in chars if character_head(c) != "human"]
+    listing = ("CHARACTERS WITH HUMAN FACES:\n" + "\n".join(f"- {c.get('id')}: {str(c.get('description', ''))[:260]}" for c in human)
+               + "\nANIMAL-HEADED CHARACTERS:\n" + "\n".join(f"- {c.get('id')} ({character_head(c)} head): "
+                                                           f"{str(c.get('description', ''))[:200]}" for c in animal))
+    prompt = (f"{listing}\n\nIn this image a figure that should have a human face has a {' or '.join(kinds)} head or features. "
+              "Identify which human-faced character it is dressed as (judge by costume, size, hair, headwear, ornaments, "
+              "weapons, companions — NOT by the head) and give the bounding box of THAT figure's head as [x1, y1, x2, y2] "
+              "in 0-1000 normalized coordinates. character must be one of the human-faced ids above.")
+    out = await _ask([frame], "You locate things in images precisely.", prompt, LOCATE_SCHEMA, max_tokens=200)
+    cid = str(out.get("character") or "").strip().lower()
+    box = out.get("head_box") or []
+    match = next((c for c in human if str(c.get("id", "")).lower() == cid or str(c.get("name", "")).lower() == cid), None)
+    if not match or len(box) != 4 or not (0 <= box[0] < box[2] <= 1000 and 0 <= box[1] < box[3] <= 1000):
+        return {}
+    return {"character": match, "box": box, "kinds": kinds, "reason": out.get("reason", "")}

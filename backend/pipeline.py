@@ -489,38 +489,115 @@ async def _regenerate_frame(ctx, i, chunk, frame: Path, feedback: str, attempt: 
                 gen_ctx[k] = v
 
 
+HEAD_REPAIRS = int(os.environ.get("FRAME_QC_HEAD_REPAIRS", "2"))
+SCENE_RERENDERS = int(os.environ.get("FRAME_QC_SCENE_RERENDERS", "1"))
+
+
+def _repair_prompts(ctx, i, chunk, cast_chars: list) -> str:
+    """Contrasting full-scene prompt: one reference per character in order, identity anchors, positions."""
+    from services import studio_repair, vision_qc
+    story = ctx["story"]
+    style = ctx["style"]
+    order = "; ".join(f"{n + 1} = {c.get('name')}" for n, c in enumerate(cast_chars))
+    kinds = {}
+    for c in cast_chars:
+        k = vision_qc.character_head(c)
+        if k != "human":
+            kinds.setdefault(k, []).append(c.get("name"))
+    heads = " ".join(f"Exactly {len(n)} {k}-headed figure(s): {', '.join(n)}; every other figure has a human face."
+                     for k, n in kinds.items())
+    scene = studio_repair.scene_text(ctx["story_id"], i, str(chunk.get("video_prompt") or chunk.get("visual") or ""))
+    return (f"{style}\nCreate ONE full-frame scene. The reference images are, in order: {order}. Each reference shows ONE "
+            "character: copy each character's face, costume and proportions ONLY from its own reference, never from another.\n"
+            + "\n".join(f"{c.get('name')}: {str(c.get('description', ''))[:400]} {vision_qc.identity_anchor(story, c)}."
+                         for c in cast_chars)
+            + f"\n{heads}\nPositions, left to right: {', '.join(c.get('name') for c in cast_chars)} — standing apart, not "
+              "overlapping, each figure fully visible.\nSCENE: " + scene)
+
+
+async def _apply_repair(ctx, i, frame: Path, new_image: Path):
+    tmp = frame.with_name(f"{frame.stem}.repair{frame.suffix}")
+    tmp.write_bytes(Path(new_image).read_bytes())
+    tmp.replace(frame)
+    (MEDIA_ROOT / "clips" / ctx["story_id"] / f"{i:02d}.mp4").unlink(missing_ok=True)
+
+
 async def frame_gate(ctx, i, chunk, frame: Path, setp=None) -> dict:
-    """Check scene i's still against the character bible; regenerate it from scratch (bounded) until it passes.
-    Returns {"ok", "issues", "advisory", "attempts"}; the story cannot be approved while any scene fails."""
-    from services import vision_qc
+    """Check scene i's still against the character bible and repair it until it passes. Remediation ladder (owner
+    request 2026-10-20), cheapest and most targeted first, re-checked after every step:
+      1. targeted head repair — only the impugned character's head, re-rendered with only its own portrait and a
+         contrasting identity description (the rest of the still is kept)          [FRAME_QC_HEAD_REPAIRS, default 2]
+      2. contrasting full re-render — each cast portrait as its own reference, identity anchors, positions [default 1]
+      3. the studio's generic fresh composition                                      [FRAME_QC_RETRIES, default 3]
+    Returns {"ok", "issues", "advisory", "attempts", "actions"}; an unresolved scene blocks approval."""
+    from services import studio_repair, vision_qc
 
     if not vision_qc.enabled() or ctx["mode"] == "stock" or not frame.exists():
         return {"ok": True, "skipped": True}
     story = ctx["story"]
-    attempts = 0
+    aid = ctx["story_id"]
+    attempts, heads, scenes, generic, actions = 0, 0, 0, 0, []
+
+    async def say(text):
+        if setp:
+            await setp(None, f"Scene {i + 1}: {text}")
+
     while True:
         try:
             qc = await vision_qc.frame_check(story, chunk, frame)
         except Exception as e:
             print(f"[pipeline] frame QC unavailable for scene {i + 1}: {str(e)[:160]}", flush=True)
-            return {"ok": True, "skipped": True, "error": str(e)[:200]}
-        if qc["ok"] or attempts >= FRAME_QC_RETRIES:
+            return {"ok": True, "skipped": True, "error": str(e)[:200], "actions": actions}
+        if qc["ok"]:
             break
-        attempts += 1
-        print(f"[pipeline] scene {i + 1} failed character QC ({'; '.join(qc['issues'])[:200]}) — regenerating "
-              f"({attempts}/{FRAME_QC_RETRIES})", flush=True)
-        if setp:
-            await setp(None, f"Scene {i + 1}: character QC failed — regenerating the image ({attempts}/{FRAME_QC_RETRIES})")
+        print(f"[pipeline] scene {i + 1} failed character QC ({'; '.join(qc['issues'])[:200]})", flush=True)
+        step = None
         try:
-            await _regenerate_frame(ctx, i, chunk, frame, _qc_feedback(story, qc["issues"]), attempts)
+            if heads < HEAD_REPAIRS and studio_repair.available():
+                heads += 1
+                where = await vision_qc.locate_impugned(story, frame, qc.get("counts") or {})
+                ref = studio_repair.portrait(aid, where["character"].get("id")) if where else None
+                if where and ref:
+                    step = f"head repair: {where['character'].get('name')}"
+                    await say(f"character QC — repairing {where['character'].get('name')}'s head ({heads}/{HEAD_REPAIRS})")
+                    c = where["character"]
+                    prompt = (f"{ctx['style']}. Close-up detail of {c.get('name')}: {str(c.get('description', ''))[:400]} "
+                              f"{vision_qc.identity_anchor(story, c)}. Keep the pose, hair, headwear, lighting and painting "
+                              "style; blend seamlessly with the surrounding image.")
+                    img = await studio_repair.head(aid, i, frame, where["box"], ref, prompt, seed=1000 * heads + i)
+                    await _apply_repair(ctx, i, frame, img)
+                else:
+                    step = "head repair skipped (impugned figure or its portrait not found)"
+            if step is None or step.startswith("head repair skipped"):
+                if scenes < SCENE_RERENDERS and studio_repair.available():
+                    scenes += 1
+                    ids = [x for x in (chunk.get("cast") or [])]
+                    cast_chars = [c for c in story.get("characters") or [] if c.get("id") in ids] or story.get("characters") or []
+                    refs = [studio_repair.portrait(aid, c.get("id")) for c in cast_chars]
+                    if all(refs):
+                        step = "contrasting re-render (separate references + positions)"
+                        await say("character QC — re-rendering the scene with separate character references")
+                        img = await studio_repair.scene(aid, i, refs, _repair_prompts(ctx, i, chunk, cast_chars),
+                                                        seed=2000 * scenes + i)
+                        await _apply_repair(ctx, i, frame, img)
+                    else:
+                        step = "contrasting re-render skipped (character portraits missing)"
+                if (step is None or "skipped" in step) and generic < FRAME_QC_RETRIES:
+                    generic += 1
+                    step = "fresh composition (studio)"
+                    await say(f"character QC — fresh composition ({generic}/{FRAME_QC_RETRIES})")
+                    await _regenerate_frame(ctx, i, chunk, frame, _qc_feedback(story, qc["issues"]), generic)
+                    (MEDIA_ROOT / "clips" / aid / f"{i:02d}.mp4").unlink(missing_ok=True)
         except Exception as e:
-            print(f"[pipeline] scene {i + 1} regeneration {attempts} failed: {str(e)[:240]}", flush=True)
-            if attempts >= FRAME_QC_RETRIES:
-                qc = {**qc, "issues": qc["issues"] + [f"regeneration failed: {str(e)[:160]}"]}
-                break
-            continue  # try another fresh composition
-        (MEDIA_ROOT / "clips" / ctx["story_id"] / f"{i:02d}.mp4").unlink(missing_ok=True)
-    return {"ok": qc["ok"], "issues": qc["issues"], "advisory": qc.get("advisory", []), "attempts": attempts}
+            print(f"[pipeline] scene {i + 1} remediation '{step}' failed: {str(e)[:240]}", flush=True)
+            step = f"{step} — failed: {str(e)[:120]}"
+        if step is None:
+            break  # ladder exhausted
+        actions.append(step)
+        attempts += 1
+        print(f"[pipeline] scene {i + 1} remediation {attempts}: {step}", flush=True)
+    return {"ok": qc["ok"], "issues": qc["issues"], "advisory": qc.get("advisory", []), "attempts": attempts,
+            "actions": actions}
 
 
 async def _clip_identity_check(story: dict, still: Path, raw: Path, i: int) -> dict:

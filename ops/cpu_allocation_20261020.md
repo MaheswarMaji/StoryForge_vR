@@ -23,8 +23,10 @@ Measured over 10 s: 56 of 64 cores busy, 46 of them StoryForge's Ollama.
    (the studio's director step hit its 240 s limit repeatedly).
 3. **StoryForge over-subscribed itself.** `OLLAMA_NUM_THREAD=56` per call and an uncapped CPU fallback for the vision
    check (one call took 46 cores for 10+ min). Fixed on the StoryForge side (below).
-4. **RLKB's analysis Ollama is not actually pinned.** `ollama-rlkb-cpu0` is described as "pinned to NUMA node 0", but
-   systemd shows no CPU affinity, so it can land on the same memory node as StoryForge.
+4. **Correction:** RLKB IS pinned — through `numactl` in each unit's ExecStart (systemd's own CPUAffinity field is
+   empty, which first misled this audit): analysis cpu0 0-31 + node-0 memory, query 30-31, QC2 32-47, embed 48-55,
+   QC 56-63, all node-1 memory. The shared Ollama (`ollama.service`, NyAI + StoryForge + studio director) ran on
+   0-47, i.e. also on RLKB QC2's cores 32-47 on the other memory node.
 
 ## Applied on the StoryForge side (no effect on other apps)
 
@@ -32,21 +34,22 @@ Measured over 10 s: 56 of 64 cores busy, 46 of them StoryForge's Ollama.
 - Vision QC uses the GPU (releasing an idle ComfyUI first, like clip jobs do); its CPU fallback is capped at 12 threads.
 - Studio regenerations no longer call the CPU director LLM (deterministic fresh composition).
 
-## Recommended split (needs your OK — touches RLKB and the shared Ollama unit)
+## Applied 2026-10-20 (owner approved)
 
-| Cores | NUMA | Who | Why |
-|---|---|---|---|
-| 0-23 | 0 | `ollama.service` (StoryForge + studio director) | interactive / user-facing renders get a memory node mostly to themselves |
-| 24-31 | 0 | web APIs, databases, studio CPU queue (unpinned is fine; they are light) | headroom for request latency |
-| 32-63 | 1 | all RLKB batch Ollama servers + workers, qualifAI workers | batch throughput on its own memory node |
+RLKB's layout is already deliberate and was left untouched. Only the shared Ollama moved:
 
-Concretely:
-1. `ollama.service`: `CPUAffinity=0-23` (was 0-47). With 24 threads per call this matches the thread cap.
-2. RLKB batch Ollama servers (`ollama-rlkb-cpu0`, `-cpu1`, `-qc`, `-qc2`, `-embed`): `CPUAffinity=32-63` and
-   `NUMAPolicy=bind` / `NUMAMask=1`, so their memory traffic stays on node 1. Keep idle class / nice 19.
-   `ollama-rlkb-query` (user searches, nice 5) can stay unpinned.
-3. Optionally cap each RLKB batch Ollama at `CPUQuota=1600%` (16 cores) so two large QC models cannot use the whole node.
-4. Re-measure after a day: StoryForge LLM call latency and RLKB throughput (RLKB's loadlog already records load).
+| Cores | NUMA | Who |
+|---|---|---|
+| 0-29 | 0 | `ollama.service` — NyAI (qwen2.5:14b, 32 threads), StoryForge (24 threads), studio director; nice 10 |
+| 0-31 | 0 | RLKB analysis (`ollama-rlkb-cpu0`, idle class: yields CPU to the above) |
+| 30-31 | 0 | RLKB query embeddings |
+| 32-47 | 1 | RLKB QC2 (32B) — `cpu1` idle |
+| 48-55 | 1 | RLKB embeddings |
+| 56-63 | 1 | RLKB QC (32B) |
 
-Expected effect: StoryForge and studio model calls stop being slowed by RLKB's memory traffic; RLKB keeps a full NUMA
-node (32 cores) for batch work, which it rarely exceeds today.
+- `~/.config/systemd/user/ollama.service.d/priority.conf`: `CPUAffinity=0-29` (was 0-47); applied live with
+  `taskset -a` (no restart, no interrupted requests); new model runners inherit it.
+- StoryForge caps: 24 LLM threads, vision QC on the GPU (CPU fallback 12 threads).
+- Rollback: copy `ops/systemd/ollama.priority.conf.before_20261020` back, `systemctl --user daemon-reload`, and
+  `taskset -a -cp 0-47 <ollama pids>` (or restart ollama.service when idle).
+- Verified with each app's own health check (see below).
