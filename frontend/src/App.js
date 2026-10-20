@@ -8,6 +8,7 @@ import LoginPage from "@/pages/LoginPage";
 import DashboardPage from "@/pages/DashboardPage";
 import UploadPage from "@/pages/UploadPage";
 import CharactersPage from "@/pages/CharactersPage";
+import AssetsPage from "@/pages/AssetsPage";
 import LibraryPage from "@/pages/LibraryPage";
 import StoryDetailPage from "@/pages/StoryDetailPage";
 import ChannelsPage from "@/pages/ChannelsPage";
@@ -34,6 +35,7 @@ function AppRouter() {
         <Route path="/news" element={<NewsDeskPage />} />
         <Route path="/social" element={<SocialPage />} />
         <Route path="/characters" element={<CharactersPage />} />
+        <Route path="/assets" element={<AssetsPage />} />
         <Route path="/channels" element={<ChannelsPage />} />
         <Route path="/settings" element={<SettingsPage />} />
         <Route path="/wallet" element={<WalletPage />} />

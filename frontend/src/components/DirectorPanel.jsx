@@ -18,8 +18,10 @@ const OP_HELP = {
   edit: "Describe the change, e.g. “add falling flower petals”",
   background: "New background, e.g. “a vast moonlit desert with dunes”",
   relight: "New light, e.g. “warm golden sunset from the left”",
-  inpaint: "What to paint in the box you drag on the image",
+  inpaint: "What to paint in the box you drag on the image (or pick a library element)",
+  background_ref: "Optional note, e.g. “keep it at dusk” — pick a library location below",
 };
+const OP_LABEL = { background_ref: "Library background" };
 
 // Director: per-scene control of framing, camera, sounds, motion re-takes, image edits and Smart Shot splitting.
 export default function DirectorPanel({ storyId, chunk, i, frame, disabled, isClip }) {
@@ -29,6 +31,8 @@ export default function DirectorPanel({ storyId, chunk, i, frame, disabled, isCl
   const [direction, setDirection] = useState("");
   const [op, setOp] = useState("edit");
   const [prompt, setPrompt] = useState("");
+  const [assetId, setAssetId] = useState("");
+  const [library, setLibrary] = useState([]);
   const [box, setBox] = useState(null);
   const drag = useRef(null);
   const motionFile = useRef(null);
@@ -41,7 +45,13 @@ export default function DirectorPanel({ storyId, chunk, i, frame, disabled, isCl
   const patch = (body) => run(() => api.patch(`/stories/${storyId}/scenes/${i}`, body), `Scene ${i + 1} updated — re-render the scene or video to apply`);
   const retake = () => run(() => api.post(`/stories/${storyId}/segments/${i}/regenerate`, { kind: "motion", notes: direction.trim() }),
     `New ${isClip ? "motion take" : "camera move"} queued for scene ${i + 1}`);
-  const edit = () => run(() => api.post(`/stories/${storyId}/segments/${i}/regenerate`, { kind: "edit", edit: { op, prompt: prompt.trim(), box } }),
+  const pickOp = (k) => {
+    setOp(k); setBox(null); setAssetId("");
+    if (k === "background_ref" || k === "inpaint") {
+      api.get(`/assets?kind=${k === "inpaint" ? "element" : "background"}&limit=300`).then((r) => setLibrary(r.data.assets || [])).catch(() => setLibrary([]));
+    }
+  };
+  const edit = () => run(() => api.post(`/stories/${storyId}/segments/${i}/regenerate`, { kind: "edit", edit: { op, prompt: prompt.trim(), box, asset_id: assetId } }),
     `Image edit (${op}) queued for scene ${i + 1} — character QC re-checks it`);
   const uploadMotion = (e) => {
     const f = e.target.files?.[0]; e.target.value = "";
@@ -159,15 +169,27 @@ export default function DirectorPanel({ storyId, chunk, i, frame, disabled, isCl
             <div className="text-[11px] text-slate-400">Edit the still (studio GPU, a few minutes) — character QC re-checks the result; the old still is kept</div>
             <div className="flex flex-wrap gap-1.5">
               {o.edit_ops.map((k) => (
-                <button key={k} onClick={() => { setOp(k); setBox(null); }}
-                  className={`rounded-full border px-2.5 py-0.5 text-[11px] ${op === k ? "border-violet-400 bg-violet-500/20 text-violet-100" : "border-white/10 text-slate-400"}`}>{label(k)}</button>
+                <button key={k} onClick={() => pickOp(k)}
+                  className={`rounded-full border px-2.5 py-0.5 text-[11px] ${op === k ? "border-violet-400 bg-violet-500/20 text-violet-100" : "border-white/10 text-slate-400"}`}>{OP_LABEL[k] || label(k)}</button>
               ))}
             </div>
             <Input value={prompt} onChange={(e) => setPrompt(e.target.value)} placeholder={OP_HELP[op]} className="border-white/10 bg-black/30 text-xs" />
             {op === "inpaint" && <div className="text-[11px] text-slate-500">{box ? `Box ${box.join(", ")}` : "Drag a box on the image"}</div>}
-            <Button data-testid={`director-edit-${i}`} size="sm" disabled={busy || disabled || !prompt.trim() || (op === "inpaint" && !box)} onClick={edit}
+            {(op === "background_ref" || op === "inpaint") && (
+              library.length === 0 ? <div className="text-[11px] text-slate-500">No library {op === "inpaint" ? "elements" : "backgrounds"} yet — the idle GPU is still building the Asset Library.</div> : (
+                <div className="grid max-h-48 grid-cols-5 gap-1.5 overflow-auto rounded-lg border border-white/10 p-1.5">
+                  {library.map((a) => (
+                    <button key={a.id} type="button" title={a.subject} onClick={() => setAssetId(assetId === a.id ? "" : a.id)}
+                      className={`overflow-hidden rounded ${assetId === a.id ? "ring-2 ring-violet-400" : "opacity-80 hover:opacity-100"}`}>
+                      <img alt={a.subject} loading="lazy" src={a.cutout_url || a.url} className="aspect-[9/12] w-full bg-black/30 object-cover" />
+                    </button>
+                  ))}
+                </div>
+              )
+            )}
+            <Button data-testid={`director-edit-${i}`} size="sm" disabled={busy || disabled || (op === "background_ref" ? !assetId : !(prompt.trim() || assetId)) || (op === "inpaint" && !box)} onClick={edit}
               className="bg-violet-500 text-white hover:bg-violet-400">
-              {busy ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Wand2 className="mr-1.5 h-3.5 w-3.5" />} Apply {label(op).toLowerCase()}
+              {busy ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Wand2 className="mr-1.5 h-3.5 w-3.5" />} Apply {(OP_LABEL[op] || label(op)).toLowerCase()}
             </Button>
           </div>
         </div>

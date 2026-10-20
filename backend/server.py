@@ -78,6 +78,8 @@ from routers.features import router as features_router
 app.include_router(features_router)
 from routers.characters import router as characters_router
 app.include_router(characters_router)
+from routers.assets import router as assets_router
+app.include_router(assets_router)
 app.include_router(auth_router)
 app.include_router(admin_router)
 app.include_router(wallet_module.router)

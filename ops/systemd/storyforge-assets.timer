@@ -1,0 +1,10 @@
+[Unit]
+Description=StoryForge asset library tick (every 5 min)
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+Persistent=false
+
+[Install]
+WantedBy=timers.target

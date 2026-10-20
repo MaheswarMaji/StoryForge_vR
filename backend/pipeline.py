@@ -298,7 +298,27 @@ async def _ai_frame(ctx, i, chunk, frame):
         require_reference=bool(ctx["char_path"]), quality_required=True, segment_index=i)
     if res.get("provider") not in ("procedural",):
         await _save_cost(aid, "image", media.IMAGE_PRICE)
+    elif await _library_background(ctx, i, chunk, frame):
+        res = {**res, "provider": "asset_library"}
     return res
+
+
+async def _library_background(ctx, i, chunk, frame: Path) -> bool:
+    """Every image engine failed: a matching asset-library background (story's art style) beats a procedural card."""
+    from services import assets
+    style = (ctx["story"].get("render") or {}).get("art_style") or "painterly_cinematic"
+    hit = assets.match_background(f"{chunk.get('visual', '')} {chunk.get('video_prompt', '')}", style)
+    if not hit:
+        return False
+    doc = await db.assets.find_one({"style": style, "category": hit[0], "slug": hit[1]}) or \
+        await db.assets.find_one({"category": hit[0], "slug": hit[1]})
+    if not doc or not Path(doc["path"]).is_file():
+        return False
+    from PIL import Image
+    with Image.open(doc["path"]) as im:
+        im.convert("RGB").save(frame)
+    print(f"[pipeline] scene {i + 1}: image engines failed — using library background {doc['_id']}", flush=True)
+    return True
 
 
 async def _render_segment(ctx, i, chunk, audio_urls, frame_urls, sem, setp, job_id):
@@ -1411,6 +1431,10 @@ EDIT_OPS = {
     "relight": ("Relight the scene: {prompt}. Keep every figure, face, costume, pose, object and the composition exactly the "
                 "same; change only the light, shadows and colour mood."),
     "inpaint": "{prompt}",
+    # asset library (services/assets): the library picture is a reference image after the still
+    "background_ref": ("Replace only the background with the place shown in the second reference image{prompt}. Keep every "
+                       "figure exactly as it is — same faces, bodies, costumes, poses, positions and scale — and match the "
+                       "lighting to the new background."),
 }
 
 
@@ -1421,21 +1445,30 @@ async def _edit_frame(ctx, i, chunk, frame: Path, payload: dict, setp=None):
     from services import studio_repair
     op = str(payload.get("op") or "edit")
     text = str(payload.get("prompt") or "").strip()[:800]
-    if op not in EDIT_OPS or not text:
-        raise RuntimeError("image edit needs an op (edit|background|relight|inpaint) and a prompt")
+    asset = None
+    if payload.get("asset_id"):
+        asset = await db.assets.find_one({"_id": payload["asset_id"]})
+        if not asset or not Path(asset.get("path") or "").is_file():
+            raise RuntimeError("library asset not found")
+    if op not in EDIT_OPS or (not text and not asset) or (op == "background_ref" and not asset):
+        raise RuntimeError("image edit needs an op (edit|background|relight|inpaint|background_ref) and a prompt or library asset")
+    if asset and op == "inpaint" and not text:
+        text = f"{asset['subject']}, matching the scene's style, light and perspective"
     box = payload.get("box") if op == "inpaint" else None
     if op == "inpaint" and not (isinstance(box, list) and len(box) == 4):
         raise RuntimeError("inpaint needs a box [x1, y1, x2, y2] (0-1000)")
     story = ctx["story"]
     cast = [c for c in story.get("characters") or [] if c.get("id") in (chunk.get("cast") or [])]
     portraits = [p for p in (studio_repair.portrait(story["_id"], c.get("id"), story) for c in cast) if p]
-    instruction = EDIT_OPS[op].format(prompt=text)
+    instruction = EDIT_OPS[op].format(prompt=(f" ({text})" if op == "background_ref" and text else text))
+    if asset:  # background_ref: the plate after the still; inpaint: the element as the box's reference
+        portraits = [Path(asset["path"])] if op == "background_ref" else [Path(asset["path"])] + portraits
     if setp:
         await setp(20, f"Editing scene {i + 1} ({op}) on the studio GPU")
     await set_story_async(story["_id"], stage=f"Scene {i + 1}: image edit ({op})")
-    seed = int(hashlib.sha256(f"{story['_id']}:{i}:edit:{text}:{op}".encode()).hexdigest()[:8], 16)
+    seed = int(hashlib.sha256(f"{story['_id']}:{i}:edit:{text}:{op}:{payload.get('asset_id', '')}".encode()).hexdigest()[:8], 16)
     out = await studio_repair.edit(story["_id"], i, frame, instruction, seed, box=box,
-                                   portraits=portraits if op == "inpaint" else [])
+                                   portraits=portraits if op in ("inpaint", "background_ref") else [])
     prev = frame.with_suffix(".prev.png")
     shutil.copyfile(frame, prev)
     tmp = frame.with_suffix(".edit.png")
@@ -1443,7 +1476,7 @@ async def _edit_frame(ctx, i, chunk, frame: Path, payload: dict, setp=None):
     tmp.replace(frame)
     for side in frame.parent.glob(f"{frame.name}.*.json"):  # QC / motion caches belong to the old image
         side.unlink(missing_ok=True)
-    edits = {"op": op, "prompt": text, "box": box, "at": utcnow().isoformat(), "source": str(out)}
+    edits = {"op": op, "prompt": text, "box": box, "asset_id": payload.get("asset_id", ""), "at": utcnow().isoformat(), "source": str(out)}
     await db.stories.update_one({"_id": story["_id"]}, {"$push": {f"media.image_edits.{i}": edits}})
 
 

@@ -1,0 +1,10 @@
+[Unit]
+Description=StoryForge 2D asset library: ingest finished batches, submit the next batch only when the GPU is idle
+
+[Service]
+Type=oneshot
+Nice=10
+WorkingDirectory=/home/siddhesh/apps/storyforge/backend
+Environment=PATH=/home/siddhesh/studio/runtime/miniforge/envs/storyforge/bin:/home/siddhesh/studio/bin:/usr/local/bin:/usr/bin
+ExecStart=/bin/bash -c 'exec /home/siddhesh/studio/runtime/miniforge/envs/storyforge/bin/python tools/asset_tick.py >> /home/siddhesh/logs/storyforge-assets.log 2>&1'
+TimeoutStartSec=1800

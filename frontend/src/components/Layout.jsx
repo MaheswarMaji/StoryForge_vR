@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { LayoutDashboard, UploadCloud, BookOpen, Video, Sliders, Flame, Activity, DollarSign, Newspaper, Radio, Plug, LogOut, Users, Clapperboard, Wallet, Coins, UserRound } from "lucide-react";
+import { LayoutDashboard, UploadCloud, BookOpen, Video, Sliders, Flame, Activity, DollarSign, Newspaper, Radio, Plug, LogOut, Users, Clapperboard, Wallet, Coins, UserRound, Boxes } from "lucide-react";
 import { NavLink, Outlet, useNavigate, Link } from "react-router-dom";
 import { api, useChannels, usePoll } from "@/lib/api";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -12,6 +12,7 @@ const NAV = [
   { to: "/news", label: "News Desk", icon: Newspaper, id: "nav-news-link" },
   { to: "/social", label: "Engagement Agent", icon: Radio, id: "nav-social-link" },
   { to: "/characters", label: "Character Library", icon: UserRound, id: "nav-characters-link" },
+  { to: "/assets", label: "Asset Library", icon: Boxes, id: "nav-assets-link" },
   { to: "/channels", label: "Channels", icon: Sliders, id: "nav-channels-link" },
   { to: "/settings", label: "Integrations", icon: Plug, id: "nav-integrations-link" },
   { to: "/wallet", label: "Wallet & Tokens", icon: Wallet, id: "nav-wallet-link" },

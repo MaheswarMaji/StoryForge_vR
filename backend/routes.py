@@ -337,8 +337,11 @@ async def regen_segment(story_id: str, index: int, request: Request, body: Optio
     edit = {}
     if kind == "edit":
         e = body.edit or {}
-        edit = {"op": str(e.get("op") or "edit"), "prompt": str(e.get("prompt") or "").strip()[:800], "box": e.get("box")}
-        if edit["op"] not in EDIT_OPS or not edit["prompt"]:
+        edit = {"op": str(e.get("op") or "edit"), "prompt": str(e.get("prompt") or "").strip()[:800], "box": e.get("box"),
+                "asset_id": str(e.get("asset_id") or "")[:200]}
+        if edit["asset_id"] and not await db.assets.find_one({"_id": edit["asset_id"]}, {"_id": 1}):
+            raise HTTPException(400, "that library asset does not exist")
+        if edit["op"] not in EDIT_OPS or not (edit["prompt"] or edit["asset_id"]) or (edit["op"] == "background_ref" and not edit["asset_id"]):
             raise HTTPException(400, f"image edit needs op ({'|'.join(EDIT_OPS)}) and a prompt")
         if edit["op"] == "inpaint" and not (isinstance(edit["box"], list) and len(edit["box"]) == 4
                                              and all(isinstance(v, (int, float)) and 0 <= v <= 1000 for v in edit["box"])):
