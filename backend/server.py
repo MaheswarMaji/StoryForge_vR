@@ -169,6 +169,13 @@ async def _seed_billing():
             "max_user_redemptions": 1, "new_users_only": True, "active": True,
             "redemptions": 0, "created_at": billing_common.now_iso()})
     print(f"[startup] payments gateway mode: {payments_module.public_config()['gateway_mode']}", flush=True)
+    try:  # shared standard characters (archetypes, deities) for every account's stories
+        from services import character_library
+        n = await character_library.seed_standard()
+        if n:
+            print(f"[startup] seeded {n} standard characters", flush=True)
+    except Exception as e:
+        print(f"[startup] standard characters not seeded: {str(e)[:160]}", flush=True)
 
 
 async def _load_key_vault():

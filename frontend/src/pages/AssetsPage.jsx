@@ -44,14 +44,17 @@ export default function AssetsPage() {
           <p className="mt-1 max-w-3xl text-sm text-slate-400">
             Reusable 2D backgrounds (villages, towns, palaces, temples, forests, deserts, heavens…) and elements (people,
             animals, trees, vehicles, props — with transparent cut-outs) in every art style, generated in the background
-            whenever the GPU is idle. Use them from a scene's Director panel: "Library background" or "Insert element".
+            whenever the GPU is idle. It works both ways: every video takes the locations and elements it needs from here,
+            anything a video needs that is missing is queued for rendering, and each finished video adds its approved
+            scenes and characters back to the library.
           </p>
         </div>
         {stats && (
           <div className="rounded-xl border border-white/10 bg-[#12141F] px-4 py-3 text-xs text-slate-300">
             <div className="flex items-center gap-2 font-semibold text-slate-100"><Boxes className="h-4 w-4 text-amber-300" /> {stats.done} / {stats.planned} assets ({pct}%)</div>
             <div className="mt-2 h-1.5 w-56 overflow-hidden rounded bg-white/10"><div className="h-full bg-amber-400" style={{ width: `${pct}%` }} /></div>
-            <div className="mt-2 text-slate-500">{stats.paused ? "Generation paused" : stats.pending_batch ? "Rendering a batch on the idle GPU…" : "Waiting for an idle GPU"}</div>
+            <div className="mt-1 text-slate-500">{stats.demanded || 0} subjects requested by videos · {stats.harvested || 0} harvested from videos</div>
+            <div className="mt-1 text-slate-500">{stats.paused ? "Generation paused" : stats.pending_batch ? "Rendering a batch on the idle GPU…" : "Waiting for an idle GPU"}</div>
             {me.is_admin && (
               <Button size="sm" variant="outline" disabled={busy} onClick={togglePause} className="mt-2 h-7 border-white/10 text-xs">
                 {busy ? <Loader2 className="mr-1 h-3 w-3 animate-spin" /> : stats.paused ? <Play className="mr-1 h-3 w-3" /> : <Pause className="mr-1 h-3 w-3" />}
@@ -68,7 +71,7 @@ export default function AssetsPage() {
           {data.styles.map((s) => <option key={s} value={s}>{styleName(s)}</option>)}
         </select>
         <select value={f.kind} onChange={set("kind")} className={sel}>
-          <option value="">Backgrounds + elements</option><option value="background">Backgrounds</option><option value="element">Elements</option>
+          <option value="">Backgrounds + elements</option><option value="background">Backgrounds</option><option value="element">Elements</option><option value="scene">Scenes from videos</option>
         </select>
         <select value={f.category} onChange={set("category")} className={sel}>
           <option value="">All categories</option>

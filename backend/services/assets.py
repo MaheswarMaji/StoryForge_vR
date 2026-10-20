@@ -57,7 +57,36 @@ def plan() -> list:
     return items
 
 
+async def plan_all() -> list:
+    """Demand first: subjects that videos asked for (newest need first) in the styles they were needed in, then the
+    static catalog, then the demanded subjects in the remaining styles."""
+    dyn = [d async for d in db.asset_subjects.find({}).sort("last_needed_at", -1)]
+    first, later = [], []
+    for d in dyn:
+        for style in STYLE_ORDER:
+            it = {"key": key(style, d["category"], d["slug"], 1), "style": style, "category": d["category"], "slug": d["slug"],
+                  "kind": d["kind"], "subject": d["subject"], "variant": 1, "demand": True}
+            (first if style in (d.get("styles") or []) else later).append(it)
+    chars = []  # character reference portraits: demanded story characters first, then the standard catalog
+    async for c in db.characters.find({"$or": [{"owner_id": "standard"}, {"demand": True}]}).sort([("demand", -1), ("_id", 1)]):
+        have = c.get("portraits") or {}
+        for style in STYLE_ORDER:
+            if have.get(style):
+                continue
+            chars.append({"key": key(style, "characters", c["_id"], 1), "style": style, "category": "characters",
+                          "slug": c["_id"], "kind": "character", "subject": c.get("description", ""), "name": c.get("name", ""),
+                          "variant": 1, "char_id": c["_id"], "private": c.get("owner_id") != "standard"})
+    std_order = {f"std_{cid}": n for n, (cid, *_rest) in enumerate(__import__("services.character_catalog",
+                                                                              fromlist=["STANDARD"]).STANDARD)}
+    chars.sort(key=lambda it: (not it["private"], STYLE_ORDER.index(it["style"]) > 1, std_order.get(it["char_id"], -1)))
+    return first + chars + plan() + later
+
+
 def prompt(it: dict) -> str:
+    if it["kind"] == "character":
+        from services.character_catalog import PORTRAIT
+        body = PORTRAIT.format(name=it.get("name") or it["slug"], description=it["subject"].rstrip("."))
+        return f"{render_opts.ART_STYLES[it['style']]}{render_opts.FULL_BLEED}. {body}."
     suffix = C.BACKGROUND_SUFFIX if it["kind"] == "background" else C.ELEMENT_SUFFIX
     return f"{render_opts.ART_STYLES[it['style']]}{render_opts.FULL_BLEED}. {it['subject'][0].upper()}{it['subject'][1:]}. {suffix}."
 
@@ -72,7 +101,7 @@ async def missing(limit: int) -> list:
     pending = set()
     async for b in db.asset_batches.find({"status": "submitted"}):
         pending |= {i["key"] for i in b["items"]}
-    return [it for it in plan() if it["key"] not in have | bad | pending][:limit]
+    return [it for it in await plan_all() if it["key"] not in have | bad | pending][:limit]
 
 
 # ---------- GPU idle gate ----------
@@ -108,7 +137,8 @@ async def submit(items: list) -> str:
     bid = f"sf_assets_{time.strftime('%Y%m%d_%H%M%S')}"
     out = p["out"] / bid
     spec = {"out_dir": str(out), "items": [{"id": _job_id(it), "prompt": prompt(it),
-                                             "width": C.SIZES[it["kind"]][0], "height": C.SIZES[it["kind"]][1],
+                                             "width": C.SIZES.get(it["kind"], (768, 1344))[0],
+                                             "height": C.SIZES.get(it["kind"], (768, 1344))[1],
                                              "seed": int(hashlib.sha256(it["key"].encode()).hexdigest()[:8], 16)} for it in items]}
     spec_file, job_file = p["specs"] / f"{bid}.spec.json", p["jobs"] / f"{bid}.json"
     spec_file.write_text(json.dumps(spec, indent=2, ensure_ascii=False))
@@ -166,6 +196,13 @@ async def ingest() -> int:
                     if not ok:
                         dst.unlink(missing_ok=True)
                         cut.unlink(missing_ok=True)
+            if ok and it["kind"] == "character":
+                ok = await _ingest_character(it, dst)
+                c = await db.characters.find_one({"_id": it["char_id"]}, {"cutouts": 1}) if ok else None
+                doc["cutout"] = ((c or {}).get("cutouts") or {}).get(it["style"], "")
+                if ok and it.get("private"):
+                    n += 1
+                    continue  # an owner's own character: portrait on the character only, not in the shared asset list
             if ok:
                 await db.assets.replace_one({"_id": it["key"]}, doc, upsert=True)
                 n += 1
@@ -177,13 +214,48 @@ async def ingest() -> int:
     return n
 
 
+async def _ingest_character(it: dict, img: Path) -> bool:
+    """A rendered reference portrait becomes the character's portrait for that art style (+ transparent cut-out)."""
+    from services import character_library
+    c = await db.characters.find_one({"_id": it["char_id"]})
+    if not c:
+        return False
+    dest = character_library._dir(c["owner_id"]) / f"{c['_id']}_{it['style']}.png"
+    dest.write_bytes(img.read_bytes())
+    cut = dest.with_name(f"{dest.stem}_cut.png")
+    res = await _to_thread(_cutout, dest, cut)
+    if not res.get("ok"):
+        dest.unlink(missing_ok=True)
+        cut.unlink(missing_ok=True)
+        return False
+    await db.characters.update_one({"_id": c["_id"]}, {"$set": {f"portraits.{it['style']}": str(dest),
+                                                                f"cutouts.{it['style']}": str(cut), "updated_at": utcnow()}})
+    return True
+
+
 async def _to_thread(fn, *a):
     import asyncio
     return await asyncio.to_thread(fn, *a)
 
 
+async def cutout_harvested(limit: int = 6) -> int:
+    """Transparent cut-outs for harvested character portraits (CPU)."""
+    n = 0
+    async for d in db.assets.find({"kind": "element", "cutout": ""}).limit(limit):
+        src = Path(d["path"])
+        if not src.is_file():
+            continue
+        cut = src.with_name(f"{src.stem}_cut.png")
+        res = await _to_thread(_cutout, src, cut)
+        await db.assets.update_one({"_id": d["_id"]}, {"$set": {"cutout": str(cut) if res.get("ok") else "-",
+                                                                 "coverage": res.get("coverage")}})
+        n += 1
+    return n
+
+
 async def tick() -> dict:
     got = await ingest()
+    await cutout_harvested()
     if await paused():
         return {"ingested": got, "submitted": None, "reason": "paused"}
     if await db.asset_batches.count_documents({"status": "submitted"}):
@@ -198,13 +270,15 @@ async def tick() -> dict:
 
 
 async def stats() -> dict:
-    total = len(plan())
+    total = len(await plan_all())
     done = await db.assets.count_documents({})
     by = {}
     async for d in db.assets.aggregate([{"$group": {"_id": {"style": "$style", "kind": "$kind"}, "n": {"$sum": 1}}}]):
         by.setdefault(d["_id"]["style"], {})[d["_id"]["kind"]] = d["n"]
     pending = await db.asset_batches.find_one({"status": "submitted"})
     return {"planned": total, "done": done, "by_style": by, "paused": await paused(),
+            "demanded": await db.asset_subjects.count_documents({}),
+            "harvested": await db.assets.count_documents({"category": {"$in": ["story_scenes", "story_characters"]}}),
             "pending_batch": pending["_id"] if pending else None}
 
 

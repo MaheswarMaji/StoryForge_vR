@@ -5,8 +5,13 @@ story: the cast planner's characters are matched to it by name/alias, their bibl
 the portrait handed to the studio stills batch as the character's reference (character_reference_paths), so Shiva or
 Ganesha look the same in every story and episode, and character repairs always have a portrait.
 
-Storage: db.characters {_id, owner_id, name, aliases, description, head_type, portrait, created_at, updated_at, source};
-portraits under STORAGE_ROOT/characters/<owner>/<id>.png (an allowed studio reference root).
+Storage: db.characters {_id, owner_id, name, aliases, description, head_type, portrait, portraits {style: path},
+created_at, updated_at, source}; portraits under STORAGE_ROOT/characters/<owner>/ (an allowed studio reference root).
+
+Two-way (owner request 2026-10-20): owner_id "standard" holds the shared STANDARD characters (services/character_catalog:
+archetypes, deities, epic figures; portraits in every art style rendered on the idle GPU). A story character matches the
+owner's own library first, then the standard one. A story character that matches nothing is added to the owner's library
+(demand) and gets its approved portrait from that video (harvest, services/asset_needs).
 """
 import re
 import uuid
@@ -14,6 +19,9 @@ from pathlib import Path
 
 from db import db
 from models import utcnow
+
+
+STANDARD_OWNER = "standard"
 
 
 def _dir(owner_id: str) -> Path:
@@ -32,11 +40,23 @@ def keys(c: dict) -> set:
     return {k for k in {_norm(c.get("name")), _norm(c.get("id")), *(_norm(a) for a in c.get("aliases") or [])} if k}
 
 
-def out(c: dict) -> dict:
+def portrait_for(c: dict, style: str = ""):
+    """Best portrait path for a style: that style's portrait, else the main one, else any style's."""
+    ps = c.get("portraits") or {}
+    for p in (ps.get(style or ""), c.get("portrait"), *ps.values()):
+        if p and Path(p).is_file():
+            return p
+    return None
+
+
+def out(c: dict, style: str = "") -> dict:
     from services import vision_qc
+    p = portrait_for(c, style)
     return {"id": c["_id"], "name": c.get("name", ""), "aliases": c.get("aliases") or [], "description": c.get("description", ""),
-            "head_type": vision_qc.character_head(c), "has_portrait": bool(c.get("portrait") and Path(c["portrait"]).exists()),
-            "portrait_url": f"/api/characters/{c['_id']}/portrait" if c.get("portrait") else None,
+            "head_type": vision_qc.character_head(c), "has_portrait": bool(p),
+            "portrait_url": f"/api/characters/{c['_id']}/portrait" + (f"?style={style}" if style else "") if p else None,
+            "standard": c.get("owner_id") == STANDARD_OWNER, "kind": c.get("kind", ""),
+            "styles": sorted(k for k, v in (c.get("portraits") or {}).items() if v and Path(v).is_file()),
             "portrait_status": c.get("portrait_status") or ("ready" if c.get("portrait") else ""),
             "portrait_error": c.get("portrait_error", ""), "source": c.get("source", ""), "updated_at": c.get("updated_at")}
 
@@ -67,24 +87,40 @@ async def set_portrait(c: dict, src: Path):
     return path
 
 
+async def seed_standard() -> int:
+    """Insert/refresh the shared standard characters (descriptions are only set on insert, so admin edits survive)."""
+    from services.character_catalog import STANDARD
+    n = 0
+    for cid, name, aliases, kind, desc in STANDARD:
+        r = await db.characters.update_one({"_id": f"std_{cid}"}, {
+            "$setOnInsert": {"owner_id": STANDARD_OWNER, "name": name, "description": desc, "portrait": "", "portraits": {},
+                             "source": "standard catalog", "created_at": utcnow()},
+            "$set": {"aliases": aliases, "kind": kind, "updated_at": utcnow()}}, upsert=True)
+        n += bool(r.upserted_id)
+    return n
+
+
 async def match_story(story: dict) -> dict:
-    """Swap the story's characters for the owner's library entries with the same name/alias. Returns
-    {"characters": [...], "refs": {story_char_id: portrait}, "matched": [names]}; story characters keep their ids so
-    every scene's cast stays valid."""
+    """Swap the story's characters for library entries with the same name/alias — the owner's own library first, then
+    the shared standard characters. Returns {"characters", "refs": {story_char_id: portrait}, "matched", "unmatched"};
+    story characters keep their ids so every scene's cast stays valid."""
     owner = story.get("owner_id") or ""
-    lib = await list_for(owner) if owner else []
+    style = (story.get("render") or {}).get("art_style") or ""
+    lib = (await list_for(owner) if owner else []) + await list_for(STANDARD_OWNER)
     chars = [dict(c) for c in story.get("characters") or [] if isinstance(c, dict)]
-    refs, matched = {}, []
+    refs, matched, unmatched = {}, [], []
     for c in chars:
         hit = next((l for l in lib if keys(l) & keys(c)), None)
         if not hit:
+            unmatched.append(c)
             continue
         c["description"] = hit.get("description") or c.get("description", "")
         c["library_id"] = hit["_id"]
         matched.append(hit.get("name"))
-        if hit.get("portrait") and Path(hit["portrait"]).exists() and c.get("id"):
-            refs[c["id"]] = hit["portrait"]
-    return {"characters": chars, "refs": refs, "matched": matched}
+        p = portrait_for(hit, style)
+        if p and c.get("id"):
+            refs[c["id"]] = p
+    return {"characters": chars, "refs": refs, "matched": matched, "unmatched": unmatched}
 
 
 async def apply_to_story(story_id: str) -> list:
@@ -93,6 +129,15 @@ async def apply_to_story(story_id: str) -> list:
     if not story:
         return []
     m = await match_story(story)
+    owner = story.get("owner_id") or ""
+    if owner:  # demand: characters the library does not know join the owner's library (portrait from this video later)
+        for c in m["unmatched"]:
+            if not (c.get("name") and c.get("description")):
+                continue
+            doc = await create(owner, c["name"], c["description"], aliases=[c.get("id") or ""], source=f"story {story_id}")
+            await db.characters.update_one({"_id": doc["_id"]}, {"$set": {"portraits": {}, "demand": True}})
+            c["library_id"] = doc["_id"]
+            m["matched"].append(doc["name"])
     if not m["matched"]:
         return []
     # portraits live on the story (studio_local merges them into the batch references) — not in story_engines, whose

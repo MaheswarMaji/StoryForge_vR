@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { toast } from "sonner";
+import { ART_STYLES } from "@/components/ArtStylePicker";
 
 const EMPTY = { name: "", aliases: "", description: "" };
 
@@ -13,6 +14,9 @@ const EMPTY = { name: "", aliases: "", description: "" };
 // reuses the same look — the portrait becomes the studio's reference image and the QC repair portrait.
 export default function CharactersPage() {
   const [chars, setChars] = useState([]);
+  const [standard, setStandard] = useState([]);
+  const [style, setStyle] = useState("painterly_cinematic");
+  const [stdFilter, setStdFilter] = useState("");
   const [form, setForm] = useState(EMPTY);
   const [editing, setEditing] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -20,7 +24,9 @@ export default function CharactersPage() {
   const fileRef = useRef(null);
   const uploadFor = useRef(null);
 
-  const load = useCallback(() => api.get("/characters").then((r) => { setChars(r.data.characters || []); setStamp(Date.now()); }).catch(() => {}), []);
+  const load = useCallback(() => api.get(`/characters?style=${style}`).then((r) => {
+    setChars(r.data.characters || []); setStandard(r.data.standard || []); setStamp(Date.now());
+  }).catch(() => {}), [style]);
   useEffect(() => { load(); }, [load]);
   // poll while a portrait renders on the studio GPU
   useEffect(() => {
@@ -87,6 +93,37 @@ export default function CharactersPage() {
         </div>
       </div>
 
+      <div className="space-y-3 rounded-2xl border border-white/10 bg-[#12141F] p-5">
+        <div className="flex flex-wrap items-end justify-between gap-3">
+          <div>
+            <h2 className="font-display text-lg font-semibold text-slate-100">Standard characters</h2>
+            <p className="text-xs text-slate-400">Shared by every channel: deities, epic figures and everyday people. A story character with the same
+              name or alias (Mahadev, Parboti, Ganpati, "Old man", "Mother"…) automatically uses this look. Portraits for every art style are
+              rendered on the idle GPU; characters your stories introduce are added to your own library below.</p>
+          </div>
+          <div className="flex gap-2">
+            <select value={style} onChange={(e) => setStyle(e.target.value)} className="rounded-lg border border-white/10 bg-black/30 px-2 py-1.5 text-xs text-slate-200">
+              {ART_STYLES.filter(([k]) => k).map(([k, n]) => <option key={k} value={k}>{n}</option>)}
+            </select>
+            <select value={stdFilter} onChange={(e) => setStdFilter(e.target.value)} className="rounded-lg border border-white/10 bg-black/30 px-2 py-1.5 text-xs text-slate-200">
+              <option value="">All</option><option value="deity">Deities</option><option value="epic">Epic figures</option><option value="archetype">Everyday people</option>
+            </select>
+          </div>
+        </div>
+        <div className="grid grid-cols-3 gap-2 sm:grid-cols-5 lg:grid-cols-8">
+          {standard.filter((c) => !stdFilter || c.kind === stdFilter).map((c) => (
+            <div key={c.id} title={`${c.name} — ${c.aliases.join(", ")}\n${c.description}`} className="overflow-hidden rounded-xl border border-white/10 bg-black/20">
+              <div className="flex aspect-[9/14] items-center justify-center bg-black/30">
+                {c.has_portrait ? <img alt={c.name} loading="lazy" src={`${c.portrait_url}${c.portrait_url.includes("?") ? "&" : "?"}t=${stamp}`} className="h-full w-full object-contain" />
+                  : <span className="px-1 text-center text-[10px] text-slate-500">portrait queued for the idle GPU</span>}
+              </div>
+              <div className="px-1.5 py-1 text-[10px] font-semibold text-slate-200">{c.name}</div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <h2 className="font-display text-lg font-semibold text-slate-100">My characters</h2>
       <input ref={fileRef} type="file" accept="image/*" className="hidden" onChange={upload} />
       {chars.length === 0 ? (
         <p className="text-sm text-slate-500">No characters yet. Add one above, or use "Save to library" on a story's character.</p>
@@ -96,7 +133,7 @@ export default function CharactersPage() {
             <div key={c.id} data-testid={`char-card-${c.id}`} className="flex flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#12141F]">
               <div className="flex aspect-[9/12] items-center justify-center bg-black/40">
                 {c.has_portrait
-                  ? <img alt={c.name} src={`${c.portrait_url}?t=${stamp}`} className="h-full w-full object-contain" />
+                  ? <img alt={c.name} src={`${c.portrait_url}${c.portrait_url.includes("?") ? "&" : "?"}t=${stamp}`} className="h-full w-full object-contain" />
                   : ["queued", "rendering"].includes(c.portrait_status)
                     ? <span className="flex items-center gap-2 text-xs text-amber-300"><Loader2 className="h-4 w-4 animate-spin" /> Portrait {c.portrait_status}…</span>
                     : <UserRound className="h-16 w-16 text-slate-700" />}

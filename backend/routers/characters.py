@@ -37,9 +37,10 @@ async def _owned(request: Request, char_id: str) -> dict:
 
 
 @router.get("/characters")
-async def list_characters(request: Request):
+async def list_characters(request: Request, style: str = ""):
     user = await _user(request)
-    return {"characters": [lib.out(c) for c in await lib.list_for(user["user_id"])]}
+    return {"characters": [lib.out(c, style) for c in await lib.list_for(user["user_id"])],
+            "standard": [lib.out(c, style) for c in await lib.list_for(lib.STANDARD_OWNER)]}
 
 
 @router.post("/characters")
@@ -73,11 +74,15 @@ async def delete_character(request: Request, char_id: str):
 
 
 @router.get("/characters/{char_id}/portrait")
-async def character_portrait(request: Request, char_id: str):
-    c = await _owned(request, char_id)
-    if not c.get("portrait") or not Path(c["portrait"]).exists():
+async def character_portrait(request: Request, char_id: str, style: str = ""):
+    await _user(request)
+    c = await db.characters.find_one({"_id": char_id})
+    if c and c.get("owner_id") != lib.STANDARD_OWNER:
+        c = await _owned(request, char_id)
+    p = lib.portrait_for(c or {}, style)
+    if not p:
         raise HTTPException(404, "no portrait yet")
-    return FileResponse(c["portrait"], media_type="image/png", headers={"Cache-Control": "no-cache"})
+    return FileResponse(p, media_type="image/png", headers={"Cache-Control": "no-cache"})
 
 
 @router.post("/characters/{char_id}/portrait")

@@ -1110,6 +1110,11 @@ async def produce_video(story_id: str, setp, job_id=""):
         {"_id": story_id},
         {"$set": {"script.chunks": story["script"]["chunks"]}})
 
+    # two-way asset library: take what the library has (establishing plates), queue what it lacks
+    if mode != "stock" and not story.get("source_story_id"):
+        from services import asset_needs
+        await setp(4, "Asset library: matching locations and elements")
+        await asset_needs.prepare(story, story["script"]["chunks"])
 
     if story.get("characters"):
         need_fix = any(isinstance(ch, dict) and not ch.get("cast")
@@ -1236,6 +1241,12 @@ async def produce_video(story_id: str, setp, job_id=""):
         "media.stock": ctx["stock_picks"] if mode == "stock" else {},
         "media.frame_qc": ctx["frame_qc"],
     })
+    if mode != "stock":  # everything this video created goes back into the asset library
+        try:
+            from services import asset_needs
+            await asset_needs.harvest(story_id)
+        except Exception as e:
+            print(f"[pipeline] asset harvest skipped: {str(e)[:160]}", flush=True)
 
 
 async def _segment_ctx(story, channel, chunks) -> dict:

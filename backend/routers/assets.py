@@ -14,7 +14,8 @@ router = APIRouter(prefix="/api")
 
 def out(d: dict) -> dict:
     return {"id": d["_id"], "style": d["style"], "category": d["category"], "kind": d["kind"], "subject": d["subject"],
-            "variant": d["variant"], "url": f"/api/asset-files/{d['_id']}", "cutout_url": f"/api/asset-files/{d['_id']}?cut=1" if d.get("cutout") else None}
+            "variant": d["variant"], "url": f"/api/asset-files/{d['_id']}", "cutout_url": f"/api/asset-files/{d['_id']}?cut=1" if d.get("cutout") not in (None, "", "-") else None,
+            "source_story": d.get("source_story")}
 
 
 @router.get("/assets")
@@ -24,7 +25,9 @@ async def list_assets(request: Request, style: str = "", category: str = "", kin
     if q:
         filt["subject"] = {"$regex": q, "$options": "i"}
     docs = await db.assets.find(filt).sort([("category", 1), ("slug", 1), ("variant", 1)]).to_list(max(1, min(limit, 500)))
-    return {"assets": [out(d) for d in docs], "categories": {c: k for c, (k, _) in asset_catalog.CATALOG.items()},
+    cats = {c: k for c, (k, _) in asset_catalog.CATALOG.items()}
+    cats.update({"story_locations": "background", "story_scenes": "scene", "story_characters": "element"})
+    return {"assets": [out(d) for d in docs], "categories": cats,
             "styles": assets.STYLE_ORDER}
 
 
@@ -32,7 +35,7 @@ async def list_assets(request: Request, style: str = "", category: str = "", kin
 async def asset_file(asset_id: str, request: Request, cut: int = 0):
     await _user(request)
     d = await db.assets.find_one({"_id": asset_id})
-    p = Path((d or {}).get("cutout" if cut else "path") or "")
+    p = Path((d or {}).get("cutout" if cut else "path") or "-")
     if not d or not p.is_file():
         raise HTTPException(404, "asset not found")
     return FileResponse(p, media_type="image/png", headers={"Cache-Control": "max-age=86400"})
