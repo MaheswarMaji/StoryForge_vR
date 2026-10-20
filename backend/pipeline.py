@@ -1,7 +1,9 @@
 import asyncio
 import hashlib
 import json
+import math
 import os
+import re
 import shutil
 from pathlib import Path
 
@@ -59,6 +61,31 @@ async def _source_text(story):
     if book and book.get("pages"):
         return "\n".join(p["text"] for p in book["pages"] if p.get("text"))
     return story.get("conflict", "") + " " + story.get("climax", "") + " " + story.get("moral", "")
+
+
+async def _native_narration(story_id, story, channel, chunks, setp=None):
+    """Narration must be in the language's own script before TTS (romanised Hindi is read with English phonetics).
+    Rewrites only the offending lines and re-voices only those scenes."""
+    code = agents.script_language(story, channel)
+    try:
+        fixed, cost = await agents.native_script_voiceovers(chunks, code)
+    except Exception as e:
+        print(f"[pipeline] native-script narration check unavailable: {str(e)[:160]}", flush=True)
+        return chunks
+    if not fixed:
+        return chunks
+    if setp:
+        await setp(3, f"Narration rewritten in native script ({len(fixed)} scene(s))")
+    for i, t in fixed.items():
+        chunks[i]["voiceover"] = t
+        # new narration only: keep the approved still (and the cached studio take); re-voice and re-compose
+        (MEDIA_ROOT / "audio" / story_id / f"{i:02d}.mp3").unlink(missing_ok=True)
+        (MEDIA_ROOT / "clips" / story_id / f"{i:02d}.mp4").unlink(missing_ok=True)
+    story["script"]["chunks"] = chunks
+    await _save_cost(story_id, "llm", cost)
+    await db.stories.update_one({"_id": story_id}, {"$set": {"script.chunks": chunks}})
+    print(f"[pipeline] narration rewritten in native script for scenes {sorted(i + 1 for i in fixed)}", flush=True)
+    return chunks
 
 
 async def _editor_pass(story_id, story, channel, set_story):
@@ -151,9 +178,44 @@ def _voice_kwargs(ctx, chunk) -> dict:
                 expressive=channel.get("expressive_voice", True))
 
 
+def _fallback_voice(spec: str, lang: str) -> str:
+    """A different engine for a narration that failed voice QC (same gender where the spec tells it)."""
+    from services.router import EDGE_VOICES
+    if spec.startswith("edge:"):
+        return "kokoro:hf_alpha" if lang in ("hi", "en") else ""
+    edge = EDGE_VOICES.get(lang) or []
+    if not edge:
+        return ""
+    male = ":hm_" in spec or ":am_" in spec or ":bm_" in spec
+    return f"edge:{edge[1] if male and len(edge) > 1 else edge[0]}"
+
+
 async def _synthesize(ctx, chunk, aud: Path) -> float:
+    """TTS + narration QC: Whisper must hear the script (services/voice_qc); one re-voice with another engine if not."""
+    from services import voice_qc
     kw = _voice_kwargs(ctx, chunk)
-    return await media.synthesize_voice(chunk.get("voiceover", ""), kw.pop("voice"), kw.pop("speed"), aud, **kw)
+    text, voice, speed = chunk.get("voiceover", ""), kw.pop("voice"), kw.pop("speed")
+    dur = await media.synthesize_voice(text, voice, speed, aud, **kw)
+    lang = ctx["opts"].get("lang") or "hi"
+    qc = await voice_qc.check(aud, lang, text)
+    if not qc.get("ok"):
+        alt = _fallback_voice(voice, lang)
+        print(f"[pipeline] narration QC failed for {aud.name} ({qc.get('ratio')}: heard {qc.get('heard', '')[:80]!r})"
+              + (f" — re-voicing with {alt}" if alt else ""), flush=True)
+        if alt:
+            tmp = aud.with_name(f"{aud.stem}.alt{aud.suffix}")
+            d2 = await media.synthesize_voice(text, alt, speed, tmp, **kw)
+            qc2 = await voice_qc.check(tmp, lang, text)
+            if qc2.get("ratio", 0) > qc.get("ratio", 0):
+                tmp.replace(aud)
+                for side in aud.parent.glob(f"{tmp.name}.*"):
+                    side.replace(aud.parent / side.name.replace(tmp.name, aud.name))
+                dur, qc = d2, {**qc2, "revoiced_with": alt, "first_ratio": qc.get("ratio")}
+            else:
+                tmp.unlink(missing_ok=True)
+    if not qc.get("skipped") and aud.stem.isdigit():
+        await db.stories.update_one({"_id": ctx["story_id"]}, {"$set": {f"media.voice_qc.{int(aud.stem)}": qc}})
+    return dur
 
 
 async def _caption(ctx, i, text, aud, dur, offset=0.0):
@@ -411,7 +473,8 @@ def motion_prompt(chunk: dict, style: str, no_reveal: bool = False) -> str:
             "No new characters, no morphing, no text, no watermark.")
 
 
-async def grounded_motion_prompt(chunk: dict, frame: Path, style: str, no_reveal: bool = False) -> str:
+async def grounded_motion_prompt(chunk: dict, frame: Path, style: str, no_reveal: bool = False, line: str = "",
+                                 part: str = "") -> str:
     """Motion prompt written by the local vision model FROM THE APPROVED FRAME (services/vision_qc.motion): only what
     the still contains, one clear fluid main action. Scene text often names off-frame characters and stronger clip
     models obey it (A/B 2026-10-19: the 14B invented "Ganesha with his mouse" in a Kartikeya-only frame).
@@ -421,7 +484,7 @@ async def grounded_motion_prompt(chunk: dict, frame: Path, style: str, no_reveal
     base = motion_prompt(chunk, style, no_reveal=no_reveal)
     scene = str(chunk.get("video_prompt") or chunk.get("visual") or "").strip()[:800]
     cache = Path(f"{frame}.motion.json")
-    key = hashlib.sha1(f"{vision_qc.VERSION}|{scene}|{frame.stat().st_mtime if frame.exists() else 0}".encode()).hexdigest()
+    key = hashlib.sha1(f"{vision_qc.VERSION}|{scene}|{line}|{part}|{frame.stat().st_mtime if frame.exists() else 0}".encode()).hexdigest()
     motion = ""
     try:
         cached = json.loads(cache.read_text())
@@ -431,7 +494,7 @@ async def grounded_motion_prompt(chunk: dict, frame: Path, style: str, no_reveal
         pass
     if not motion and vision_qc.enabled() and frame.exists():
         try:
-            out = await vision_qc.motion(scene, frame)
+            out = await vision_qc.motion(scene, frame, line=line, part=part)
             motion = str(out.get("motion") or "").strip()[:600]
             if motion:
                 cache.write_text(json.dumps({"key": key, "motion": motion, "visible": out.get("visible", [])}, ensure_ascii=False))
@@ -631,6 +694,68 @@ async def _record_clip(story_id: str, entry: dict):
     await db.stories.update_one({"_id": story_id}, {"$set": {f"media.clip_report.{entry['index']}": entry}})
 
 
+CLIP_EXTEND = os.environ.get("STUDIO_CLIP_EXTEND", "1") != "0"
+CLIP_MAX_PARTS = max(1, int(os.environ.get("STUDIO_CLIP_MAX_PARTS", "3")))
+
+
+def narration_parts(chunk: dict, dur: float) -> list:
+    """Split the scene's narration into the consecutive motion parts that cover it. One studio take is ~5 s and the
+    composer stretches at most 1.25x, so a 9 s scene used to FREEZE for its last ~3 s and the motion ignored what was
+    being said (owner review of Dhundhumar, 2026-10-20). Now: ceil(dur / 6.3 s) parts, each acting out its own line."""
+    from services import multishot, studio_video
+    if not CLIP_EXTEND:
+        return [""]
+    clip_s = studio_video.settings()["frames"] / 16.0
+    n = max(1, min(CLIP_MAX_PARTS, math.ceil(dur / (clip_s * 1.25))))
+    text = " ".join(str(chunk.get("voiceover") or "").split())
+    if n == 1 or not text:
+        return [text] if n == 1 else [""] * n
+    for pattern in (r"(?<=[.!?।॥])\s+", r"(?<=[.!?।॥,;:—–])\s+"):
+        units = [u for u in re.split(pattern, text) if u]
+        if len(units) >= n:
+            return multishot._group(units, n)[:n]
+    words = text.split()
+    k = math.ceil(len(words) / n)
+    out = [" ".join(words[j * k:(j + 1) * k]) for j in range(n)]
+    return [o for o in out if o] or [text]
+
+
+async def _extend_motion(story, seg, raw: Path, lines: list, style, no_reveal, take, salt, note, job_id, entry):
+    """Continue the take from its last frame, one part per narration line, and join the parts into `raw` (one continuous
+    shot, no reset). A failing later part keeps the parts made so far."""
+    from services import studio_video
+    aid, i, chunk = story["_id"], seg["index"], seg["chunk"]
+    parts, n = [raw.with_name(f"{raw.stem}-p1.mp4")], len(lines)
+    shutil.copyfile(raw, parts[0])
+    for k in range(1, n):
+        cont = MEDIA_ROOT / "tmp" / f"{aid}-cont-{i:02d}-p{k + 1}.png"
+        await media.run_ffmpeg("ffmpeg", "-y", "-sseof", "-0.1", "-i", str(parts[-1]), "-frames:v", "1", "-update", "1", str(cont))
+        if note:
+            await note(f"Scene {i + 1}: motion part {k + 1}/{n} continues from the last frame")
+        prompt = await grounded_motion_prompt(chunk, cont, style, no_reveal=no_reveal, line=lines[k], part=f"part {k + 1} of {n}")
+        out = raw.with_name(f"{raw.stem}-p{k + 1}.mp4")
+        seed = int(hashlib.sha256(f"{aid}:{i}:{take}:p{k + 1}{salt}".encode()).hexdigest()[:8], 16)
+        try:
+            res = await studio_video.generate_clip(aid, i, cont, prompt, out, take=take + 100 * k, seed=seed, note=note, job_id=job_id)
+        except Exception as e:
+            entry.setdefault("part_errors", []).append(f"part {k + 1}: {str(e)[:160]}")
+            break
+        if (res.get("qc") or {}).get("hard_fail"):
+            entry.setdefault("part_errors", []).append(f"part {k + 1}: QC " + "; ".join(res["qc"]["hard_fail"])[:160])
+            break
+        parts.append(out)
+    if len(parts) > 1:  # later parts start ON the previous last frame: drop that duplicate frame and join
+        ins = sum([["-i", str(p)] for p in parts], [])
+        fc = "".join(f"[{j}:v]{'trim=start_frame=1,' if j else ''}setpts=PTS-STARTPTS[v{j}];" for j in range(len(parts)))
+        fc += "".join(f"[v{j}]" for j in range(len(parts))) + f"concat=n={len(parts)}:v=1:a=0[v]"
+        await media.run_ffmpeg("ffmpeg", "-y", *ins, "-filter_complex", fc, "-map", "[v]", "-c:v", "libx264", "-crf", "14",
+                               "-pix_fmt", "yuv420p", str(raw))
+    entry["parts"] = len(parts)
+    entry["lines"] = lines[:len(parts)]
+    for p in parts:
+        p.unlink(missing_ok=True)
+
+
 async def animate_segment(story: dict, seg: dict, style: str, job_id: str = "", note=None, ctx: dict = None) -> dict:
     """Animate one approved frame with the story's clip engine (bounded takes + QC), Ken Burns on failure."""
     from job_queue import JobCancelled
@@ -657,8 +782,11 @@ async def animate_segment(story: dict, seg: dict, style: str, job_id: str = "", 
     # director re-take: the owner's motion direction replaces the planned motion; a new retake number gives new seeds
     # and a new studio fingerprint (take + 10*retake) instead of returning the cached take
     direction, retake = str(seg.get("direction") or "").strip()[:600], int(seg.get("retake") or 0)
+    lines = narration_parts(chunk, seg["dur"]) if engine == "studio" and not motion_reference(story, chunk) else [""]
     prompt = (motion_prompt({**chunk, "video_prompt": direction}, style, no_reveal=no_reveal) if direction
-              else await grounded_motion_prompt(chunk, seg["frame"], style, no_reveal=no_reveal))
+              else await grounded_motion_prompt(chunk, seg["frame"], style, no_reveal=no_reveal,
+                                                line=lines[0],
+                                                part=f"part 1 of {len(lines)}" if len(lines) > 1 else ""))
     salt = f":r{retake}" if retake else ""
     for take in range(1, MAX_CLIP_TAKES + 1):
         entry["takes"] = take
@@ -670,6 +798,8 @@ async def animate_segment(story: dict, seg: dict, style: str, job_id: str = "", 
                                                        driver=driver,
                                                        note=note, job_id=job_id)
                 qc = res.get("qc") or {}
+                if len(lines) > 1 and not qc.get("hard_fail"):
+                    await _extend_motion(story, seg, raw, lines, style, no_reveal, take + 10 * retake, salt, note, job_id, entry)
             elif engine == "cloud":
                 from job_queue import is_cancelled
                 from services import cloud_video, keys
@@ -799,7 +929,7 @@ async def _assemble_video(ctx, setp):
     await set_story_async(aid, stage="Stitching")
     clips = sorted((MEDIA_ROOT / "clips" / aid).glob("*.mp4"))
     main = MEDIA_ROOT / "final" / f"{aid}_main.mp4"
-    await media.concat_clips(clips, main)
+    await media.concat_clips(clips, main, transition=_transition(ctx["opts"]))
 
     mixed = MEDIA_ROOT / "final" / f"{aid}_mix.mp4"
     await _music_mix(story, channel, ctx["opts"], main, mixed)
@@ -814,6 +944,13 @@ async def _assemble_video(ctx, setp):
     return main, mixed, final
 
 
+SCENE_DISSOLVE = float(os.environ.get("SCENE_DISSOLVE_S", "0.25"))
+
+
+def _transition(opts: dict) -> float:
+    return SCENE_DISSOLVE if (opts or {}).get("transition", "dissolve") == "dissolve" else 0.0
+
+
 async def _sfx_layer(story, opts, main: Path) -> Path:
     """Scene-timed sound effects under the narration (services/sfx). Returns the file to put music under."""
     from services import sfx
@@ -822,7 +959,7 @@ async def _sfx_layer(story, opts, main: Path) -> Path:
     else:
         out = MEDIA_ROOT / "final" / f"{story['_id']}_sfx.mp4"
         try:
-            report = await sfx.mix_into(story, main, out)
+            report = await sfx.mix_into(story, main, out, overlap=_transition(opts))
         except Exception as e:
             print(f"[pipeline] SFX layer skipped: {str(e)[:200]}", flush=True)
             report = []
@@ -934,6 +1071,7 @@ async def produce_video(story_id: str, setp, job_id=""):
         await setp(2, "Fact check & editor pass")
         chunks, editor = await _editor_pass(story_id, story, channel, set_story)
     chunks = chunks[:24]
+    chunks = await _native_narration(story_id, story, channel, chunks, setp)
 
     # ── Pre-flight: guarantee chunks have cast keys and the roster exists ─
     # Parser-produced scripts arrive with cast-less chunks and a prose bible.
@@ -1305,9 +1443,10 @@ async def _restitch(story, channel, aid, chunks):
     """Re-concat all segment clips → music mix → end card. Returns the final path."""
     clips = sorted((MEDIA_ROOT / "clips" / aid).glob("*.mp4"))
     main = MEDIA_ROOT / "final" / f"{aid}_main.mp4"
-    await media.concat_clips(clips, main)
+    opts = render_opts.resolve(story, channel)
+    await media.concat_clips(clips, main, transition=_transition(opts))
     mixed = MEDIA_ROOT / "final" / f"{aid}_mix.mp4"
-    await _music_mix(story, channel, render_opts.resolve(story, channel), main, mixed)
+    await _music_mix(story, channel, opts, main, mixed)
     end_clip = MEDIA_ROOT / "tmp" / f"{aid}-end.mp4"
     if not end_clip.exists() or media._media_size(end_clip) != media.canvas():
         end_png = MEDIA_ROOT / "tmp" / f"{aid}-end.png"

@@ -17,9 +17,10 @@ CHOICES = {
     "language": ("", "hi", "en", "bn", "ta", "te", "mr", "gu", "kn", "ml", "pa", "ur"),
     "sfx": ("auto", "off"),               # scene sound effects (services/sfx)
     "multishot": ("off", "key", "all"),   # Smart Shot: split long scenes into framed shots (services/multishot)
+    "transition": ("dissolve", "cut"),    # between scenes: 0.25 s dissolve + audio crossfade, or hard cut
 }
 DEFAULTS = {"aspect": "9:16", "captions": "karaoke", "caption_pos": "bottom", "motion": "kenburns", "fx": "auto",
-            "music": "auto", "voice": "", "language": "", "sfx": "auto", "multishot": "off"}
+            "music": "auto", "voice": "", "language": "", "sfx": "auto", "multishot": "off", "transition": "dissolve"}
 LANG_NAMES = {"hi": "Hindi", "en": "English", "bn": "Bengali", "ta": "Tamil", "te": "Telugu", "mr": "Marathi",
               "gu": "Gujarati", "kn": "Kannada", "ml": "Malayalam", "pa": "Punjabi", "ur": "Urdu"}
 

@@ -340,8 +340,14 @@ MOTION_SCHEMA = {"type": "object", "required": ["visible", "motion"], "propertie
     "visible": {"type": "array", "items": {"type": "string"}}, "motion": {"type": "string"}}}
 
 
-async def motion(scene: str, frame: Path) -> dict:
-    return await _ask([frame], MOTION_SYSTEM, f"Scene text: {scene}\nList what is visible, then the motion prompt.",
+async def motion(scene: str, frame: Path, line: str = "", part: str = "") -> dict:
+    """`line` = the narration spoken during this shot: the action must show what it says, so picture and voice agree.
+    `part` = e.g. "part 2 of 2": the image is the last frame of the previous part — continue that action naturally."""
+    sync = (f"\nNarration spoken DURING this shot (any language): \"{line}\" — the main action must visibly act out "
+            f"what this line describes (who does what), as far as the visible characters allow." if line else "")
+    cont = (f"\nThis is {part} of one continuous scene: the image is the last frame of the previous part; continue the "
+            f"movement from exactly this pose, no reset." if part else "")
+    return await _ask([frame], MOTION_SYSTEM, f"Scene text: {scene}{sync}{cont}\nList what is visible, then the motion prompt.",
                       MOTION_SCHEMA, max_tokens=400)
 
 

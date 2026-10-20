@@ -40,6 +40,36 @@ def script_language(story: dict, channel: dict) -> str:
     return ((story.get("render") or {}).get("language") or channel.get("language") or "hi").lower()
 
 
+def chunk_script_ok(text: str, code: str) -> bool:
+    return voiceover_script_ok({"chunks": [{"voiceover": text}]}, code)
+
+
+async def native_script_voiceovers(chunks: list, code: str) -> tuple:
+    """Rewrite narration lines written in Latin letters (romanised Hinglish) into the language's own script, in natural
+    spoken language, same meaning and length. Kokoro/XTTS read Latin text with English rules — the Dhundhumar E2E voice
+    (2026-10-20) was degraded exactly that way. Returns ({index: new_text}, cost)."""
+    bad = [i for i, c in enumerate(chunks) if not chunk_script_ok(str(c.get("voiceover") or ""), code)]
+    if not bad or code not in SCRIPTS:
+        return {}, 0.0
+    name, script, _ = SCRIPTS[code]
+    lines = [{"index": i, "text": chunks[i].get("voiceover", "")} for i in bad]
+    prompt = (f"These narration lines of a {name} video are written in Latin letters. Rewrite each in natural spoken {name}"
+              f" written ONLY in {script} — same meaning, same length (±3 words), proper names in {script.split(' (')[0]}, "
+              f"English loan words also in {script.split(' (')[0]}. Keep the order.\n"
+              f"{json.dumps(lines, ensure_ascii=False)}\n"
+              'Return ONLY JSON: {"lines": [{"index": 0, "text": "..."}]}')
+    data = await ask_json(SCRIPT_SYSTEM, prompt, session="native-script")
+    out = {}
+    for row in data.get("lines") or []:
+        try:
+            i, t = int(row.get("index")), str(row.get("text") or "").strip()
+        except (TypeError, ValueError):
+            continue
+        if i in bad and t and chunk_script_ok(t, code):
+            out[i] = t
+    return out, estimate_llm_cost(prompt, json.dumps(data, ensure_ascii=False))
+
+
 # ── System prompts ────────────────────────────────────────────────────────────
 
 STORY_SYSTEM = (

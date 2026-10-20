@@ -248,7 +248,7 @@ def build_bed(chunks: list, durations: list, out_wav: Path, seed: int = 0) -> li
     return report
 
 
-async def mix_into(story: dict, main: Path, out: Path, level: float = 1.0) -> list:
+async def mix_into(story: dict, main: Path, out: Path, level: float = 1.0, overlap: float = 0.0) -> list:
     """main (concatenated scene clips) + scene-timed SFX bed → out. Returns the placement report ([] = nothing placed,
     out not written)."""
     import asyncio
@@ -259,6 +259,8 @@ async def mix_into(story: dict, main: Path, out: Path, level: float = 1.0) -> li
     if not clips or not any(tags_for(c) for c in chunks[:len(clips)]):
         return []
     durations = [media.ffprobe_duration(c) for c in clips]
+    if overlap > 0:  # scenes dissolve into each other: each boundary shortens the timeline by `overlap`
+        durations = [d - (overlap if k < len(durations) - 1 else 0.0) for k, d in enumerate(durations)]
     bed = MEDIA_ROOT / "tmp" / f"{aid}-sfx.wav"
     seed = int(aid[-6:], 16) if re.fullmatch(r"[0-9a-f]{6}", aid[-6:] or "") else 0
     report = await asyncio.to_thread(build_bed, chunks[:len(clips)], durations, bed, seed)

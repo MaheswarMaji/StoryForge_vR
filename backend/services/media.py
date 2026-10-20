@@ -301,12 +301,14 @@ async def compose_ai_clip(ai_video: Path, narration: Path, caption: Path, out: P
     timing = ""
     if fit == "sync":  # lip-synced video: already on the narration's timeline — never re-time it, only hold the end
         rest = dur - (ffprobe_duration(ai_video) or dur)
-        timing = f"tpad=stop_mode=clone:stop_duration={rest + 0.5:.2f}," if rest > 0 else ""
+        timing = f"fps={FPS},tpad=stop_mode=clone:stop_duration={rest + 0.5:.2f}," if rest > 0 else ""
     elif fit == "hold":
         src = ffprobe_duration(ai_video) or dur
         slow = min(1.25, max(1.0, dur / src))
         rest = dur - src * slow
-        timing = f"setpts={slow:.3f}*PTS," + (f"tpad=stop_mode=clone:stop_duration={rest + 0.5:.2f}," if rest > 0 else "")
+        # fps BEFORE tpad: after setpts alone, tpad adds no frames (ffmpeg 7) and every scene's video ended ~6 s in
+        # while the narration ran on — the "freeze" in the Dhundhumar review (2026-10-20)
+        timing = f"setpts={slow:.3f}*PTS," + (f"fps={FPS},tpad=stop_mode=clone:stop_duration={rest + 0.5:.2f}," if rest > 0 else "")
     sw, sh = _media_size(ai_video)
     fc = (
         f"[0:v]{timing}null[src];{_fit_chain('src', 'fit', sw, sh)};"
@@ -608,8 +610,12 @@ async def run_ffmpeg(*args):
         raise RuntimeError(f"ffmpeg failed: {err.decode()[-600:]}")
 
 
-async def concat_clips(clips, out: Path):
+async def concat_clips(clips, out: Path, transition: float = 0.0):
+    """Join scene clips. transition > 0: video dissolve + audio crossfade of that length at every boundary (inside each
+    scene's ~0.6 s silent tail, so narration never overlaps)."""
     out.parent.mkdir(parents=True, exist_ok=True)
+    if transition > 0 and len(clips) > 1:
+        return await _concat_dissolve(clips, out, transition)
     inputs, parts = [], []
     n = len(clips)
     for c in clips:
@@ -622,6 +628,24 @@ async def concat_clips(clips, out: Path):
                      "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
                      "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
                      str(out))
+
+
+async def _concat_dissolve(clips, out: Path, t: float):
+    inputs = sum([["-i", str(c)] for c in clips], [])
+    durs = [ffprobe_duration(c) for c in clips]
+    t = min(t, min(durs) / 3)
+    # every video stream padded/trimmed to its clip's full length (older clips end their video before the narration)
+    fc = [f"[{i}:v]fps={FPS},tpad=stop_mode=clone:stop_duration=30,trim=duration={d:.3f},setpts=PTS-STARTPTS,fps={FPS}[n{i}]"
+          for i, d in enumerate(durs)]
+    v, a, offset = "[n0]", "[0:a]", 0.0
+    for i in range(1, len(clips)):
+        offset += durs[i - 1] - t
+        fc.append(f"{v}[n{i}]xfade=transition=fade:duration={t:.3f}:offset={offset:.3f}[v{i}]")
+        fc.append(f"{a}[{i}:a]acrossfade=d={t:.3f}:c1=tri:c2=tri[a{i}]")
+        v, a = f"[v{i}]", f"[a{i}]"
+    await run_ffmpeg("ffmpeg", "-y", *inputs, "-filter_complex", ";".join(fc), "-map", v, "-map", a,
+                     "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
+                     "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2", str(out))
 
 
 def synth_ambience(mood: str, out_path: Path, seconds: int = 40):

@@ -163,6 +163,12 @@ export default function RenderPanel({ story, channel, refresh, disabled }) {
             }}><Play className="h-4 w-4" /></button>
           )}
         </Field>
+        <Field icon={Monitor} label="Scene transitions">
+          <select data-testid="transition-select" value={render.transition || "dissolve"} disabled={off} onChange={(e) => save({ transition: e.target.value })} className={sel}>
+            <option value="dissolve">Soft dissolve (0.25 s)</option>
+            <option value="cut">Hard cut</option>
+          </select>
+        </Field>
         <Field icon={AudioWaveform} label="Sound effects">
           <select data-testid="sfx-select" value={render.sfx || "auto"} disabled={off} onChange={(e) => save({ sfx: e.target.value })} className={sel}>
             <option value="auto">Auto — scene sounds (fire, wind, bells…) under the narration</option>
