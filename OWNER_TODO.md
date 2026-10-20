@@ -82,3 +82,6 @@ _Last updated: 2026-10-18_
 - [ ] Smart Shot (`multishot`) is OFF by default: turn it on per story ("key" = hook/twist/climax/action scenes) —
       it increases the number of stills/clips and therefore GPU time and clip tokens.
 - [ ] Read the Dhundhumar end-to-end review: `ops/e2e_dhundhumar_report.md` (script-stage fixes applied).
+- [ ] **Freesound API key** (free, freesound.org/apiv2/apply) → add `FREESOUND_API_KEY=...` to `backend/.env`, then
+      re-run the sound collector (`systemctl --user start sf-sfx-collect` again, or ask me) — fills rare tags
+      (conch, peacock, elephant, temple bells…) far better than Wikimedia Commons alone.

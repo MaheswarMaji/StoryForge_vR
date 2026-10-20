@@ -17,36 +17,28 @@ SR = 44100
 LIBRARY = MEDIA_ROOT / "sfx_library"
 CACHE = MEDIA_ROOT / "sfx_cache"
 
-# tag → (keywords that imply it, gain)
-TAGS = {
-    "wind": (r"wind|storm|desert|mountain|cliff|dust|sandstorm|himalaya", 0.35),
-    "fire": (r"fire|flame|blaze|yajna|havan|torch|lamp|diya|burn|smoke|inferno", 0.45),
-    "rain": (r"rain|monsoon|downpour|drizzle", 0.35),
-    "thunder": (r"thunder|lightning|storm cloud|indra'?s? (bolt|vajra)", 0.6),
-    "rumble": (r"earthquake|tremor|quake|shake|rumbl|erupt|beneath the sand|underground|collapse", 0.6),
-    "river": (r"river|stream|ganga|ganges|waterfall|brook|yamuna|bathing", 0.3),
-    "ocean": (r"ocean|sea|waves|shore|beach|samudra|churning", 0.35),
-    "birds": (r"bird|dawn|morning|garden|forest at day|sparrow|parrot|peacock", 0.22),
-    "night": (r"night|moon|cricket|dusk|midnight|dark forest", 0.18),
-    "bells": (r"temple|bell|aarti|shrine|worship|puja|prayer", 0.3),
-    "conch": (r"conch|shankh|shankha", 0.4),
-    "drums": (r"drum|dhol|war|march|celebrat|festival|procession", 0.35),
-    "crowd": (r"crowd|market|village square|people gather|court|sabha|assembly|citizens", 0.22),
-    "battle": (r"battle|fight|sword|clash|weapon|arrow|duel|combat|slay", 0.4),
-    "roar": (r"roar|demon|asura|rakshasa|lion|tiger|monster|beast", 0.45),
-    "footsteps": (r"walk|footstep|runs?\b|running|approach|enter", 0.25),
-    "hooves": (r"horse|chariot|ride|rides|cavalry|gallop", 0.35),
-}
+# tag → (keywords that imply it, gain); vocabulary and collector queries live in services/sfx_catalog
+from services.sfx_catalog import CATALOG, ONESHOT
+
+TAGS = {t: (v[0], v[1]) for t, v in CATALOG.items()}
+# tags the procedural synthesiser can make when the library has no recording
+SYNTH_TAGS = {"wind", "fire", "rain", "thunder", "rumble", "river", "ocean", "birds", "night", "bells", "conch", "drums",
+              "crowd", "battle", "roar", "footsteps", "hooves"}
 MAX_PER_SCENE = 2
 
 
 def tags_for(chunk: dict) -> list:
-    given = [t for t in (chunk.get("sfx") or []) if isinstance(t, str) and t in TAGS]
+    given = [t for t in (chunk.get("sfx") or []) if isinstance(t, str) and t in TAGS and available(t)]
     if given or "sfx" in chunk and chunk.get("sfx") == []:
         return given[:MAX_PER_SCENE]
     text = f"{chunk.get('visual', '')} {chunk.get('video_prompt', '')}".lower()
-    hits = [t for t, (kw, _) in TAGS.items() if re.search(kw, text)]
+    hits = [t for t, (kw, _) in TAGS.items() if re.search(kw, text) and available(t)]
     return hits[:MAX_PER_SCENE]
+
+
+def available(tag: str) -> bool:
+    """A tag can be placed when the library has a recording or the synthesiser has a recipe."""
+    return tag in SYNTH_TAGS or bool(library_files(tag))
 
 
 # ---------- procedural synthesis (fallback when the library has no file for a tag) ----------
@@ -203,6 +195,8 @@ def sound(tag: str, seed: int) -> tuple:
             return _load(f), f"library:{tag}/{f.name}"
         except Exception:
             pass
+    if tag not in SYNTH_TAGS:
+        return None, ""
     CACHE.mkdir(parents=True, exist_ok=True)
     cached = CACHE / f"{tag}.npy"
     if cached.exists():
@@ -236,7 +230,14 @@ def build_bed(chunks: list, durations: list, out_wav: Path, seed: int = 0) -> li
         placed = []
         for tag in tags_for(chunk or {}):
             x, src = sound(tag, seed + i)
-            bed[pos:pos + n] += _fit(x, n, int(0.5 * SR))[: total - pos] * TAGS[tag][1]
+            if x is None:
+                continue
+            if tag in ONESHOT:  # an event: once, shortly after the cut, never looped
+                start = min(pos + int(0.4 * SR), total - 1)
+                ev = x[: max(0, min(len(x), pos + n - start))] * TAGS[tag][1]
+                bed[start:start + len(ev)] += ev
+            else:
+                bed[pos:pos + n] += _fit(x, n, int(0.5 * SR))[: total - pos] * TAGS[tag][1]
             placed.append(src)
         report.append({"scene": i, "sfx": placed})
         pos += n
