@@ -176,8 +176,12 @@ async def ingest() -> int:
         out = Path(b["out_dir"])
         info = _read(out / "assets.json")
         job = _read(p["jobs"] / f"{b['_id']}.json") or {}
-        if not info and job.get("status") not in ("failed", "blocked", "cancelled") and not str(job.get("status")).startswith("refused"):
-            continue  # still queued / running
+        sub = b.get("submitted_at")
+        age_min = (utcnow().replace(tzinfo=None) - sub.replace(tzinfo=None)).total_seconds() / 60 if sub else 0
+        lost = not info and not job and age_min > 30          # job file gone (withdrawn/archived) without a result
+        if not info and not lost and job.get("status") not in ("failed", "blocked", "cancelled") \
+                and not str(job.get("status")).startswith("refused") and not (job.get("status") == "running" and age_min > 90):
+            continue  # still queued (it only runs on an idle GPU) / running
         for it in b["items"]:
             src = out / f"{_job_id(it)}.png"
             dst_dir = asset_dir() / it["style"] / it["category"]

@@ -154,6 +154,24 @@ def check_studio_queue():
     return comp("studio_gpu_queue", GREEN, f"{len(running)} running, {len(waiting)} waiting")
 
 
+async def check_assets(db):
+    """Idle-time asset generator: the timer must be enabled and its last tick recent; a batch must not hang."""
+    if not _unit_active("storyforge-assets.timer"):
+        return comp("asset_library", AMBER, "storyforge-assets.timer is not active — asset library is not growing")
+    log = Path.home() / "logs/storyforge-assets.log"
+    age = (datetime.now().timestamp() - log.stat().st_mtime) / 60 if log.exists() else 1e9
+    if age > 30:
+        return comp("asset_library", AMBER, f"last asset tick {age:.0f} min ago (expected every 5 min) — see {log}")
+    done = await db.assets.count_documents({})
+    pend = await db.asset_batches.find_one({"status": "submitted"}, sort=[("submitted_at", 1)])
+    if pend and pend.get("submitted_at"):
+        mins = (datetime.utcnow() - pend["submitted_at"].replace(tzinfo=None)).total_seconds() / 60
+        if mins > 6 * 60:
+            return comp("asset_library", AMBER, f"asset batch {pend['_id']} pending {mins / 60:.0f} h (GPU busy all along?)")
+    paused = ((await db.settings.find_one({"key": "asset_gen"})) or {}).get("paused")
+    return comp("asset_library", GREEN, f"{done} assets" + (" · generation PAUSED" if paused else ""))
+
+
 async def check_models():
     from services import llm, studio_video, vision_qc
     url = llm.ollama_url()
@@ -187,7 +205,7 @@ def check_disk():
 # ---------- run ----------
 async def snapshot(db) -> dict:
     parts = await asyncio.gather(check_api(), check_site(), check_db(db), check_queue(db), check_renders(db),
-                                 check_review(db), check_models(), return_exceptions=True)
+                                 check_review(db), check_models(), check_assets(db), return_exceptions=True)
     comps = []
     for p in parts:
         comps.append(p if isinstance(p, dict) else comp("checker", AMBER, f"check crashed: {str(p)[:160]}"))
