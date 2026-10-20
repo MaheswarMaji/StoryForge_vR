@@ -5,9 +5,11 @@ real work, not just "is the process up":
   green  working, or idle with nothing to do
   amber  degraded or paused for a known reason (queue paused by an admin, slow, a scene waiting for human review)
   red    FAILED (service/endpoint down) or STUCK (work waiting, nothing done for longer than normal)
-The snapshot is cached in db.settings {"key": "health"} for the Admin console. A component red for more than 30 min
-sends one Telegram alert (repeated daily while it lasts) and a "resolved" message when it recovers.
-At 08:00 IST `python health.py digest` (timer storyforge-digest) sends yesterday's numbers.
+The snapshot is cached in db.settings {"key": "health"} for the Admin console. Telegram, as RLKB (rlkb/alerts.py):
+one alert when a component is red for 30 min (or amber for 6 h), a daily reminder while it lasts, one "resolved" after
+3 consecutive clear checks (no flapping); render failures and finished videos are reported as they happen; every
+message is logged in db.ops_events. At 08:05 IST `python health.py digest` sends status + yesterday's numbers.
+`python health.py test` sends a test message.
 Self-healing is deliberately narrow: the API is restarted when it stops answering twice in a row.
 Alert channel: SF_ALERT_TELEGRAM_BOT_TOKEN / SF_ALERT_TELEGRAM_CHAT_ID in backend/.env (the RLKB bot and chat).
 """
@@ -227,51 +229,158 @@ def telegram(text: str) -> bool:
         return False
 
 
+# ---------- alerts: the RLKB state machine (rlkb/alerts.py _alert) ----------
+CLEAR_CHECKS = 3            # "resolved" only after this many consecutive clear checks (5 min apart): no flapping
+AMBER_ALERT_HOURS = 6       # amber is a known/degraded state: alert only when it persists this long
+
+
+async def _event(db, kind: str, detail: str):
+    await db.ops_events.insert_one({"at": _now(), "event": kind, "detail": detail[:2000]})
+
+
+async def _alert(db, key: str, firing: bool, title: str, body: str, recovered: str = "", clear_checks: int = CLEAR_CHECKS):
+    """One message when `key` starts firing, a daily reminder while it fires, one "resolved" once it has been clear for
+    `clear_checks` consecutive checks. State in db.settings {"key": "alerts"}; every message logged in db.ops_events."""
+    doc = (await db.settings.find_one({"key": "alerts"})) or {}
+    st = (doc.get("state") or {}).get(key) or {}
+    now, msg = _now(), None
+    if not firing and st.get("firing") and st.get("notified") and st.get("clear_count", 0) + 1 < clear_checks:
+        st["clear_count"] = st.get("clear_count", 0) + 1      # clear, but not long enough to say "resolved"
+    elif firing:
+        st["clear_count"] = 0
+        last = st.get("last_sent_at")
+        if not st.get("firing") or not last or _mins(last) >= 24 * 60:
+            msg = (f"🔁 StoryForge reminder: {title}" if st.get("firing") and st.get("notified") else f"🔴 StoryForge alert: {title}")
+            if telegram(f"{msg}\n{body}\n{PUBLIC_URL}/admin"):
+                st.update(last_sent_at=now.isoformat(), notified=True)
+        if not st.get("firing"):
+            st["since"] = now.isoformat()
+        st.update(firing=True, title=title, detail=body[:1500])
+    elif st.get("firing") and not st.get("notified"):         # never reached the user: end quietly
+        st = {"firing": False, "recovered_at": now.isoformat()}
+    elif st.get("firing"):
+        msg = f"✅ StoryForge resolved: {st.get('title') or key}"
+        telegram(f"{msg}\n{recovered or 'Back to normal.'}")
+        st = {"firing": False, "recovered_at": now.isoformat()}
+    st["checked_at"] = now.isoformat()
+    await db.settings.update_one({"key": "alerts"}, {"$set": {f"state.{key}": st}}, upsert=True)
+    if msg:
+        await _event(db, "ALERT", f"{msg} — {body[:300]}")
+
+
+async def _component_alerts(db, snap: dict, prev: dict):
+    since = prev.get("since") or {}           # component -> {"status", "since"}: how long it has been non-green
+    now = _now().isoformat()
+    for c in snap["components"]:
+        s = since.get(c["name"]) or {}
+        if c["status"] != s.get("status"):
+            s = {"status": c["status"], "since": now}
+        since[c["name"]] = s
+        mins = _mins(s["since"])
+        firing = (c["status"] == RED and mins >= RED_ALERT_MINUTES) or (c["status"] == AMBER and mins >= AMBER_ALERT_HOURS * 60)
+        await _alert(db, f"component:{c['name']}", firing,
+                     f"{c['name']} {c['status'].upper()} for {mins / 60:.1f} h" if mins >= 90 else f"{c['name']} {c['status'].upper()} for {mins:.0f} min",
+                     c["summary"], recovered=f"{c['name']}: {c['summary']}")
+    return since
+
+
+async def _pipeline_events(db, last_ts):
+    """Render outcomes since the previous check: failures (with reason) and videos ready for review."""
+    if os.environ.get("SF_ALERT_EVENTS", "1") == "0":
+        return
+    since = _aware(last_ts) or (_now() - timedelta(minutes=10))
+    async for j in db.jobs.find({"type": {"$in": ["produce", "segment_fix", "edit_request"]},
+                                 "finished_at": {"$gt": since.replace(tzinfo=None)}}):
+        s = await db.stories.find_one({"_id": j.get("ref_id")}, {"title_english": 1, "title_hindi": 1, "status": 1, "stage": 1})
+        if not s:
+            continue
+        title = s.get("title_english") or s.get("title_hindi") or s["_id"]
+        link = f"{PUBLIC_URL}/stories/{s['_id']}"
+        if j["status"] == "failed":
+            text = f"❌ StoryForge render failed: {title}\n{str(j.get('error') or s.get('stage') or '')[:400]}\n{link}"
+        elif j["status"] == "done" and j["type"] == "produce":
+            icon = "🎬" if s.get("status") == "in_review" else "⚠️"
+            text = f"{icon} StoryForge video ready ({s.get('status')}): {title}\n{s.get('stage') or ''}\n{link}"
+        else:
+            continue
+        telegram(text)
+        await _event(db, "RENDER", text)
+
+
 async def check():
     from db import db
     snap = await snapshot(db)
     prev = (await db.settings.find_one({"key": "health"})) or {}
-    state = prev.get("alert_state") or {}  # name -> {"red_since", "alerted_at"}
-    now = _now()
+    # narrow self-healing: an API that stops answering twice in a row is restarted
     for c in snap["components"]:
-        st = state.get(c["name"]) or {}
-        if c["status"] == RED:
-            st.setdefault("red_since", now.isoformat())
-            red_for = _mins(st["red_since"])
-            # narrow self-healing: an API that stops answering twice in a row is restarted
-            if c.get("restartable") and prev and any(p["name"] == c["name"] and p["status"] == RED
-                                                     for p in prev.get("components", [])):
-                subprocess.run(["systemctl", "--user", "restart", "storyforge-api.service"], timeout=60)
-                c["summary"] += " — restarted automatically"
-            due = red_for >= RED_ALERT_MINUTES and (not st.get("alerted_at") or _mins(st["alerted_at"]) > 24 * 60)
-            if due and telegram(f"🔴 StoryForge: {c['name']} is RED for {red_for:.0f} min\n{c['summary']}"):
-                st["alerted_at"] = now.isoformat()
-            state[c["name"]] = st
-        else:
-            if st.get("alerted_at"):
-                telegram(f"✅ StoryForge: {c['name']} recovered — {c['summary']}")
-            state.pop(c["name"], None)
-    await db.settings.update_one({"key": "health"}, {"$set": {**snap, "alert_state": state}}, upsert=True)
+        if c["status"] == RED and c.get("restartable") and any(p["name"] == c["name"] and p["status"] == RED
+                                                                for p in prev.get("components", [])):
+            subprocess.run(["systemctl", "--user", "restart", "storyforge-api.service"], timeout=60)
+            c["summary"] += " — restarted automatically"
+            await _event(db, "SELF_HEAL", f"API restarted: {c['summary']}")
+    since = await _component_alerts(db, snap, prev)
+    await _pipeline_events(db, prev.get("checked_at"))
+    await db.settings.update_one({"key": "health"}, {"$set": {**snap, "since": since}}, upsert=True)
     print(json.dumps({"overall": snap["overall"], "components": {c["name"]: c["status"] for c in snap["components"]}}))
 
 
 async def digest():
-    """Morning summary of the previous IST day."""
+    """Morning digest (RLKB style): status now + yesterday's numbers (IST day)."""
     from db import db
     today = datetime.now(IST).replace(hour=0, minute=0, second=0, microsecond=0)
     t0, t1 = (today - timedelta(days=1)).astimezone(timezone.utc), today.astimezone(timezone.utc)
-    jobs = await db.jobs.find({"type": "produce", "finished_at": {"$gte": t0, "$lt": t1}}).to_list(1000)
-    done = sum(j["status"] == "done" for j in jobs)
-    failed = sum(j["status"] == "failed" for j in jobs)
-    held = await db.stories.count_documents({"status": "needs_rework", "stage": {"$regex": "^Character QC"}})
+    n0, n1 = t0.replace(tzinfo=None), t1.replace(tzinfo=None)
+    jobs = await db.jobs.find({"type": "produce", "finished_at": {"$gte": n0, "$lt": n1}}).to_list(1000)
+    done = [j for j in jobs if j["status"] == "done"]
+    failed = [j for j in jobs if j["status"] == "failed"]
+    reasons = {}
+    for j in failed:
+        r = str(j.get("error") or "unknown").split(":")[0][:60]
+        reasons[r] = reasons.get(r, 0) + 1
+    held = await db.stories.count_documents({"status": "needs_rework"})
+    review = await db.stories.count_documents({"status": "in_review"})
     published = await db.stories.count_documents({"status": "published", "updated_at": {"$gte": t0, "$lt": t1}})
+    created = await db.stories.count_documents({"created_at": {"$gte": t0, "$lt": t1}})
+    assets_new = await db.assets.count_documents({"created_at": {"$gte": t0, "$lt": t1}})
+    assets_all = await db.assets.count_documents({})
+    harvested = await db.assets.count_documents({"category": {"$in": ["story_scenes", "story_characters"]}, "created_at": {"$gte": t0, "$lt": t1}})
+    demanded = await db.asset_subjects.count_documents({"created_at": {"$gte": t0, "$lt": t1}})
+    std = [c async for c in db.characters.find({"owner_id": "standard"}, {"portraits": 1})]
+    std_done = sum(1 for c in std if c.get("portraits"))
+    try:
+        from services import sfx
+        sounds = sum(len(sfx.library_files(t)) for t in sfx.TAGS)
+    except Exception:
+        sounds = "?"
+    a, b = t0.isoformat(), t1.isoformat()
+    async def total(types):
+        return sum([r["amount"] async for r in db.credit_ledger.find({"type": {"$in": types}, "created_at": {"$gte": a, "$lt": b}})])
+    spent = -await total(["VIDEO_RESERVE"])
+    refunded = await total(["VIDEO_REFUND", "VIDEO_PARTIAL_REFUND"])
+    recharged = await total(["RECHARGE"])
+    signups = await db.users.count_documents({"created_at": {"$gte": t0, "$lt": t1}})
     snap = (await db.settings.find_one({"key": "health"})) or {}
-    bad = [f"{c['name']}: {c['summary']}" for c in snap.get("components", []) if c["status"] != GREEN]
-    telegram("☀️ StoryForge daily digest\n"
-             f"Videos rendered: {done} · failed: {failed} · published: {published}\n"
-             f"Held back by character QC: {held}\n"
-             + ("Needs attention:\n- " + "\n- ".join(bad) if bad else "All components green."))
+    comps = snap.get("components", [])
+    n = {k: sum(c["status"] == k for c in comps) for k in (GREEN, AMBER, RED)}
+    lines = [f"Status now: {n[GREEN]} green, {n[AMBER]} amber, {n[RED]} red."]
+    lines += [f"  {'🔴' if c['status'] == RED else '🟠'} {c['name']}: {c['summary']}" for c in comps if c["status"] != GREEN]
+    lines += [f"Yesterday ({(today - timedelta(days=1)).strftime('%d %b')}, IST):",
+              f"  stories created: {created} · videos rendered: {len(done)} · failed: {len(failed)}"
+              + (" (" + ", ".join(f"{k} ×{v}" for k, v in reasons.items()) + ")" if reasons else ""),
+              f"  waiting: {review} in review · {held} need rework · published: {published}",
+              f"  asset library: +{assets_new} (harvested {harvested}, new subjects requested {demanded}) → {assets_all} total",
+              f"  standard characters with portraits: {std_done}/{len(std)} · sound effects: {sounds}",
+              f"  tokens: {spent} reserved, {refunded} refunded · recharges {recharged} · new sign-ups {signups}"]
+    text = "\n".join(lines)
+    telegram(f"☀️ StoryForge morning digest — {datetime.now(IST).strftime('%d %b')}\n{text}")
+    await _event(db, "MORNING_DIGEST", text)
+    print(text)
+
+
+async def test():
+    ok = telegram("🧪 StoryForge test message: Telegram alerts are wired (RLKB bot and chat).")
+    print("sent" if ok else "NOT sent (check SF_ALERT_TELEGRAM_* in backend/.env)")
 
 
 if __name__ == "__main__":
-    asyncio.run({"check": check, "digest": digest}[sys.argv[1] if len(sys.argv) > 1 else "check"]())
+    asyncio.run({"check": check, "digest": digest, "test": test}[sys.argv[1] if len(sys.argv) > 1 else "check"]())
