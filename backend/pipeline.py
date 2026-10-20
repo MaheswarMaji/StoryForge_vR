@@ -443,7 +443,8 @@ async def pending_clip_scenes(story: dict) -> list:
     opts = render_opts.resolve(story, channel)
     prev = story.get("render_state") or {}
     stale = any(prev.get(k) and prev[k] != render_opts.signature(opts, *keys)
-                for k, keys in (("clip", render_opts.CLIP_KEYS), ("voice", render_opts.VOICE_KEYS)))
+                for k, keys in (("clip", render_opts.CLIP_KEYS), ("voice", render_opts.VOICE_KEYS),
+                                ("visual", render_opts.VISUAL_KEYS)))
     clips = MEDIA_ROOT / "clips" / story["_id"]
     reused = set((story.get("media") or {}).get("reuse_raw") or [])
     return [i for i in plan if i not in reused and (stale or not (clips / f"{i:02d}.mp4").exists())]
@@ -929,7 +930,7 @@ async def _assemble_video(ctx, setp):
     await set_story_async(aid, stage="Stitching")
     clips = sorted((MEDIA_ROOT / "clips" / aid).glob("*.mp4"))
     main = MEDIA_ROOT / "final" / f"{aid}_main.mp4"
-    await media.concat_clips(clips, main, transition=_transition(ctx["opts"]))
+    await media.concat_clips(clips, main, transition=_transition(ctx["opts"]), grade=_grade(ctx["opts"]))
 
     mixed = MEDIA_ROOT / "final" / f"{aid}_mix.mp4"
     await _music_mix(story, channel, ctx["opts"], main, mixed)
@@ -945,6 +946,10 @@ async def _assemble_video(ctx, setp):
 
 
 SCENE_DISSOLVE = float(os.environ.get("SCENE_DISSOLVE_S", "0.25"))
+
+
+def _grade(opts: dict) -> str:
+    return media.FINISH_GRADE if (opts or {}).get("finish", "cinematic") == "cinematic" else ""
 
 
 def _transition(opts: dict) -> float:
@@ -1113,7 +1118,7 @@ async def produce_video(story_id: str, setp, job_id=""):
     cs = story.get("character_sheet") or {}
     anchor = cs.get("anchor") or "; ".join(
         f"{c.get('name')}: {c.get('description')}" for c in story.get("characters", []))
-    style = channel.get("style_prefix") or story.get("visual_style") or "Indian miniature painting style"
+    style = render_opts.art_style(story, channel)
     # stock mode uses real footage, so there is no character sheet to keep generated stills consistent with
     char_path = None if mode == "stock" else await _character_sheet(story_id, story, mode, anchor, style)
 
@@ -1158,6 +1163,9 @@ async def produce_video(story_id: str, setp, job_id=""):
         from services import stock
         credits.append(stock.attribution(ctx["stock_picks"]))
     credits.append(((story.get("media") or {}).get("music") or {}).get("attribution", ""))
+    sfx_credits = ((await db.stories.find_one({"_id": story["_id"]}, {"media.sfx": 1}) or {}).get("media") or {}).get("sfx") or {}
+    if sfx_credits.get("credits"):
+        credits.append("Sound effects: " + "; ".join(sfx_credits["credits"]))
     if isinstance(meta, dict):
         for credit in filter(None, credits):  # licence-required credit lines (CC-BY music, stock authors)
             if credit not in (meta.get("description") or ""):
@@ -1218,7 +1226,7 @@ async def _segment_ctx(story, channel, chunks) -> dict:
     picks = dict((story.get("media") or {}).get("stock") or {})
     return {"story_id": story["_id"], "story": story, "channel": channel, "chunks": chunks, "opts": opts,
             "mode": story.get("mode") or "slide", "editor": {}, "clip_plan": set(clip_plan(story, chunks)),
-            "style": channel.get("style_prefix") or story.get("visual_style") or "Indian miniature painting style",
+            "style": render_opts.art_style(story, channel),
             "anchor": (story.get("character_sheet") or {}).get("anchor", ""),
             "char_path": char_path if char_path.exists() else None,
             "stock_picks": picks, "stock_used": {p.get("id") for p in picks.values() if p.get("id")}}
@@ -1294,10 +1302,10 @@ async def regenerate_segment(story_id: str, index: int, setp, kind: str = "all",
             await _character_sheet(
                 story_id, story, story.get("mode") or "slide",
                 (story.get("character_sheet") or {}).get("anchor", ""),
-                channel.get("style_prefix") or story.get("visual_style") or "Indian miniature painting style")
+                render_opts.art_style(story, channel))
         visual_prompt = (
             f"STRICT CONTINUITY LOCK — copy every visible character from the reference and this bible exactly: {(story.get('character_sheet') or {}).get('anchor', '')}. "
-            f"ART DIRECTION LOCK: {channel.get('style_prefix') or story.get('visual_style', '')}. "
+            f"ART DIRECTION LOCK: {render_opts.art_style(story, channel)}. "
             f"{shots.with_shot(chunk, chunk.get('video_prompt', chunk.get('visual', '')))}. "
             "Clear subject and readable facial expressions, natural anatomy and hands, strong foreground/midground/background separation, "
             "coherent lighting, rich material detail, cinematic composition, no text, no watermark. Do not redesign identity, clothing, palette, or medium."
@@ -1444,7 +1452,7 @@ async def _restitch(story, channel, aid, chunks):
     clips = sorted((MEDIA_ROOT / "clips" / aid).glob("*.mp4"))
     main = MEDIA_ROOT / "final" / f"{aid}_main.mp4"
     opts = render_opts.resolve(story, channel)
-    await media.concat_clips(clips, main, transition=_transition(opts))
+    await media.concat_clips(clips, main, transition=_transition(opts), grade=_grade(opts))
     mixed = MEDIA_ROOT / "final" / f"{aid}_mix.mp4"
     await _music_mix(story, channel, opts, main, mixed)
     end_clip = MEDIA_ROOT / "tmp" / f"{aid}-end.mp4"
@@ -1495,8 +1503,15 @@ def _invalidate_for_settings(story_id, story, opts) -> dict:
     import shutil
 
     state = {"clip": render_opts.signature(opts, *render_opts.CLIP_KEYS),
-             "voice": render_opts.signature(opts, *render_opts.VOICE_KEYS)}
+             "voice": render_opts.signature(opts, *render_opts.VOICE_KEYS),
+             "visual": render_opts.signature(opts, *render_opts.VISUAL_KEYS)}
     prev = story.get("render_state") or {}
+    if prev.get("visual", state["visual"]) != state["visual"] and (prev.get("visual") or opts.get("art_style")):
+        # new art style: new character sheet, new stills, new clips (narration is kept)
+        shutil.rmtree(MEDIA_ROOT / "frames" / story_id, ignore_errors=True)
+        shutil.rmtree(MEDIA_ROOT / "clips" / story_id, ignore_errors=True)
+        for f in (MEDIA_ROOT / "char").glob(f"{story_id}*"):
+            f.unlink(missing_ok=True)
     if prev.get("voice") and prev["voice"] != state["voice"]:
         shutil.rmtree(MEDIA_ROOT / "audio" / story_id, ignore_errors=True)
         shutil.rmtree(MEDIA_ROOT / "clips" / story_id, ignore_errors=True)

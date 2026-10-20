@@ -14,6 +14,7 @@ import { Switch } from "@/components/ui/switch";
 import ClipOptions from "@/components/ClipOptions";
 import CastPicker from "@/components/CastPicker";
 import TemplateGallery from "@/components/TemplateGallery";
+import ArtStylePicker from "@/components/ArtStylePicker";
 import { toast } from "sonner";
 
 const fmtSize = (b) => (b > 1e6 ? `${(b / 1e6).toFixed(1)} MB` : `${Math.round((b || 0) / 1e3)} KB`);
@@ -56,6 +57,7 @@ function ScriptCreator({ title, channels, channelKey, setChannelKey, busy, setBu
   const [cast, setCast] = useState([]);
   const [template, setTemplate] = useState(null);
   const [multishot, setMultishot] = useState("off");
+  const [artStyle, setArtStyle] = useState("painterly_cinematic");
   const navigate = useNavigate();
   const applyTemplate = (t, prompt) => {
     setTemplate(t); setSource(prompt); setMode(t.mode); setLength(t.length_seconds);
@@ -74,7 +76,7 @@ function ScriptCreator({ title, channels, channelKey, setChannelKey, busy, setBu
       const { data } = await api.post("/stories/create", {
         title, source_text: source, channel_key: channelKey, length_seconds: length, mode,
         clip_coverage: clipCoverage, clip_engine: clipEngine, clip_cloud_model: cloudModel, library_characters: cast,
-        template: template?.id || "", render: { ...(template?.render || {}), multishot },
+        template: template?.id || "", render: { ...(template?.render || {}), multishot, art_style: artStyle },
       });
       toast.success(data.imported
         ? `${data.imported_segments} supplied scenes loaded exactly — no dialogue or visual regeneration`
@@ -138,6 +140,8 @@ function ScriptCreator({ title, channels, channelKey, setChannelKey, busy, setBu
           <div className="mt-1 flex justify-between text-[10px] text-slate-500"><span>30s</span><span>2 min</span><span>4 min</span></div>
         </div>
       </div>
+
+      <ArtStylePicker value={artStyle} onChange={setArtStyle} />
 
       <CastPicker value={cast} onChange={setCast} />
 

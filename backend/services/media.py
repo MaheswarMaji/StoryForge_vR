@@ -21,6 +21,15 @@ SR = 44100
 # dominant without clipping on phone speakers or platform transcode.
 _LOUDNORM_TARGET_I  = float(os.environ.get("LOUDNORM_I",  "-16"))
 _LOUDNORM_TARGET_TP = float(os.environ.get("LOUDNORM_TP", "-1.5"))
+# Broadcast narration chain (owner review 2026-10-20: "make it professional"): low-cut, de-ess, gentle compression,
+# warmth + presence. Applied to every scene's narration before the mix; VOICE_POLISH=0 disables it.
+VOICE_POLISH = ("highpass=f=70,deesser=i=0.4,acompressor=threshold=0.125:ratio=3:attack=5:release=150:makeup=1.6,"
+                "equalizer=f=3200:t=q:w=1.2:g=2.5,equalizer=f=180:t=q:w=1:g=1.5,")
+if os.environ.get("VOICE_POLISH", "1") == "0":
+    VOICE_POLISH = ""
+# One finish over the whole film so separately generated scenes read as one piece (render option finish=cinematic).
+FINISH_GRADE = "vignette=angle=PI/6,noise=alls=4:allf=t"
+
 _LOUDNORM_FILTER = (
     f"loudnorm=I={_LOUDNORM_TARGET_I}:TP={_LOUDNORM_TARGET_TP}:LRA=11:"
     "print_format=summary"
@@ -326,7 +335,7 @@ async def compose_ai_clip(ai_video: Path, narration: Path, caption: Path, out: P
     proc = await asyncio.create_subprocess_exec(
         "ffmpeg", "-y", *inputs,
         "-filter_complex", fc, "-map", vmap, "-map", "1:a", "-af",
-        f"{pad}apad,volume={max(0.25, min(3.0, float(voice_volume or 1.0))):.3f}",
+        f"{VOICE_POLISH}{pad}apad,volume={max(0.25, min(3.0, float(voice_volume or 1.0))):.3f}",
         "-t", f"{dur:.2f}", "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
         "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
         str(out) + ".tmp.mp4", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
@@ -571,7 +580,7 @@ async def make_segment_clip(frame: Path, narration: Path, caption: Path, out: Pa
     # Clamped to 0.25..3.0 so a bad config value can't silence or clip.
     _vv = max(0.25, min(3.0, float(voice_volume or 1.0)))
     base_af = "apad" if silence_pad <= 0 else f"adelay={int(silence_pad * 1000)}|{int(silence_pad * 1000)},apad"
-    af = f"{base_af},volume={_vv:.3f}"
+    af = f"{VOICE_POLISH}{base_af},volume={_vv:.3f}"
     fc = (
         f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},"
         f"zoompan=z='{z}':x='{x}':y='{y}':d={frames}:s={W}x{H}:fps={FPS},"
@@ -610,19 +619,22 @@ async def run_ffmpeg(*args):
         raise RuntimeError(f"ffmpeg failed: {err.decode()[-600:]}")
 
 
-async def concat_clips(clips, out: Path, transition: float = 0.0):
+async def concat_clips(clips, out: Path, transition: float = 0.0, grade: str = ""):
     """Join scene clips. transition > 0: video dissolve + audio crossfade of that length at every boundary (inside each
     scene's ~0.6 s silent tail, so narration never overlaps)."""
     out.parent.mkdir(parents=True, exist_ok=True)
     if transition > 0 and len(clips) > 1:
-        return await _concat_dissolve(clips, out, transition)
+        return await _concat_dissolve(clips, out, transition, grade)
     inputs, parts = [], []
     n = len(clips)
     for c in clips:
         inputs += ["-i", str(c)]
-    for i in range(n):
-        parts.append(f"[{i}:v][{i}:a]")
-    fc = "".join(parts) + f"concat=n={n}:v=1:a=1[v][a]"
+    pads = []
+    for i, c in enumerate(clips):  # video padded/trimmed to each clip's full length (older clips end video early)
+        pads.append(f"[{i}:v]fps={FPS},tpad=stop_mode=clone:stop_duration=30,trim=duration={ffprobe_duration(c):.3f},"
+                    f"setpts=PTS-STARTPTS[p{i}];")
+        parts.append(f"[p{i}][{i}:a]")
+    fc = "".join(pads) + "".join(parts) + f"concat=n={n}:v=1:a=1[{'v0' if grade else 'v'}][a]" + (f";[v0]{grade}[v]" if grade else "")
     await run_ffmpeg("ffmpeg", "-y", *inputs, "-filter_complex", fc,
                      "-map", "[v]", "-map", "[a]",
                      "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
@@ -630,7 +642,7 @@ async def concat_clips(clips, out: Path, transition: float = 0.0):
                      str(out))
 
 
-async def _concat_dissolve(clips, out: Path, t: float):
+async def _concat_dissolve(clips, out: Path, t: float, grade: str = ""):
     inputs = sum([["-i", str(c)] for c in clips], [])
     durs = [ffprobe_duration(c) for c in clips]
     t = min(t, min(durs) / 3)
@@ -643,6 +655,9 @@ async def _concat_dissolve(clips, out: Path, t: float):
         fc.append(f"{v}[n{i}]xfade=transition=fade:duration={t:.3f}:offset={offset:.3f}[v{i}]")
         fc.append(f"{a}[{i}:a]acrossfade=d={t:.3f}:c1=tri:c2=tri[a{i}]")
         v, a = f"[v{i}]", f"[a{i}]"
+    if grade:
+        fc.append(f"{v}{grade}[vg]")
+        v = "[vg]"
     await run_ffmpeg("ffmpeg", "-y", *inputs, "-filter_complex", ";".join(fc), "-map", v, "-map", a,
                      "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
                      "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2", str(out))

@@ -379,7 +379,30 @@ async def list_templates():
 async def list_sfx(request: Request):
     from services import sfx
     await _user(request)
-    return {"tags": [{"tag": t, "files": [f.name for f in sfx.library_files(t)]} for t in sfx.TAGS]}
+    import json
+
+    def info(f):
+        try:
+            m = json.loads(Path(f"{f}.json").read_text())
+        except (OSError, ValueError):
+            m = {}
+        return {"name": f.name, "url": f"/api/media/sfx_library/{f.parent.name}/{f.name}", "title": m.get("title") or f.stem,
+                "license": m.get("license", ""), "attribution": m.get("attribution", ""), "source": m.get("source", ""),
+                "clap": m.get("clap")}
+    return {"tags": [{"tag": t, "files": [info(f) for f in sfx.library_files(t)]} for t in sfx.TAGS]}
+
+
+@router.delete("/admin/sfx")
+async def delete_sfx(request: Request, tag: str, name: str):
+    from services import sfx
+    if not (await _current_user(request)).get("is_admin"):
+        raise HTTPException(403, "admin only")
+    f = sfx.LIBRARY / tag / Path(name).name
+    if tag not in sfx.TAGS or not f.exists():
+        raise HTTPException(404, "sound not found")
+    f.unlink()
+    Path(f"{f}.json").unlink(missing_ok=True)
+    return {"ok": True}
 
 
 @router.post("/admin/sfx")

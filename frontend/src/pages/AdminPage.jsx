@@ -10,6 +10,7 @@ import { toast } from "sonner";
 import AdminWallet from "@/components/AdminWallet";
 import AdminAccess from "@/components/AdminAccess";
 import MusicLibrary from "@/components/MusicLibrary";
+import SoundLibrary from "@/components/SoundLibrary";
 import SystemHealth from "@/components/SystemHealth";
 
 const num = (n) => (n || 0).toLocaleString("en-IN");
@@ -314,6 +315,7 @@ export default function AdminPage() {
       <AdminWallet />
 
       <MusicLibrary />
+      <SoundLibrary />
 
       <LiveYouTubeCard live={live} liveErr={liveErr} forcing={forcing} onForce={forceLive} onReconnect={reconnectYouTube} />
 

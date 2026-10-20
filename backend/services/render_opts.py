@@ -18,9 +18,12 @@ CHOICES = {
     "sfx": ("auto", "off"),               # scene sound effects (services/sfx)
     "multishot": ("off", "key", "all"),   # Smart Shot: split long scenes into framed shots (services/multishot)
     "transition": ("dissolve", "cut"),    # between scenes: 0.25 s dissolve + audio crossfade, or hard cut
+    "finish": ("cinematic", "clean"),     # cinematic = one vignette + fine film grain over the whole film
+    "art_style": ("", "painterly_cinematic", "anime_2d", "amar_chitra_katha", "miniature", "watercolor_storybook",
+                  "pattachitra"),         # "" = the channel's style; presets tested 2026-10-20 (ops/style_test_20261020)
 }
 DEFAULTS = {"aspect": "9:16", "captions": "karaoke", "caption_pos": "bottom", "motion": "kenburns", "fx": "auto",
-            "music": "auto", "voice": "", "language": "", "sfx": "auto", "multishot": "off", "transition": "dissolve"}
+            "music": "auto", "voice": "", "language": "", "sfx": "auto", "multishot": "off", "transition": "dissolve", "finish": "cinematic", "art_style": ""}
 LANG_NAMES = {"hi": "Hindi", "en": "English", "bn": "Bengali", "ta": "Tamil", "te": "Telugu", "mr": "Marathi",
               "gu": "Gujarati", "kn": "Kannada", "ml": "Malayalam", "pa": "Punjabi", "ur": "Urdu"}
 
@@ -59,3 +62,31 @@ def signature(opts: dict, *keys) -> str:
 # Changing these re-renders segment clips (frames are kept); changing VOICE_KEYS also re-synthesizes narration.
 CLIP_KEYS = ("aspect", "captions", "caption_pos", "motion", "fx")
 VOICE_KEYS = ("voice_spec", "lang")
+VISUAL_KEYS = ("art_style",)           # a new art style needs new stills (and therefore new clips)
+
+
+# 2D art-style presets (owner review 2026-10-20: "realistic & professional, keeping it 2D"). Full-bleed: decorative
+# borders waste the vertical frame, clash with captions and get animated by the clip model.
+ART_STYLES = {
+    "painterly_cinematic": "Semi-realistic painterly 2D concept art, cinematic matte painting, dramatic volumetric light, "
+                           "detailed brushwork, epic Indian mythology film keyframe",
+    "anime_2d": "High-quality 2D animated film still, hand-painted backgrounds, cel-shaded characters with clean lines, "
+                "soft cinematic lighting, Indian mythology animated feature",
+    "amar_chitra_katha": "Amar Chitra Katha Indian comic book art, bold clean ink outlines, flat vivid colours, "
+                         "dramatic expressive faces, classic Indian comic illustration",
+    "miniature": "Traditional Indian miniature painting, Rajput-Pahari style, rich mineral pigments, gold accents, "
+                 "delicate linework",
+    "watercolor_storybook": "Watercolour storybook illustration, soft washes, gentle ink lines, warm paper texture, "
+                            "children's picture-book Indian mythology",
+    "pattachitra": "Odisha Pattachitra folk painting, bold black outlines, earthy red ochre and indigo palette, "
+                   "stylised figures",
+}
+FULL_BLEED = ", full-bleed image with no decorative border or frame"
+
+
+def art_style(story: dict, channel: dict) -> str:
+    """The visual style text for every image/clip prompt of this story."""
+    key = ((story.get("render") or {}).get("art_style") or "")
+    if key in ART_STYLES:
+        return ART_STYLES[key] + FULL_BLEED
+    return (channel.get("style_prefix") or story.get("visual_style") or "Indian miniature painting style").strip()

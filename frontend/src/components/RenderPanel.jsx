@@ -3,6 +3,7 @@ import { AudioWaveform, Captions, Coins, Loader2, Mic2, Monitor, Music, Play, Sa
 import { api, MEDIA } from "@/lib/api";
 import { toastApiError } from "@/lib/wallet";
 import { toast } from "sonner";
+import { ART_STYLES } from "@/components/ArtStylePicker";
 
 // Per-story render settings (story.render) + live price quote. Defaults come from the owner's saved preset.
 export const ASPECTS = { "9:16": "9:16 · Shorts / Reels", "16:9": "16:9 · YouTube video", "1:1": "1:1 · Feed post" };
@@ -162,6 +163,17 @@ export default function RenderPanel({ story, channel, refresh, disabled }) {
               const t = tracks.find((x) => x.id === render.music); if (t) new Audio(`${MEDIA}${t.url}`).play().catch(() => {});
             }}><Play className="h-4 w-4" /></button>
           )}
+        </Field>
+        <Field icon={Sparkles} label="Art style (new stills)">
+          <select data-testid="art-style-select" value={render.art_style || ""} disabled={off} onChange={(e) => save({ art_style: e.target.value })} className={sel}>
+            {ART_STYLES.map(([k, name]) => <option key={k || "default"} value={k}>{name}</option>)}
+          </select>
+        </Field>
+        <Field icon={Monitor} label="Finish">
+          <select data-testid="finish-select" value={render.finish || "cinematic"} disabled={off} onChange={(e) => save({ finish: e.target.value })} className={sel}>
+            <option value="cinematic">Cinematic (one grade, vignette, fine film grain)</option>
+            <option value="clean">Clean</option>
+          </select>
         </Field>
         <Field icon={Monitor} label="Scene transitions">
           <select data-testid="transition-select" value={render.transition || "dissolve"} disabled={off} onChange={(e) => save({ transition: e.target.value })} className={sel}>

@@ -2,7 +2,7 @@ import json
 
 from services.llm import (ask_json, ask_json_fast, ask_json_reasoning,
                           estimate_llm_cost, pick_creative_model)
-from services import sfx, shots
+from services import render_opts, sfx, shots
 from services.pipeline_guard import (normalize_metadata, normalize_qa,
                                      normalize_script)
 
@@ -294,7 +294,7 @@ CHANNEL DIRECTION:
 - Narration language: {narration_language(lang)}
 - Tone: {channel.get('tone')}
 - Safety: {"STRICT for kids (7+): no gore, no terrifying imagery, ghosts must be playful/gentle, moral must be kind" if kids else "General audience 13+: tension and mild darkness allowed, no explicit content"}
-- Visual style: {channel.get('style_prefix')}
+- Visual style: {render_opts.art_style(story, channel)}
 - CTA: {channel.get('cta_text')}
 {source_block}
 STORY JSON:
@@ -391,7 +391,7 @@ Return ONLY valid JSON:
 RULES:
 - Chunk 1 beat = hook. The last chunk beat = lesson and weaves the CTA "{channel.get('cta_text', '')}" in naturally.
 - "cast" lists ONLY people physically visible in the frame (empty array [] for environment-only scenes). Use the SAME ids as in "characters".
-- Visual style for every prompt: {channel.get('style_prefix')}
+- Visual style for every prompt: {render_opts.art_style(story, channel)}
 - Safety: {"STRICT for kids (7+): gentle, no gore or terror" if channel.get('is_kids') else "General audience 13+"}
 
 SCRIPT:

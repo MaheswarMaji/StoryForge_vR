@@ -276,8 +276,26 @@ async def mix_into(story: dict, main: Path, out: Path, level: float = 1.0, overl
     return report
 
 
+def credits(report: list) -> list:
+    """Licence-required credit lines (CC BY) of the library sounds used."""
+    import json
+    out = []
+    for r in report:
+        for src in r.get("sfx") or []:
+            if not src.startswith("library:"):
+                continue
+            meta = LIBRARY / f"{src[len('library:'):]}.json"
+            try:
+                line = json.loads(meta.read_text()).get("attribution") or ""
+            except (OSError, ValueError):
+                line = ""
+            if line and line not in out:
+                out.append(line)
+    return out
+
+
 def summary(report: list) -> dict:
-    return {"scenes": sum(1 for r in report if r["sfx"]), "placements": report}
+    return {"scenes": sum(1 for r in report if r["sfx"]), "placements": report, "credits": credits(report)}
 
 
 def prompt_menu() -> str:

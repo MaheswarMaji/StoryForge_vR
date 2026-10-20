@@ -216,12 +216,12 @@ async def generate_clip(story_id: str, segment: int, frame: Path, prompt: str, o
                 await _release_comfy(_note)
                 spec = {"image": str(Path(frame).resolve()), "prompt": prompt, "out_dir": str(out_dir),
                         "res": s["res"], "frames": s["frames"], "steps": s["steps"], "seed": int(seed),
-                        "upscale": s["upscale"], "deliver": "1080x1920"}
+                        "upscale": s["upscale"], "deliver": "1080x1920", "out_fps": 30}  # = media.FPS: no 32→30 judder
                 tool = p["tool"]
                 if driver:
                     spec = {"image": spec["image"], "driver": str(Path(driver).resolve()), "prompt": prompt,
                             "out_dir": str(out_dir), "frames": 81, "seed": int(seed), "upscale": s["upscale"],
-                            "deliver": "1080x1920"}
+                            "deliver": "1080x1920", "out_fps": 30}
                     tool = p["root"] / "tools" / MOTION_TOOL
                 p["specs"].mkdir(parents=True, exist_ok=True)
                 spec_file.write_text(json.dumps(spec, indent=2, ensure_ascii=False))

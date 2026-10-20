@@ -278,7 +278,8 @@ def _contract_characters(story):
     return result
 
 def build_request(story, channel, project_id, prefs_refs=None, allow_unresolved=False):
-    style=(channel.get("style_prefix") or story.get("visual_style") or "Indian miniature painting style").strip()
+    from services import render_opts
+    style=render_opts.art_style(story, channel)
     if "9:16" not in style: style += ", vertical 9:16"
     chunks=((story.get("script") or {}).get("chunks") or [])
     if not 1 <= len(chunks) <= MAX_SCENES:
