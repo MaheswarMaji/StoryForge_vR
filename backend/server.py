@@ -74,6 +74,8 @@ async def media_gate(request: Request, call_next):
 api_router = APIRouter(prefix='/api')
 from routers.engines import router as engine_router
 api_router.include_router(engine_router)
+from routers.features import router as features_router
+app.include_router(features_router)
 app.include_router(auth_router)
 app.include_router(admin_router)
 app.include_router(wallet_module.router)

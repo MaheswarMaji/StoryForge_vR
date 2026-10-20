@@ -145,7 +145,7 @@ Return ONLY JSON: {{"characters": [{{"id": "...", "name": "...", "description": 
 
 async def write_script(story: dict, channel: dict, target_seconds: int = 90,
                        roster: list = None, reject_ids: list = None,
-                       quality_nudge: dict = None):
+                       quality_nudge: dict = None, preserve_scenes: int = 0):
     """Write the retention script. If `roster` is given, every cast ID in every
     chunk MUST be one of the roster's ids — the prompt says so explicitly, and
     llm._SCRIPT_SCHEMA enforces the array-of-strings shape at the sampler level.
@@ -441,7 +441,7 @@ CHANNEL: {json.dumps({k: channel.get(k) for k in ("name", "language", "is_kids",
 TASKS:
 1. REPETITION CHECK (do this FIRST, it is a hard error) — read every voiceover in order. If ANY two chunks have the same or near-identical voiceover, or if two consecutive chunks both recycle a phrase, you MUST return a correction for the later one with a genuinely different line that advances the story. Repetition is the single worst failure mode for retention. Do not accept "similar enough" — each chunk's voiceover must be distinct in wording and content.
 2. FACT CHECK — verify every event, character, object and their order against the source (who did what to whom; e.g. WHO received/ate/gave the fruit, WHO gave birth to whom). List every segment whose voiceover or visuals need correction. Correct the script to MATCH THE SOURCE, never the other way around.
-3. BEAT COVERAGE — every beat in {hook, story, twist, climax, action, lesson} must appear in the chunk "beat" fields. If any is missing, correct chunk beats or merge/split chunks so all six are present. The twist must be a genuine reversal; the lesson must pay off emotionally.
+3. BEAT COVERAGE — every beat in {{hook, story, twist, climax, action, lesson}} must appear in the chunk "beat" fields. If any is missing, correct chunk beats or merge/split chunks so all six are present. The twist must be a genuine reversal; the lesson must pay off emotionally.
 4. EDITORIAL PASS — make the hook (segment 0) an irresistible information gap in the narration language; ensure visual prompts REVEAL information instead of repeating the narration word-for-word. Do not invent facts.
 5. VIRAL SCORE (0-100, weighted): concept 20, curiosity 15, emotion 15, novelty 10, thumbnail 10, title 10, hook 10, retention structure 5, shareability 5.
 
@@ -486,3 +486,71 @@ Return ONLY valid JSON:
     data = await ask_json_reasoning(IMPROVE_SYSTEM, prompt, session="improve")
     cost = estimate_llm_cost(prompt, json.dumps(data))
     return data, cost
+
+# ── Language versions & variants ──────────────────────────────────────────────
+
+TRANSLATE_SYSTEM = (
+    "You are a professional dubbing writer for Indian story videos. You translate narration so it sounds natural "
+    "when spoken aloud by a native narrator, keeping meaning, names, emotion and roughly the same spoken length. "
+    "You always respond with valid JSON only."
+)
+
+
+async def translate_script(story: dict, language_name: str):
+    """Translated voiceover per scene + title, same scene count. Visual prompts stay as they are (visuals are reused)."""
+    chunks = (story.get("script") or {}).get("chunks") or []
+    scenes = [{"index": i, "voiceover": c.get("voiceover", "")} for i, c in enumerate(chunks)]
+    prompt = f"""Translate this video narration into {language_name}, written in its native script.
+Rules: one translation per scene, same order and count ({len(scenes)}); natural spoken {language_name}, not literal;
+keep character and place names (transliterated); keep each line about as long to speak as the original.
+Return ONLY JSON: {{"title": "<title in {language_name}>", "scenes": [{{"index": 0, "voiceover": "..."}}]}}
+
+TITLE: {story.get('title_english') or story.get('title_hindi', '')}
+SCENES: {json.dumps(scenes, ensure_ascii=False)}"""
+    data = await ask_json(TRANSLATE_SYSTEM, prompt, session="translate")
+    out = {}
+    for s in (data or {}).get("scenes") or []:
+        try:
+            i = int(s.get("index"))
+        except (TypeError, ValueError):
+            continue
+        if 0 <= i < len(chunks) and str(s.get("voiceover") or "").strip():
+            out[i] = str(s["voiceover"]).strip()[:2000]
+    missing = [i for i in range(len(chunks)) if i not in out]
+    if missing:
+        raise ValueError(f"translation incomplete: scenes {', '.join(str(i + 1) for i in missing[:8])} missing")
+    cost = estimate_llm_cost(prompt, json.dumps(data, ensure_ascii=False))
+    return {"title": str((data or {}).get("title") or "").strip()[:150], "voiceovers": [out[i] for i in range(len(chunks))]}, cost
+
+
+VARIANTS_SYSTEM = (
+    "You are a YouTube Shorts retention expert. You write scroll-stopping opening lines and short thumbnail "
+    "texts for Indian story videos, in the video's own language. You always respond with valid JSON only."
+)
+
+
+async def make_variants(story: dict, channel: dict):
+    """3 alternative opening (hook) narrations + 3 thumbnail texts."""
+    chunks = (story.get("script") or {}).get("chunks") or []
+    first = chunks[0].get("voiceover", "") if chunks else ""
+    gist = " ".join(c.get("voiceover", "") for c in chunks[:6])[:1500]
+    prompt = f"""Story so far (first scenes): {gist}
+Current opening line: {first}
+Channel: {json.dumps({k: channel.get(k) for k in ('name', 'language', 'tone', 'is_kids')}, ensure_ascii=False)}
+
+Write 3 DIFFERENT alternative opening lines. Each one is a COMPLETE spoken sentence or two of 12-25 words, in the same
+language and script as the current opening line, that a narrator reads in the first 4-6 seconds. Use a different hook
+technique for each: a question, a surprising fact from THIS story, or starting in the middle of the action. Never end
+with "..." and never leave a line unfinished. Also write 3 thumbnail texts (3-5 words, same language).
+Do not invent facts that contradict the story.
+Return ONLY JSON: {{"hooks": [{{"text": "<full opening line>", "technique": "question"}}], "thumbnails": ["...", "...", "..."]}}"""
+    data = await ask_json_reasoning(VARIANTS_SYSTEM, prompt, session="variants")
+    def complete(t: str) -> bool:  # local models sometimes return teaser stubs ("क्या आप जानते हैं...")
+        return len(t.split()) >= 7 and not t.rstrip().endswith(("...", "…"))
+
+    hooks = [{"text": str(h.get("text")).strip()[:600], "technique": str(h.get("technique") or "")[:30]}
+             for h in (data or {}).get("hooks") or [] if isinstance(h, dict) and complete(str(h.get("text") or ""))][:3]
+    thumbs = [str(t).strip()[:60] for t in (data or {}).get("thumbnails") or [] if str(t).strip()][:3]
+    if not hooks and not thumbs:
+        raise ValueError("no variants returned")
+    return {"hooks": hooks, "thumbnails": thumbs}, estimate_llm_cost(prompt, json.dumps(data, ensure_ascii=False))

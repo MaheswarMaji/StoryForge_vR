@@ -80,7 +80,7 @@ export default function ChannelsPage() {
       <div>
         <h1 className="font-display text-3xl font-extrabold tracking-tight text-slate-100 lg:text-4xl">Channels & Settings</h1>
         <p data-testid="channel-narration-default-policy" className="mt-1 text-sm text-slate-400">Local narration by default: Kokoro → XTTS → gTTS. Gemini runs only when you explicitly select a Gemini voice.</p>
-        <p data-testid="channel-local-tts-language-note" className="mt-2 text-xs text-slate-500">Unsupported languages skip to the next engine. Bengali currently uses gTTS, which requires internet but no Gemini key. Existing story audio stays unchanged until regenerated.</p>
+        <p data-testid="channel-local-tts-language-note" className="mt-2 text-xs text-slate-500">Unsupported languages skip to the next engine: the local voices speak Hindi and English; other languages use gTTS unless you pick a free neural voice for them. A story can override the channel voice in its Look &amp; sound panel. Existing story audio stays unchanged until regenerated.</p>
       </div>
 
       <Tabs defaultValue={Object.keys(state)[0]}>

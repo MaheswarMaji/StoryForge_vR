@@ -19,7 +19,8 @@ async def wallet(user: dict = Depends(get_current_user)):
             "video_costs": credits.costs(),
             "signup_bonus": SETTINGS.SIGNUP_BONUS_TOKENS,
             "token_price_inr": SETTINGS.TOKEN_PRICE_INR,
-            "tiers": pricing.tiers()}
+            "tiers": pricing.tiers(),
+            "price_list": pricing.price_list()}
 
 
 @router.get("/ledger")

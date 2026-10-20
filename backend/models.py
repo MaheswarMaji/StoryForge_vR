@@ -96,6 +96,14 @@ class Story(BaseDocument):
     status: str = "draft"
     stage: str = ""
     mode: str = "slide"
+    clip_coverage: str = ""     # clip mode: "mix" (key moments animated) | "full" (every scene)
+    clip_engine: str = ""       # clip mode: "studio" (local GPU queue) | "gemini_veo" (owner's own key)
+    clip_scenes: List[int] = []  # clip mode: explicit scene indices to animate (overrides clip_coverage)
+    clip_cloud_model: str = ""   # clip_engine "cloud": services/cloud_video.MODELS key
+    render: Dict[str, Any] = {}        # per-story render settings (services/render_opts): aspect, captions, voice, ...
+    render_state: Dict[str, Any] = {}  # signatures of the settings the cached segment clips were rendered with
+    source_story_id: str = ""          # language version: the story whose visuals it reuses
+    variants: Dict[str, Any] = {}      # generated hook / thumbnail alternatives
     target_seconds: int = 90
     source_text: str = ""
     script: Dict[str, Any] = {}

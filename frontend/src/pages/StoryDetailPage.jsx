@@ -3,7 +3,12 @@ import { useParams } from "react-router-dom";
 import { Play, RefreshCw, Download, CheckCircle2, XCircle, AlertTriangle, Loader2, Wand2, Sparkles, TrendingUp, Clapperboard, Square } from "lucide-react";
 import { api, usePoll, useChannels, MEDIA } from "@/lib/api";
 import { reservedNote, toastApiError, walletChanged } from "@/lib/wallet";
-import { BEATS, beatMeta, PIPELINE_STEPS, statusMeta } from "@/lib/ui";
+import ClipPanel from "@/components/ClipPanel";
+import RenderPanel from "@/components/RenderPanel";
+import VersionsPanel from "@/components/VersionsPanel";
+import VariantsPanel from "@/components/VariantsPanel";
+import CharacterQCPanel from "@/components/CharacterQCPanel";
+import { BEATS, beatMeta, MODES, modeLabel, PIPELINE_STEPS, PRODUCIBLE, pipelineStepIndex, statusMeta } from "@/lib/ui";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
@@ -29,7 +34,7 @@ function StoryHeader({ story, channel, chunks, busy, genScript, produce }) {
           )}
           {story.mode && (
             <Badge variant="outline" className="border-cyan-500/40 text-[11px] text-cyan-300">
-              {story.mode === "clip" ? "Continuity-locked animated clips" : story.mode === "storyboard" ? "Unified storyboard" : story.mode === "stitch" ? "Your media, stitched" : "Slide-based"}
+              {modeLabel(story.mode)}
             </Badge>
           )}
           {!!story.target_seconds && <Badge variant="outline" className="border-white/15 font-mono2 text-slate-400">~{story.target_seconds}s</Badge>}
@@ -47,7 +52,7 @@ function StoryHeader({ story, channel, chunks, busy, genScript, produce }) {
             <Wand2 className="mr-2 h-4 w-4" /> Generate 6-Beat Script
           </Button>
         )}
-        {(story.status === "script_ready" || story.status === "edits_requested" || story.status === "rejected") && (
+        {PRODUCIBLE.includes(story.status) && (
           <Button data-testid="produce-video-cta" onClick={produce} disabled={busy} className="bg-emerald-500 font-semibold text-[#090A0F] hover:bg-emerald-400">
             <Sparkles className="mr-2 h-4 w-4" /> Produce Video
           </Button>
@@ -128,9 +133,7 @@ function RenderConfig({ story, onSave }) {
         <Clapperboard className="h-4 w-4 text-cyan-300" /> Video style
         <select data-testid="mode-select" value={story.mode || "slide"} onChange={(e) => onSave({ mode: e.target.value })}
           className="rounded-lg border border-white/15 bg-black/40 px-2 py-1.5 text-xs text-slate-200">
-          <option value="slide">Slide-based — image slides + infographics</option>
-          <option value="storyboard">Unified storyboard — one consistent contact sheet, sliced</option>
-          <option value="clip">Continuity-locked animated scene frames</option>
+          {["slide", "clip", "storyboard", "stock"].map((m) => <option key={m} value={m}>{MODES[m].label} — {MODES[m].desc}</option>)}
         </select>
       </div>
       <div className="flex items-center gap-2 text-xs text-slate-300">
@@ -468,9 +471,28 @@ export default function StoryDetailPage() {
 
   const act = async (fn) => { setBusy(true); try { await fn(); refresh(); } catch (e) { toastApiError(e); } finally { setBusy(false); } };
   const genScript = () => act(() => api.post(`/stories/${id}/script`).then(() => toast.success("Script generation queued")));
-  const produce = () => act(() => api.post(`/stories/${id}/produce`).then((r) => { walletChanged(); toast.success(`Production pipeline started — voices, frames, clips, stitch, QA${reservedNote(r.data)}`); }));
+  const produce = () => act(() => api.post(`/stories/${id}/produce`).then((r) => {
+    walletChanged();
+    const d = r.data || {};
+    if (d.clips) {
+      const eta = d.eta_minutes >= 90 ? `~${Math.round(d.eta_minutes / 6) / 10} h` : `~${d.eta_minutes} min`;
+      toast.success(`${d.clips} scene clip(s) queued (${eta})${d.background ? " — runs in the background; you can leave this page" : ""}${reservedNote(d)}`, { duration: 9000 });
+    } else {
+      toast.success(`Production pipeline started — voices, ${story.mode === "stock" ? "stock footage" : "frames"}, stitch, QA${reservedNote(d)}`);
+    }
+  }));
   const regen = (i, kind = "all") => act(() => api.post(`/stories/${id}/segments/${i}/regenerate`, { kind }).then(() => toast.success(`${kind === "visual" ? "Image / clip" : kind[0].toUpperCase() + kind.slice(1)} regeneration queued for segment ${i + 1}`)));
-  const review = (action, note = "") => act(() => api.post(`/stories/${id}/review`, { action, notes: note }).then(() => toast.success(action === "request_edits" ? "Edit request queued — the studio will apply your notes" : `Review recorded: ${action.replace("_", " ")}`)));
+  const review = (action, note = "", acceptQc = false) => act(async () => {
+    try {
+      await api.post(`/stories/${id}/review`, { action, notes: note, accept_qc: acceptQc });
+    } catch (e) {
+      // character QC still flags scenes: approving needs an explicit "I checked them" confirmation
+      if (action === "approve" && e?.response?.status === 409 && window.confirm(`${e.response.data.detail}\n\nApprove anyway?`)) {
+        await api.post(`/stories/${id}/review`, { action, notes: "Approved despite character QC flags (checked by reviewer)", accept_qc: true });
+      } else { throw e; }
+    }
+    toast.success(action === "request_edits" ? "Edit request queued — the studio will apply your notes" : `Review recorded: ${action.replace("_", " ")}`);
+  });
   const improve = () => act(() => api.post(`/stories/${id}/improve`).then(() => toast.success("Improvement Coach queued — targeted edits, kept only if the score improves")));
   const stopRender = () => act(() => api.post(`/stories/${id}/stop`).then(() => toast.success("Render stopped — completed segments are kept")));
   const publish = (platform) => act(() => api.post(`/stories/${id}/publish`, { platform }).then(() => toast.success(platform === "youtube" ? "YouTube upload queued" : "Instagram Reels upload queued")));
@@ -508,23 +530,18 @@ export default function StoryDetailPage() {
     setEditing(true);
   };
 
-  const stageIdx = (() => {
-    if (story.status === "published") return PIPELINE_STEPS.length;
-    if (["approved", "edits_requested", "rejected"].includes(story.status)) return PIPELINE_STEPS.length - 1;
-    const m = { "": 0, Scripting: 0, "Script ready": 0, "Character sheet": 1, "Queued": 1 };
-    const s = story.stage || "";
-    if (/Segment|Voices/i.test(s)) return 1;
-    if (/Stitch/i.test(s)) return 4;
-    if (/QA|Metadata/i.test(s)) return 5;
-    if (/review/i.test(s)) return 6;
-    return m[s] ?? (hasVideo ? 6 : chunks.length ? 1 : 0);
-  })();
+  const stageIdx = pipelineStepIndex(story, hasVideo, chunks.length > 0);
 
   return (
     <div className="mx-auto max-w-7xl space-y-8 pb-16">
       <StoryHeader story={story} channel={channel} chunks={chunks} busy={busy} genScript={genScript} produce={produce} />
 
       {story.error && <div data-testid="story-generation-error" className="max-h-56 overflow-auto whitespace-pre-wrap break-words rounded-xl border border-red-500/30 bg-red-950/30 px-4 py-3 text-sm text-red-300">{story.error}</div>}
+      <CharacterQCPanel story={story} regen={regen} busy={busy || story.status === "rendering"} />
+      <ClipPanel story={story} refresh={refresh} disabled={busy || story.status === "rendering"} />
+      {(chunks.length > 0 || story.mode === "stitch") && (
+        <RenderPanel story={story} channel={channel} refresh={refresh} disabled={busy || story.status === "rendering"} />
+      )}
       <StoryEngineControls storyId={id} disabled={busy || story.status === 'rendering'} />
       <GenerationDiagnostics storyId={id} />
       <StudioStoryPanel storyId={id} />
@@ -536,6 +553,8 @@ export default function StoryDetailPage() {
       {chunks.length > 0 && !hasVideo && story.status !== "rendering" && <RenderConfig story={story} onSave={saveConfig} />}
 
       {chunks.length > 0 && <ImprovementCoach story={story} busy={busy} onImprove={improve} />}
+      {chunks.length > 0 && <VariantsPanel story={story} refresh={refresh} disabled={busy || story.status === "rendering"} />}
+      {chunks.length > 0 && <VersionsPanel story={story} channel={channel} />}
 
       {chunks.length > 0 && (
         <>

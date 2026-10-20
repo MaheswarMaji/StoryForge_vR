@@ -162,8 +162,15 @@ export default function WalletPage() {
           </div>
           <div className="mt-3 space-y-0.5 text-sm text-slate-400" data-testid="video-costs">
             <div>Cost per successful video:</div>
-            <div>· Your own API keys: {wallet?.video_costs?.user ?? 25} tokens</div>
-            <div>· Platform keys: {wallet?.video_costs?.platform ?? 50} tokens</div>
+            <div>· Stock footage: {wallet?.price_list?.stock ?? 10} tokens</div>
+            <div>· AI slides, own API keys: {wallet?.video_costs?.user ?? 25} · platform keys: {wallet?.video_costs?.platform ?? 50}</div>
+            <div>· Language version of a video: {wallet?.price_list?.language_version ?? 15}</div>
+            <div>· Extras: 3D parallax +{wallet?.price_list?.parallax_extra ?? 10} · cloned voice +{wallet?.price_list?.clone_voice_extra ?? 10}</div>
+            <div>· AI clip scenes: {wallet?.price_list?.clip_studio ?? 20} each (studio) · {wallet?.price_list?.clip_veo ?? 5} with your own Veo key — refunded if a scene falls back to a still</div>
+            {wallet?.price_list?.cloud_tokens_per_sec && (
+              <div>· Cloud clip scenes, per second of video: {Object.entries({ minimax_h3: "MiniMax", wan3: "Wan 3", kling3: "Kling 3", seedance25: "Seedance 2.5" })
+                .map(([k, n]) => `${n} ${wallet.price_list.cloud_tokens_per_sec[k]}`).join(" · ")} — or {wallet.price_list.cloud_own_key_per_scene} per scene with your own fal key</div>
+            )}
           </div>
           <div className="mt-1 text-xs text-slate-500">1 usage credit = ₹{wallet?.token_price_inr ?? 1} · failed or stopped renders are refunded</div>
         </div>

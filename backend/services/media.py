@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import contextvars
 import math
 import os
 import subprocess
@@ -28,6 +29,92 @@ FPS = 30
 W, H = 1080, 1920
 TTS_PRICE_PER_CHAR = 15e-6  # tts-1 $15 / 1M chars
 IMAGE_PRICE = 0.03
+
+# Output canvas per render. produce/regenerate set it once (set_canvas) and every helper reads canvas(); the value is
+# a ContextVar so concurrent renders of different aspect ratios never see each other's size.
+ASPECTS = {"9:16": (1080, 1920), "16:9": (1920, 1080), "1:1": (1080, 1080)}
+_CANVAS = contextvars.ContextVar("canvas", default=(W, H))
+
+
+def canvas() -> tuple:
+    return _CANVAS.get()
+
+
+def set_canvas(aspect: str):
+    _CANVAS.set(ASPECTS.get(aspect, ASPECTS["9:16"]))
+
+
+def _media_size(path: Path) -> tuple:
+    try:
+        out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                              "stream=width,height", "-of", "csv=p=0:s=x", str(path)],
+                             capture_output=True, text=True, timeout=30)
+        w, h = out.stdout.strip().split("\n")[0].split("x")[:2]
+        return int(w), int(h)
+    except Exception:
+        return 0, 0
+
+
+def _mismatched(sw: int, sh: int, cw: int, ch: int) -> bool:
+    """True when cropping the source to the canvas would cut away more than ~25% of it."""
+    if not sw or not sh:
+        return False
+    r = (sw / sh) / (cw / ch)
+    return r < 0.75 or r > 1.33
+
+
+def _fit_chain(src: str, out: str, sw: int = 0, sh: int = 0) -> str:
+    """Filter chain scaling input [src] to the canvas as [out]: crop to fill, or (very different shape) the whole picture
+    over a blurred, darkened copy of itself."""
+    cw, ch = canvas()
+    if not _mismatched(sw, sh, cw, ch):
+        return f"[{src}]scale={cw}:{ch}:force_original_aspect_ratio=increase,crop={cw}:{ch},setsar=1[{out}]"
+    return (f"[{src}]split[{out}_a][{out}_b];"
+            f"[{out}_a]scale={cw}:{ch}:force_original_aspect_ratio=increase,crop={cw}:{ch},boxblur=28:3,eq=brightness=-0.09[{out}_bg];"
+            f"[{out}_b]scale={cw}:{ch}:force_original_aspect_ratio=decrease[{out}_fg];"
+            f"[{out}_bg][{out}_fg]overlay=(W-w)/2:(H-h)/2,setsar=1[{out}]")
+
+
+def plate_for(frame: Path) -> Path:
+    """A still sized for the canvas: the frame itself when its shape is close enough (ffmpeg crops), else a
+    canvas-sized copy with a blurred fill (portrait AI frames in a 16:9 / 1:1 video)."""
+    from PIL import ImageFilter, ImageEnhance
+
+    cw, ch = canvas()
+    try:
+        with Image.open(frame) as im:
+            sw, sh = im.size
+            if not _mismatched(sw, sh, cw, ch):
+                return frame
+            out = Path(frame).with_name(f"{Path(frame).stem}.plate{cw}x{ch}.png")
+            if out.exists() and out.stat().st_mtime >= Path(frame).stat().st_mtime:
+                return out
+            src = im.convert("RGB")
+    except OSError:
+        return frame
+    k = max(cw / sw, ch / sh)
+    bg = src.resize((int(sw * k) + 1, int(sh * k) + 1)).crop((0, 0, cw, ch)).filter(ImageFilter.GaussianBlur(40))
+    bg = ImageEnhance.Brightness(bg).enhance(0.8)
+    k = min(cw / sw, ch / sh)
+    fg = src.resize((int(sw * k), int(sh * k)), Image.LANCZOS)
+    bg.paste(fg, ((cw - fg.width) // 2, (ch - fg.height) // 2))
+    bg.save(out)
+    return out
+
+
+def _caption_overlay(fc: str, inputs: list, idx: int, caption, caption_pos: str):
+    """Append a caption (static PNG or timed track from services.captions) to the filter graph. Returns (fc, idx)."""
+    from services import captions as _cap
+
+    cw, ch = canvas()
+    if caption and Path(caption).exists():
+        inputs += _cap.caption_input(caption)
+        if Path(caption).suffix == ".ffconcat":
+            fc += f";[{idx}:v]format=rgba[cap];[bg][cap]overlay=0:{_cap.overlay_y(caption_pos, ch)}:eof_action=pass[v]"
+        else:
+            fc += f";[{idx}:v]scale={int(cw * 0.89)}:-1[cap];[bg][cap]overlay=(W-w)/2:{_cap.overlay_y(caption_pos, ch)}[v]"
+        return fc, idx + 1
+    return fc + ";[bg]null[v]", idx
 
 _FONT_CANDIDATES = {
     "dev": ["/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf",
@@ -74,14 +161,30 @@ def _img_tts_keys():
     return candidate_keys()
 
 
+# Unicode blocks of the scripts captions can contain -> fontconfig language used to find a font for them.
+_SCRIPTS = (("dev", 0x0900, 0x097F), ("ben", 0x0980, 0x09FF), ("pan", 0x0A00, 0x0A7F), ("guj", 0x0A80, 0x0AFF),
+            ("tam", 0x0B80, 0x0BFF), ("tel", 0x0C00, 0x0C7F), ("kan", 0x0C80, 0x0CFF), ("mal", 0x0D00, 0x0D7F),
+            ("ara", 0x0600, 0x06FF))
+_FC_LANG.update({"pan": "pa", "guj": "gu", "tam": "ta", "tel": "te", "kan": "kn", "mal": "ml", "ara": "ur"})
+
+
+def script_of(text: str) -> str:
+    """Majority script of the text. The danda (U+0964/65) is shared by Bengali, Gurmukhi etc., so it is not counted."""
+    counts = {}
+    for c in text:
+        o = ord(c)
+        if o in (0x0964, 0x0965):
+            continue
+        for name, lo, hi in _SCRIPTS:
+            if lo <= o <= hi:
+                counts[name] = counts.get(name, 0) + 1
+                break
+    return max(counts, key=counts.get) if counts else "lat"
+
+
 def font_for_text(text: str, size: int) -> ImageFont.FreeTypeFont:
-    if any("\u0900" <= c <= "\u097F" for c in text):
-        kind = "dev"
-    elif any("\u0980" <= c <= "\u09FF" for c in text):
-        kind = "ben"
-    else:
-        kind = "lat"
-    for p in _FONT_CANDIDATES[kind]:
+    kind = script_of(text)
+    for p in _FONT_CANDIDATES.get(kind, ()):
         if Path(p).exists():
             return ImageFont.truetype(p, size, layout_engine=_LAYOUT)
     # Portable fallback: ask fontconfig for a font that covers this language.
@@ -91,7 +194,7 @@ def font_for_text(text: str, size: int) -> ImageFont.FreeTypeFont:
     if kind != "lat":
         # Indic text with load_default() renders as boxes — surface the missing dependency.
         print(f"[media] WARNING: no {kind} font found (raqm={_RAQM}); "
-              "install fonts-noto + a raqm-enabled Pillow to render Hindi/Bengali captions.",
+              "install fonts-noto + a raqm-enabled Pillow to render Indic captions.",
               flush=True)
         for p in _FONT_CANDIDATES["lat"]:
             if Path(p).exists():
@@ -152,6 +255,7 @@ async def openai_tts(text: str, voice_spec: str, out_path: Path) -> float:
 
 
 GTTS_TIMEOUT = float(os.environ.get("GTTS_TIMEOUT_SECONDS", "20"))
+GTTS_LANGS = {"hi", "bn", "en", "ta", "te", "mr", "gu", "kn", "ml", "ur", "pa"}
 
 
 async def gtts_tts(text: str, lang: str, out_path: Path) -> float:
@@ -169,7 +273,7 @@ async def gtts_tts(text: str, lang: str, out_path: Path) -> float:
     from gtts import gTTS
 
     def _gen():
-        kwargs = dict(text=text[:2900], lang=lang if lang in ("hi", "bn", "en") else "en",
+        kwargs = dict(text=text[:2900], lang=lang if lang in GTTS_LANGS else "en",
                      slow=False)
         try:
             gTTS(timeout=GTTS_TIMEOUT, **kwargs).save(str(out_path))
@@ -184,32 +288,40 @@ async def gtts_tts(text: str, lang: str, out_path: Path) -> float:
 
 
 async def compose_ai_clip(ai_video: Path, narration: Path, caption: Path, out: Path, dur: float,
-                          hook_card: Path = None, voice_volume: float = 1.0):
-    """Trim/loop a video (AI or user-uploaded) to the narration length, burn captions and mix voice."""
+                          hook_card: Path = None, voice_volume: float = 1.0, fit: str = "loop",
+                          caption_pos: str = "bottom", silence_pad: float = 0.0):
+    """Fit a video (AI, stock or user-uploaded) to the narration length, burn captions and mix voice.
+
+    fit="loop" repeats the clip (user footage). fit="hold" is for generated scene clips: a visible
+    loop restart breaks the illusion, so the clip is slowed slightly (max 1.25x) and its last frame
+    is held for any remaining narration."""
     out.parent.mkdir(parents=True, exist_ok=True)
+    cw, ch = canvas()
     fade_out = max(0.0, dur - 0.35)
+    timing = ""
+    if fit == "hold":
+        src = ffprobe_duration(ai_video) or dur
+        slow = min(1.25, max(1.0, dur / src))
+        rest = dur - src * slow
+        timing = f"setpts={slow:.3f}*PTS," + (f"tpad=stop_mode=clone:stop_duration={rest + 0.5:.2f}," if rest > 0 else "")
+    sw, sh = _media_size(ai_video)
     fc = (
-        f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},"
-        f"fps={FPS},eq=saturation=1.1:contrast=1.04,"
+        f"[0:v]{timing}null[src];{_fit_chain('src', 'fit', sw, sh)};"
+        f"[fit]fps={FPS},eq=saturation=1.1:contrast=1.04,"
         f"fade=t=in:st=0:d=0.25,fade=t=out:st={fade_out:.2f}:d=0.32[bg]"
     )
-    inputs = ["-stream_loop", "-1", "-i", str(ai_video), "-i", str(narration)]
-    idx = 2
-    if caption and Path(caption).exists():
-        inputs += ["-i", str(caption)]
-        fc += f";[{idx}:v]scale=960:-1[cap];[bg][cap]overlay=(W-w)/2:H-h-250[v]"
-        idx += 1
-    else:
-        fc += ";[bg]null[v]"
+    inputs = (["-i", str(ai_video)] if fit == "hold" else ["-stream_loop", "-1", "-i", str(ai_video)]) + ["-i", str(narration)]
+    fc, idx = _caption_overlay(fc, inputs, 2, caption, caption_pos)
     vmap = "[v]"
     if hook_card and Path(hook_card).exists():
-        fc += f";[{idx}:v]scale={W}:-1[hook];[v][hook]overlay=(W-w)/2:150:enable='lte(t,2.6)'[v2]"
+        fc += f";[{idx}:v]scale={cw}:-1[hook];[v][hook]overlay=(W-w)/2:{int(ch * 0.078)}:enable='lte(t,2.6)'[v2]"
         vmap = "[v2]"
         inputs += ["-i", str(hook_card)]
+    pad = f"adelay={int(silence_pad * 1000)}|{int(silence_pad * 1000)}," if silence_pad > 0 else ""
     proc = await asyncio.create_subprocess_exec(
         "ffmpeg", "-y", *inputs,
         "-filter_complex", fc, "-map", vmap, "-map", "1:a", "-af",
-        f"apad,volume={max(0.25, min(3.0, float(voice_volume or 1.0))):.3f}",
+        f"{pad}apad,volume={max(0.25, min(3.0, float(voice_volume or 1.0))):.3f}",
         "-t", f"{dur:.2f}", "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
         "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
         str(out) + ".tmp.mp4", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
@@ -289,8 +401,8 @@ def render_caption(text: str, out_png: Path, width: int = 1080, size: int = 52):
 
     lh = int(size * 1.4)
     h = lh * len(lines) + 56
-    canvas = Image.new("RGBA", (width, h), (0, 0, 0, 0))
-    d = ImageDraw.Draw(canvas)
+    img = Image.new("RGBA", (width, h), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
     d.rounded_rectangle([24, 8, width - 24, h - 8], radius=20, fill=(0, 0, 0, 110))
     y = 28
     for ln in lines:
@@ -298,7 +410,7 @@ def render_caption(text: str, out_png: Path, width: int = 1080, size: int = 52):
                anchor="ma", stroke_width=7, stroke_fill=(0, 0, 0, 255))
         y += lh
     out_png.parent.mkdir(parents=True, exist_ok=True)
-    canvas.save(out_png)
+    img.save(out_png)
     return out_png
 
 
@@ -390,6 +502,7 @@ def synth_music(mood: str, out_path: Path, seconds: int = 40):
 
 def render_hook_card(text: str, out_png: Path):
     """Bold hook title card overlaid on the first seconds (clarity + curiosity)."""
+    W, H = canvas()
     font = font_for_text(text, 64)
     max_w = W - 160
     lines, cur = [], ""
@@ -405,8 +518,8 @@ def render_hook_card(text: str, out_png: Path):
     lines = lines[:4]
     lh = int(64 * 1.3)
     h = lh * len(lines) + 60
-    canvas = Image.new("RGBA", (W, h), (0, 0, 0, 0))
-    d = ImageDraw.Draw(canvas)
+    card = Image.new("RGBA", (W, h), (0, 0, 0, 0))
+    d = ImageDraw.Draw(card)
     d.rounded_rectangle([20, 8, W - 20, h - 8], radius=26, fill=(9, 10, 15, 190))
     y = 30
     for ln in lines:
@@ -414,7 +527,7 @@ def render_hook_card(text: str, out_png: Path):
                stroke_width=8, stroke_fill=(0, 0, 0, 255))
         y += lh
     out_png.parent.mkdir(parents=True, exist_ok=True)
-    canvas.save(out_png)
+    card.save(out_png)
     return out_png
 
 
@@ -436,8 +549,10 @@ def _kenburns_expr(camera: str, frames: int, rate_mult: float = 1.0):
 async def make_segment_clip(frame: Path, narration: Path, caption: Path, out: Path,
                             camera: str, dur: float, rate_mult: float = 1.0,
                             hook_card: Path = None, silence_pad: float = 0.0,
-                            voice_volume: float = 1.0):
+                            voice_volume: float = 1.0, caption_pos: str = "bottom"):
     out.parent.mkdir(parents=True, exist_ok=True)
+    W, H = canvas()
+    frame = await asyncio.to_thread(plate_for, frame)
     frames = max(30, round(dur * FPS))
     z, x, y = _kenburns_expr(camera or "zoom_in", frames, rate_mult)
     fade_out = max(0.0, dur - 0.35)
@@ -459,16 +574,10 @@ async def make_segment_clip(frame: Path, narration: Path, caption: Path, out: Pa
         inputs += ["-i", str(narration)]
     else:  # silent slide — synthetic silent track keeps the concat muxer happy
         inputs += ["-f", "lavfi", "-i", f"anullsrc=channel_layout=stereo:sample_rate={SR}"]
-    idx = 2
-    if caption and Path(caption).exists():
-        inputs += ["-i", str(caption)]
-        fc += f";[{idx}:v]scale=960:-1[cap];[bg][cap]overlay=(W-w)/2:H-h-250[v]"
-        idx += 1
-    else:
-        fc += ";[bg]null[v]"
+    fc, idx = _caption_overlay(fc, inputs, 2, caption, caption_pos)
     vmap = "[v]"
     if hook_card and Path(hook_card).exists():
-        fc += f";[{idx}:v]scale={W}:-1[hook];[v][hook]overlay=(W-w)/2:150:enable='lte(t,2.6)'[v2]"
+        fc += f";[{idx}:v]scale={W}:-1[hook];[v][hook]overlay=(W-w)/2:{int(H * 0.078)}:enable='lte(t,2.6)'[v2]"
         vmap = "[v2]"
         inputs += ["-i", str(hook_card)]
     proc = await asyncio.create_subprocess_exec(
@@ -531,15 +640,22 @@ def synth_ambience(mood: str, out_path: Path, seconds: int = 40):
     return out_path
 
 
+# Music ducking: the bed dips ~9 dB while the narrator speaks and swells back in pauses (sidechain on the voice track).
+_DUCK = "sidechaincompress=threshold=0.025:ratio=7:attack=60:release=550:makeup=1"
+
+
 async def mix_music(video: Path, music: Path, out: Path, total: float, volume: float = 0.16,
-                    ambience: Path = None):
+                    ambience: Path = None, duck: bool = True):
     out.parent.mkdir(parents=True, exist_ok=True)
     fade_start = max(0.0, total - 2.5)
+    # a louder bed is fine when it ducks under speech, so the user's level is lifted slightly
+    bed = min(0.5, volume * 1.6) if duck else volume
     if ambience and Path(ambience).exists():
         fc = (
             f"[2:a]volume=0.06[a1];"
-            f"[1:a]volume={volume},afade=t=in:st=0:d=1.5,afade=t=out:st={fade_start:.2f}:d=2.4[m];"
-            f"[0:a][m][a1]amix=inputs=3:duration=first:normalize=0[amixed];"
+            f"[1:a]volume={bed},afade=t=in:st=0:d=1.5,afade=t=out:st={fade_start:.2f}:d=2.4[m0];"
+            + (f"[0:a]asplit[vo][sc];[m0][sc]{_DUCK}[m];" if duck else "[0:a]anull[vo];[m0]anull[m];")
+            + f"[vo][m][a1]amix=inputs=3:duration=first:normalize=0[amixed];"
             f"[amixed]{_LOUDNORM_FILTER}[a]"
         )
         await run_ffmpeg(
@@ -549,8 +665,9 @@ async def mix_music(video: Path, music: Path, out: Path, total: float, volume: f
             "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ar", "44100", str(out))
     else:
         fc = (
-            f"[1:a]volume={volume},afade=t=in:st=0:d=1.5,afade=t=out:st={fade_start:.2f}:d=2.4[m];"
-            f"[0:a][m]amix=inputs=2:duration=first:normalize=0[amixed];"
+            f"[1:a]volume={bed},afade=t=in:st=0:d=1.5,afade=t=out:st={fade_start:.2f}:d=2.4[m0];"
+            + (f"[0:a]asplit[vo][sc];[m0][sc]{_DUCK}[m];" if duck else "[0:a]anull[vo];[m0]anull[m];")
+            + f"[vo][m]amix=inputs=2:duration=first:normalize=0[amixed];"
             f"[amixed]{_LOUDNORM_FILTER}[a]"
         )
         await run_ffmpeg(
@@ -560,12 +677,14 @@ async def mix_music(video: Path, music: Path, out: Path, total: float, volume: f
 
 
 def render_endcard(channel_name: str, cta: str, out_png: Path):
+    W, H = canvas()
+    cy = H // 2
     img = Image.new("RGB", (W, H), (9, 10, 15))
     d = ImageDraw.Draw(img)
     for yy in range(H):
         k = yy / H
         d.line([(0, yy), (W, yy)], fill=(int(9 + 24 * k), int(10 + 18 * k), int(15 + 40 * k)))
-    d.rounded_rectangle([70, 620, W - 70, H - 620], radius=48, outline=(245, 158, 11), width=6)
+    d.rounded_rectangle([70, cy - 340, W - 70, cy + 340], radius=48, outline=(245, 158, 11), width=6)
     serif = None
     for p in ["/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf",
               "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"]:
@@ -573,11 +692,11 @@ def render_endcard(channel_name: str, cta: str, out_png: Path):
             serif = ImageFont.truetype(p, 74)
             break
     body = font_for_text(channel_name + cta, 44)
-    d.text((W // 2, 800), channel_name, font=serif or body, fill=(251, 191, 36), anchor="mm")
-    d.text((W // 2, 930), "─" * 14, font=body, fill=(245, 158, 11, 120), anchor="mm")
-    d.text((W // 2, 1040), cta[:90], font=body, fill=(248, 250, 252), anchor="mm")
-    d.rounded_rectangle([W // 2 - 240, 1220, W // 2 + 240, 1340], radius=60, fill=(245, 158, 11))
-    d.text((W // 2, 1278), "SUBSCRIBE", font=serif or body, fill=(9, 10, 15), anchor="mm")
+    d.text((W // 2, cy - 160), channel_name, font=serif or body, fill=(251, 191, 36), anchor="mm")
+    d.text((W // 2, cy - 30), "─" * 14, font=body, fill=(245, 158, 11, 120), anchor="mm")
+    d.text((W // 2, cy + 80), cta[:90], font=body, fill=(248, 250, 252), anchor="mm")
+    d.rounded_rectangle([W // 2 - 240, cy + 260, W // 2 + 240, cy + 380], radius=60, fill=(245, 158, 11))
+    d.text((W // 2, cy + 318), "SUBSCRIBE", font=serif or body, fill=(9, 10, 15), anchor="mm")
     out_png.parent.mkdir(parents=True, exist_ok=True)
     img.save(out_png)
     return out_png
@@ -594,7 +713,13 @@ async def make_endcard_clip(img_png: Path, out: Path, seconds: float = 3.2):
 
 
 def overlay_title_on_image(base_img: Path, title: str, subtitle: str, out_path: Path):
-    img = Image.open(base_img).convert("RGB").resize((W, H))
+    W, H = canvas()
+    img = Image.open(plate_for(base_img)).convert("RGB")
+    if img.size != (W, H):  # close enough in shape: centre-crop to the canvas
+        k = max(W / img.width, H / img.height)
+        img = img.resize((round(img.width * k), round(img.height * k)), Image.LANCZOS)
+        x, y = (img.width - W) // 2, (img.height - H) // 2
+        img = img.crop((x, y, x + W, y + H))
     d = ImageDraw.Draw(img, "RGBA")
     d.rectangle([0, 0, W, 420], fill=(0, 0, 0, 130))
     f_sub = font_for_text(subtitle, 40)
@@ -637,18 +762,19 @@ def _has_audio_stream(path: Path) -> bool:
 
 
 async def stitch_video_clip(src: Path, out: Path, dur: float):
-    """User-uploaded clip → 9:16 normalized, original audio kept (or silence), looped/trimmed to dur."""
+    """User-uploaded clip → canvas-normalized, original audio kept (or silence), looped/trimmed to dur."""
     out.parent.mkdir(parents=True, exist_ok=True)
     fade_out = max(0.0, dur - 0.35)
-    vf = (f"scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},fps={FPS},"
+    sw, sh = _media_size(src)
+    vf = (f"[0:v]null[src];{_fit_chain('src', 'fit', sw, sh)};[fit]fps={FPS},"
           f"eq=saturation=1.08:contrast=1.03,"
           f"fade=t=in:st=0:d=0.25,fade=t=out:st={fade_out:.2f}:d=0.32")
     args = ["ffmpeg", "-y", "-stream_loop", "-1", "-i", str(src)]
     if _has_audio_stream(src):
-        args += ["-vf", vf, "-af", "apad", "-map", "0:v", "-map", "0:a"]
+        args += ["-filter_complex", vf + "[v]", "-af", "apad", "-map", "[v]", "-map", "0:a"]
     else:
         args += ["-f", "lavfi", "-i", f"anullsrc=channel_layout=stereo:sample_rate={SR}",
-                 "-shortest", "-vf", vf, "-map", "0:v", "-map", "1:a"]
+                 "-shortest", "-filter_complex", vf + "[v]", "-map", "[v]", "-map", "1:a"]
     args += ["-t", f"{dur:.2f}", "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
              "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
              str(out) + ".tmp.mp4"]

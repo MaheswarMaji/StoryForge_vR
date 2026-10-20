@@ -28,13 +28,20 @@ async def view_settings():
         if key == 'studio':
             configured = bool(s.studio_base_url) or studio_local.is_configured()
         return dict(id=key, label=label, configured=configured, reference_aware=reference, note=note)
-    studio_video = ('studio', 'Your Studio · server27', '', True, 'The worker does not expose video; not available.')
+    from services import studio_video as sv
+    clip_ok, clip_msg = sv.check()
+    model = {'wan22_5b': 'Wan2.2 5B', 'wan22_a14b': 'Wan2.2 14B'}.get(sv.clip_model(), sv.clip_model())
+    studio_clip = ('studio', 'Your Studio · server27 GPU queue', '', True,
+                   f'Ready: {model} image-to-video, ~{sv.gpu_minutes_per_clip()} GPU-min per scene. Clip engines are chosen per '
+                   'story in clip mode: Local Studio, Cloud (fal.ai: MiniMax, Wan 3, Kling, Seedance) or Google Veo.'
+                   if clip_ok else clip_msg)
     videos = [options[0], ('kenburns', 'Local motion · Ken Burns (not generative AI)', '', True, 'Animates the approved image locally; no API cost.'),
-              ('gemini_veo', 'Google Veo · image-to-video', 'GEMINI_API_KEY', True, 'Uses the approved frame; paid video quota required.'), studio_video]
+              ('gemini_veo', 'Google Veo · image-to-video', 'GEMINI_API_KEY', True, 'Uses the approved frame; paid video quota required.'),
+              studio_clip]
     video_options = [option(o) for o in videos]
     for o in video_options:
-        if o['id'] == 'studio':
-            o['configured'] = bool(s.studio_base_url and os.getenv('STUDIO_API_TOKEN', '').strip())
+        if o['id'] == 'studio':  # clip mode uses the local GPU queue tool, not the remote studio worker
+            o['configured'] = clip_ok
     return EngineSettingsView(**s.model_dump(), studio_token_set=bool(os.getenv('STUDIO_API_TOKEN', '').strip()),
                               image_options=[option(o) for o in options], video_options=video_options)
 

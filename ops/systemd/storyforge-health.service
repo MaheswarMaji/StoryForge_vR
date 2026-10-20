@@ -1,0 +1,13 @@
+[Unit]
+Description=StoryForge component health check (backend/health.py): cache for Admin console, Telegram when red > 30 min
+[Service]
+Type=oneshot
+WorkingDirectory=/home/siddhesh/apps/storyforge/backend
+Environment=PATH=/home/siddhesh/studio/runtime/miniforge/envs/storyforge/bin:/home/siddhesh/studio/bin:/usr/local/bin:/usr/bin
+ExecStart=/home/siddhesh/studio/runtime/miniforge/envs/storyforge/bin/python /home/siddhesh/apps/storyforge/backend/health.py check
+Nice=10
+CPUQuota=100%
+MemoryMax=512M
+TimeoutStartSec=240
+StandardOutput=append:/home/siddhesh/logs/storyforge-health.log
+StandardError=append:/home/siddhesh/logs/storyforge-health.log

@@ -3,13 +3,15 @@ import { useNavigate } from "react-router-dom";
 import { reservedNote, toastApiError, walletChanged } from "@/lib/wallet";
 import {
   ArrowDown, ArrowUp, Clapperboard, Film, Images, LayoutGrid, Loader2,
-  Music, Plus, Sparkles, Upload, Wand2, X,
+  Music, Plus, Sparkles, Upload, Video, Wand2, X,
 } from "lucide-react";
 import { api, useChannels } from "@/lib/api";
+import { MODES } from "@/lib/ui";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Switch } from "@/components/ui/switch";
+import ClipOptions from "@/components/ClipOptions";
 import { toast } from "sonner";
 
 const fmtSize = (b) => (b > 1e6 ? `${(b / 1e6).toFixed(1)} MB` : `${Math.round((b || 0) / 1e3)} KB`);
@@ -45,6 +47,9 @@ function ChannelGrid({ channels, selectedKey, setSelectedKey }) {
 function ScriptCreator({ title, channels, channelKey, setChannelKey, busy, setBusy }) {
   const [source, setSource] = useState("");
   const [mode, setMode] = useState("storyboard");
+  const [clipCoverage, setClipCoverage] = useState("mix");
+  const [clipEngine, setClipEngine] = useState("studio");
+  const [cloudModel, setCloudModel] = useState("minimax_h3");
   const [length, setLength] = useState(90);
   const navigate = useNavigate();
 
@@ -57,6 +62,7 @@ function ScriptCreator({ title, channels, channelKey, setChannelKey, busy, setBu
     try {
       const { data } = await api.post("/stories/create", {
         title, source_text: source, channel_key: channelKey, length_seconds: length, mode,
+        clip_coverage: clipCoverage, clip_engine: clipEngine, clip_cloud_model: cloudModel,
       });
       toast.success(data.imported
         ? `${data.imported_segments} supplied scenes loaded exactly — no dialogue or visual regeneration`
@@ -83,24 +89,30 @@ function ScriptCreator({ title, channels, channelKey, setChannelKey, busy, setBu
       <div className="grid gap-5 sm:grid-cols-2">
         <div>
           <label className="mb-2 block text-xs font-semibold uppercase tracking-wider text-slate-400">Production style</label>
-          <div className="grid grid-cols-3 gap-2.5">
+          <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
             <button data-testid="mode-slide-radio" onClick={() => setMode("slide")}
               className={`flex flex-col items-center gap-1.5 rounded-xl border p-4 transition-colors ${mode === "slide" ? "border-cyan-500/60 bg-cyan-500/10 text-cyan-200" : "border-white/10 bg-black/30 text-slate-400"}`}>
               <Images className="h-5 w-5" />
-              <span className="text-xs font-semibold">Slide-based</span>
-              <span className="text-[10px] leading-snug text-slate-500">AI image slides &amp; infographics + narration</span>
+              <span className="text-xs font-semibold">{MODES.slide.label}</span>
+              <span className="text-[10px] leading-snug text-slate-500">{MODES.slide.desc}</span>
             </button>
             <button data-testid="mode-clip-radio" onClick={() => setMode("clip")}
               className={`flex flex-col items-center gap-1.5 rounded-xl border p-4 transition-colors ${mode === "clip" ? "border-fuchsia-500/60 bg-fuchsia-500/10 text-fuchsia-200" : "border-white/10 bg-black/30 text-slate-400"}`}>
               <Film className="h-5 w-5" />
-              <span className="text-xs font-semibold">AI video clips</span>
-              <span className="text-[10px] leading-snug text-slate-500">Short AI video clips per scene, stitched</span>
+              <span className="text-xs font-semibold">{MODES.clip.label}</span>
+              <span className="text-[10px] leading-snug text-slate-500">{MODES.clip.desc}</span>
             </button>
             <button data-testid="mode-storyboard-radio" onClick={() => setMode("storyboard")}
               className={`flex flex-col items-center gap-1.5 rounded-xl border p-4 transition-colors ${mode === "storyboard" ? "border-emerald-500/60 bg-emerald-500/10 text-emerald-200" : "border-white/10 bg-black/30 text-slate-400"}`}>
               <LayoutGrid className="h-5 w-5" />
-              <span className="text-xs font-semibold">Instant storyboard</span>
-              <span className="text-[10px] leading-snug text-slate-500">All slides in ONE image, sliced locally — fastest &amp; cheapest</span>
+              <span className="text-xs font-semibold">{MODES.storyboard.label}</span>
+              <span className="text-[10px] leading-snug text-slate-500">{MODES.storyboard.desc}</span>
+            </button>
+            <button data-testid="mode-stock-radio" onClick={() => setMode("stock")}
+              className={`flex flex-col items-center gap-1.5 rounded-xl border p-4 transition-colors ${mode === "stock" ? "border-sky-500/60 bg-sky-500/10 text-sky-200" : "border-white/10 bg-black/30 text-slate-400"}`}>
+              <Video className="h-5 w-5" />
+              <span className="text-xs font-semibold">{MODES.stock.label}</span>
+              <span className="text-[10px] leading-snug text-slate-500">{MODES.stock.desc}</span>
             </button>
           </div>
         </div>
@@ -112,6 +124,8 @@ function ScriptCreator({ title, channels, channelKey, setChannelKey, busy, setBu
           <div className="mt-1 flex justify-between text-[10px] text-slate-500"><span>30s</span><span>2 min</span><span>4 min</span></div>
         </div>
       </div>
+
+      {mode === "clip" && <ClipOptions coverage={clipCoverage} setCoverage={setClipCoverage} engine={clipEngine} setEngine={setClipEngine} cloudModel={cloudModel} setCloudModel={setCloudModel} />}
 
       <Button data-testid="create-video-button" onClick={submit} disabled={busy} className="w-full bg-amber-500 py-3 font-semibold text-[#090A0F] hover:bg-amber-400">
         {busy ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Wand2 className="mr-2 h-4 w-4" />}
@@ -127,6 +141,9 @@ function ScriptCreator({ title, channels, channelKey, setChannelKey, busy, setBu
 function ScriptSegmenter({ title, channels, channelKey, setChannelKey, busy, setBusy }) {
   const [source, setSource] = useState("");
   const [mode, setMode] = useState("storyboard");
+  const [clipCoverage, setClipCoverage] = useState("mix");
+  const [clipEngine, setClipEngine] = useState("studio");
+  const [cloudModel, setCloudModel] = useState("minimax_h3");
   const [length, setLength] = useState(90);
   const navigate = useNavigate();
 
@@ -139,6 +156,7 @@ function ScriptSegmenter({ title, channels, channelKey, setChannelKey, busy, set
     try {
       const { data } = await api.post("/stories/create", {
         title, source_text: source, channel_key: channelKey, length_seconds: length, mode,
+        clip_coverage: clipCoverage, clip_engine: clipEngine, clip_cloud_model: cloudModel,
         create_mode: "segment",
       });
       toast.success("Segmenting your script on the local CPU model — character sheet, cast, narration & visuals are being built");
@@ -167,21 +185,26 @@ function ScriptSegmenter({ title, channels, channelKey, setChannelKey, busy, set
       <div className="grid gap-5 sm:grid-cols-2">
         <div>
           <label className="mb-2 block text-xs font-semibold uppercase tracking-wider text-slate-400">Production style</label>
-          <div className="grid grid-cols-3 gap-2.5">
+          <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
             <button data-testid="seg-mode-slide-radio" onClick={() => setMode("slide")}
               className={`flex flex-col items-center gap-1.5 rounded-xl border p-4 transition-colors ${mode === "slide" ? "border-cyan-500/60 bg-cyan-500/10 text-cyan-200" : "border-white/10 bg-black/30 text-slate-400"}`}>
               <Images className="h-5 w-5" />
-              <span className="text-xs font-semibold">Slide-based</span>
+              <span className="text-xs font-semibold">{MODES.slide.label}</span>
             </button>
             <button data-testid="seg-mode-clip-radio" onClick={() => setMode("clip")}
               className={`flex flex-col items-center gap-1.5 rounded-xl border p-4 transition-colors ${mode === "clip" ? "border-fuchsia-500/60 bg-fuchsia-500/10 text-fuchsia-200" : "border-white/10 bg-black/30 text-slate-400"}`}>
               <Film className="h-5 w-5" />
-              <span className="text-xs font-semibold">AI video clips</span>
+              <span className="text-xs font-semibold">{MODES.clip.label}</span>
             </button>
             <button data-testid="seg-mode-storyboard-radio" onClick={() => setMode("storyboard")}
               className={`flex flex-col items-center gap-1.5 rounded-xl border p-4 transition-colors ${mode === "storyboard" ? "border-emerald-500/60 bg-emerald-500/10 text-emerald-200" : "border-white/10 bg-black/30 text-slate-400"}`}>
               <LayoutGrid className="h-5 w-5" />
-              <span className="text-xs font-semibold">Storyboard</span>
+              <span className="text-xs font-semibold">{MODES.storyboard.label}</span>
+            </button>
+            <button data-testid="seg-mode-stock-radio" onClick={() => setMode("stock")}
+              className={`flex flex-col items-center gap-1.5 rounded-xl border p-4 transition-colors ${mode === "stock" ? "border-sky-500/60 bg-sky-500/10 text-sky-200" : "border-white/10 bg-black/30 text-slate-400"}`}>
+              <Video className="h-5 w-5" />
+              <span className="text-xs font-semibold">{MODES.stock.label}</span>
             </button>
           </div>
         </div>
@@ -193,6 +216,8 @@ function ScriptSegmenter({ title, channels, channelKey, setChannelKey, busy, set
           <div className="mt-1 flex justify-between text-[10px] text-slate-500"><span>30s</span><span>2 min</span><span>4 min</span></div>
         </div>
       </div>
+
+      {mode === "clip" && <ClipOptions coverage={clipCoverage} setCoverage={setClipCoverage} engine={clipEngine} setEngine={setClipEngine} cloudModel={cloudModel} setCloudModel={setCloudModel} />}
 
       <Button data-testid="segment-script-button" onClick={submit} disabled={busy} className="w-full bg-emerald-500 py-3 font-semibold text-[#090A0F] hover:bg-emerald-400">
         {busy ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Wand2 className="mr-2 h-4 w-4" />}

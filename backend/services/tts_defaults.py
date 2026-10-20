@@ -17,6 +17,10 @@ def narration_chain(voice_spec=''):
         return ['gemini', *LOCAL_TTS_CHAIN]
     if voice.startswith('openai:') or voice in OPENAI_VOICES:
         return ['openai', *LOCAL_TTS_CHAIN]
+    if voice.startswith('edge:'):
+        return ['edge', *LOCAL_TTS_CHAIN]
+    if voice.startswith('clone:'):
+        return ['clone', *LOCAL_TTS_CHAIN]
     if voice.startswith('xtts:'):
         return ['xtts', 'gtts']
     if voice.startswith('gtts:'):

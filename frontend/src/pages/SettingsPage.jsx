@@ -8,6 +8,7 @@ import { Input } from "@/components/ui/input";
 import { toast } from "sonner";
 import { EngineSettingsCard, GenerationDiagnostics } from '../components/MediaEngines';
 import { connectYouTube, disconnectYouTube } from "@/lib/social";
+import VoiceLibrary from "@/components/VoiceLibrary";
 
 const KEY_LABELS = {
   STUDIO_API_TOKEN: "Your Studio — only for a future HTTP API; not needed for the local worker on server27",
@@ -328,6 +329,8 @@ export default function SettingsPage() {
       <EngineSettingsCard />
       <GenerationDiagnostics />
       <ApiKeysVault keys={keys} refreshKeys={refreshKeys} />
+
+      <VoiceLibrary />
 
       <div className="grid gap-5 lg:grid-cols-2">
         <InstagramCard ig={ig} refreshIg={refreshIg} />

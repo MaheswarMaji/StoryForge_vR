@@ -12,6 +12,7 @@ from auth import admin_emails, optional_user_id
 from db import db
 from job_queue import HEARTBEAT, QUEUE_PAUSED, enqueue
 from models import Book, Story, Channel, utcnow
+from services import catalog
 from services.ocr import MEDIA_ROOT
 
 router = APIRouter(prefix="/api")
@@ -76,7 +77,7 @@ async def _reserve(story: dict):
     Ownerless legacy stories are not charged."""
     import credits
     owner = story.get("owner_id") or ""
-    return await credits.reserve_for_video(owner, story["_id"]) if owner else None
+    return await credits.reserve_for_video(owner, story) if owner else None
 
 
 async def _enqueue_produce(story_id: str, label: str, res) -> Optional[str]:
@@ -217,10 +218,18 @@ async def produce(story_id: str, request: Request):
         raise HTTPException(409, "generate the script first")
     if await _active_render(story_id):
         return {"job_id": None}
+    clips = await _clip_readiness(s)
+    if s.get("mode") == "stock":
+        from services import stock
+        if not any(stock.configured().values()):
+            raise HTTPException(503, "Stock footage is not set up on this server (PEXELS_API_KEY / PIXABAY_API_KEY)")
     res = await _reserve(s)
-    await db.stories.update_one({"_id": story_id}, {"$set": {"status": "rendering", "stage": "Queued", "error": ""}})
+    stage = (f"Queued · {clips['clips']} scene clip(s), ~{clips['eta_minutes']} min — runs in the background"
+             if clips["clips"] else "Queued")
+    await db.stories.update_one({"_id": story_id}, {"$set": {"status": "rendering", "stage": stage, "error": ""}})
     job_id = await _enqueue_produce(story_id, f"Produce: {s.get('title_english') or s.get('title_hindi', story_id)}", res)
-    return {"job_id": job_id, "tokens_reserved": (res or {}).get("amount", 0)}
+    return {"job_id": job_id, "tokens_reserved": (res or {}).get("amount", 0),
+            "price_lines": (res or {}).get("lines", []), **clips}
 
 
 @router.post("/stories/{story_id}/stop")
@@ -351,8 +360,51 @@ class CreateBody(BaseModel):
     video_type: str = "mythology_moral"
     channel_key: str = ""      # if set, use this channel directly (bypasses video_type)
     length_seconds: int = 90
-    mode: str = "slide"  # slide | clip
+    mode: str = "slide"  # slide | clip | storyboard | stock
+    render: dict = {}            # render settings (services/render_opts); the owner's saved preset fills the rest
+    clip_coverage: str = "mix"   # clip mode: mix | full
+    clip_engine: str = "studio"  # clip mode: studio | gemini_veo | cloud
+    clip_cloud_model: str = ""   # cloud engine: services/cloud_video.MODELS key
     create_mode: str = "auto"  # auto (parse-verbatim / AI-write) | segment (LLM segment existing script)
+
+
+def _clip_fields(body, mode: str) -> dict:
+    if mode != "clip":
+        return {}
+    from services import cloud_video
+    return {"clip_coverage": body.clip_coverage if body.clip_coverage in catalog.CLIP_COVERAGES else "mix",
+            "clip_engine": body.clip_engine if body.clip_engine in catalog.CLIP_ENGINES else "studio",
+            "clip_cloud_model": cloud_video.model_id(body.clip_cloud_model)}
+
+
+async def _clip_readiness(story: dict) -> dict:
+    """Validate a clip-mode story's engine before charging/queuing. Returns {clips, eta_minutes, background}."""
+    from pipeline import clip_engine, clip_plan
+    from services import keys as _keys, studio_video
+    plan = clip_plan(story, (story.get("script") or {}).get("chunks") or [])
+    if not plan:
+        return {"clips": 0, "eta_minutes": 0, "background": False}
+    engine = clip_engine(story)
+    if engine == "gemini_veo":
+        vault = await _keys.load_for_owner(story.get("owner_id") or "")
+        if not vault.get("GEMINI_API_KEY"):
+            raise HTTPException(400, "Google Veo uses the story owner's own Gemini API key — add GEMINI_API_KEY in "
+                                     "Settings → Integrations, or switch this story's clips to Local Studio")
+        per = 3
+    elif engine == "cloud":
+        from services import cloud_video
+        vault = await _keys.load_for_owner(story.get("owner_id") or "")
+        if not cloud_video.resolve_key(vault)[0]:
+            raise HTTPException(400, "Cloud clips need a fal.ai key — add FAL_KEY in Settings → API keys, "
+                                     "or switch this story's clips to Local Studio")
+        per = 2
+    else:
+        ok, msg = studio_video.check()
+        if not ok:
+            raise HTTPException(503, f"Local Studio clips unavailable: {msg}")
+        per = studio_video.gpu_minutes_per_clip()
+    eta = len(plan) * per
+    return {"clips": len(plan), "engine": engine, "eta_minutes": eta, "background": eta >= 45}
 
 
 @router.post("/stories/create")
@@ -389,7 +441,7 @@ async def create_story(body: CreateBody, request: Request):
     if not body.source_text.strip():
         raise HTTPException(400, "paste a script or prompt first")
     target = max(30, min(240, int(body.length_seconds or 90)))
-    mode = body.mode if body.mode in ("slide", "clip", "storyboard") else "slide"
+    mode = catalog.mode(body.mode)
     key = f"vt-{body.video_type}"
     if skip_create:
         pass  # ch resolved from channel_key above
@@ -406,6 +458,12 @@ async def create_story(body: CreateBody, request: Request):
         await db.channels.insert_one(ch_doc.to_mongo())
         ch = await db.channels.find_one({"key": key})
     owner_id = await optional_user_id(request)
+    from services import render_opts
+    preset = ((await db.users.find_one({"user_id": owner_id}, {"render_preset": 1})) or {}).get("render_preset") if owner_id else {}
+    render = render_opts.sanitize({**(preset or {}), **render_opts.sanitize(body.render)})
+    if render.get("voice", "").startswith("clone:") and not await db.voices.find_one(
+            {"_id": render["voice"][6:], "owner_id": owner_id}):
+        render.pop("voice")
 
     # ── Segment an existing script with the local CPU LLM ─────────────────────
     if body.create_mode == "segment":
@@ -414,7 +472,7 @@ async def create_story(body: CreateBody, request: Request):
                       owner_id=owner_id,
                       title_hindi=supplied_title, title_english=supplied_title[:100],
                       source="Pasted script — LLM segmented", category=cfg["name"],
-                      target_seconds=target, mode=mode,
+                      target_seconds=target, mode=mode, **_clip_fields(body, mode), render=render,
                       source_text=body.source_text.strip()[:20000],
                       emotional_tone=cfg["tone"][:60], target_audience=cfg["audience"],
                       visual_style=cfg["style_prefix"][:120], estimated_length=f"{target}s",
@@ -443,7 +501,7 @@ async def create_story(body: CreateBody, request: Request):
                   owner_id=owner_id,
                   title_hindi=supplied_title, title_english=supplied_title[:100],
                   source="Pasted script / prompt", category=cfg["name"],
-                  target_seconds=target, mode=mode,
+                  target_seconds=target, mode=mode, **_clip_fields(body, mode), render=render,
                   source_text=body.source_text.strip()[:20000],
                   emotional_tone=cfg["tone"][:60], target_audience=cfg["audience"],
                   visual_style=cfg["style_prefix"][:120], estimated_length=f"{target}s",
@@ -510,6 +568,10 @@ async def patch_script(story_id: str, body: ScriptPatchBody, request: Request):
 class ConfigBody(BaseModel):
     mode: Optional[str] = None
     target_seconds: Optional[int] = None
+    clip_coverage: Optional[str] = None
+    clip_engine: Optional[str] = None
+    clip_scenes: Optional[List[int]] = None
+    clip_cloud_model: Optional[str] = None
 
 
 @router.put("/stories/{story_id}/config")
@@ -520,12 +582,26 @@ async def story_config(story_id: str, body: ConfigBody, request: Request):
     if s["status"] == "rendering":
         raise HTTPException(409, "pipeline busy")
     patch = {}
-    if body.mode in ("slide", "clip", "storyboard") and body.mode != s.get("mode"):
+    if body.mode in catalog.MODES and body.mode != s.get("mode"):
         # mode switch invalidates AI clips (slide mode ignores them, clip mode needs fresh ones)
         clips_dir = MEDIA_ROOT / "clips" / story_id
         if clips_dir.exists():
             shutil.rmtree(clips_dir, ignore_errors=True)
+        if "stock" in (body.mode, s.get("mode")):  # stock frames are stills of footage, not generated scenes
+            shutil.rmtree(MEDIA_ROOT / "frames" / story_id, ignore_errors=True)
+            patch["media.stock"] = {}
         patch["mode"] = body.mode
+    from services import cloud_video
+    for field, allowed in (("clip_coverage", catalog.CLIP_COVERAGES), ("clip_engine", catalog.CLIP_ENGINES),
+                           ("clip_cloud_model", tuple(cloud_video.MODELS))):
+        val = getattr(body, field)
+        if val in allowed and val != s.get(field):
+            patch[field] = val
+            if field in ("clip_engine", "clip_cloud_model"):  # clips from another engine/model must not be reused
+                shutil.rmtree(MEDIA_ROOT / "clips" / story_id, ignore_errors=True)
+    if body.clip_scenes is not None:
+        n = len((s.get("script") or {}).get("chunks") or [])
+        patch["clip_scenes"] = sorted({int(i) for i in body.clip_scenes if 0 <= int(i) < n})[:24]
     if body.target_seconds is not None:
         patch["target_seconds"] = max(30, min(240, int(body.target_seconds)))
     if patch:
@@ -567,6 +643,7 @@ async def update_character_sheet(story_id: str, body: CharacterSheetBody, reques
 class ReviewBody(BaseModel):
     action: str  # approve | reject | request_edits
     notes: str = ""
+    accept_qc: bool = False  # approve although character QC flagged scenes (the reviewer checked them by eye)
 
 
 @router.post("/stories/{story_id}/review")
@@ -577,12 +654,18 @@ async def review(story_id: str, body: ReviewBody, request: Request):
         raise HTTPException(400, "action must be approve|reject|request_edits")
     if body.action == "request_edits" and not body.notes.strip():
         raise HTTPException(400, "edit notes are required")
+    failed = sorted(int(k) + 1 for k, v in ((s.get("media") or {}).get("frame_qc") or {}).items()
+                    if isinstance(v, dict) and not v.get("ok", True))
+    if body.action == "approve" and failed and not body.accept_qc:
+        raise HTTPException(409, f"Character QC still flags scene {', '.join(map(str, failed))}. Regenerate those scene "
+                                 "images, or confirm you checked them and approve anyway.")
     stage = {"approve": "Ready for upload", "reject": "Rejected",
              "request_edits": "Edit request queued"}[body.action]
     await db.stories.update_one(
         {"_id": story_id},
         {"$set": {"status": mapping[body.action], "review_notes": body.notes,
-                  "stage": stage, "updated_at": utcnow()}})
+                  "stage": stage, "updated_at": utcnow(),
+                  **({"qc_override": {"scenes": failed, "at": utcnow()}} if body.action == "approve" and failed else {})}})
     job_id = None
     if body.action == "request_edits":
         job_id = await enqueue("edit_request", story_id, "Apply requested story edits",
@@ -715,6 +798,10 @@ async def batch_produce(body: BatchBody, request: Request):
             continue
         if s["status"] in ("rendering",) or await _active_render(sid):
             continue
+        try:
+            await _clip_readiness(s)
+        except HTTPException:
+            continue  # clip engine not ready for this story; produce it individually to see why
         try:
             res = await _reserve(s)
         except HTTPException as e:
@@ -1148,7 +1235,14 @@ async def stitch_create(body: StitchBody, request: Request):
 # ---------- voice preview ----------
 PREVIEW_LINES = {"hi": "नमस्कार! यह आवाज़ आपकी हर कहानी को जीवंत कर देगी।",
                  "bn": "নমস্কার! এই কণ্ঠই আপনার গল্পকে প্রাণ দেবে।",
-                 "en": "Hi! This is exactly how your stories will sound."}
+                 "en": "Hi! This is exactly how your stories will sound.",
+                 "ta": "வணக்கம்! இந்தக் குரல் உங்கள் ஒவ்வொரு கதைக்கும் உயிர் கொடுக்கும்.",
+                 "te": "నమస్కారం! ఈ గొంతు మీ ప్రతి కథకు ప్రాణం పోస్తుంది.",
+                 "mr": "नमस्कार! हा आवाज तुमच्या प्रत्येक गोष्टीला जिवंत करेल.",
+                 "gu": "નમસ્તે! આ અવાજ તમારી દરેક વાર્તાને જીવંત બનાવશે.",
+                 "kn": "ನಮಸ್ಕಾರ! ಈ ಧ್ವನಿ ನಿಮ್ಮ ಪ್ರತಿಯೊಂದು ಕಥೆಗೆ ಜೀವ ತುಂಬುತ್ತದೆ.",
+                 "ml": "നമസ്കാരം! ഈ ശബ്ദം നിങ്ങളുടെ ഓരോ കഥയ്ക്കും ജീവൻ നൽകും.",
+                 "ur": "السلام علیکم! یہ آواز آپ کی ہر کہانی میں جان ڈال دے گی۔"}
 
 
 class VoicePreviewBody(BaseModel):
@@ -1158,11 +1252,17 @@ class VoicePreviewBody(BaseModel):
 
 
 @router.post("/tts/preview")
-async def tts_preview(body: VoicePreviewBody):
+async def tts_preview(body: VoicePreviewBody, request: Request):
     """Short expressive sample of a voice so it can be auditioned before rendering (cached)."""
     import hashlib
 
     from services import media
+
+    if (body.voice or "").startswith("clone:"):
+        user = await _current_user(request)
+        if not await db.voices.find_one({"_id": body.voice[6:], **({} if user.get("is_admin") else
+                                                                  {"owner_id": user.get("user_id") or "-"})}):
+            raise HTTPException(404, "voice not found")
 
     lang = (body.language or "hi").split("-")[0]
     text = PREVIEW_LINES.get(lang, PREVIEW_LINES["en"])

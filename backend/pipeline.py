@@ -1,11 +1,13 @@
 import asyncio
+import hashlib
 import json
 import os
 from pathlib import Path
 
 from db import db
 from models import utcnow
-from services import agents, media
+from services import agents, captions, media, render_opts
+from services.catalog import CLIP_ENGINES
 from services.ocr import MEDIA_ROOT
 
 
@@ -141,12 +143,105 @@ async def _storyboard_poster(story_id, chunks, style, anchor, char_path, channel
     return slides
 
 
-async def _render_segment(ctx, i, chunk, audio_urls, frame_urls, sem, setp, job_id):
-    from job_queue import is_cancelled, JobCancelled
+def _voice_kwargs(ctx, chunk) -> dict:
+    channel, opts = ctx["channel"], ctx["opts"]
+    return dict(voice=opts["voice_spec"], speed=channel.get("voice_speed", 1.0), lang_hint=opts["lang"],
+                direction=f"{chunk.get('emotion') or 'storytelling'} emotion, {chunk.get('pace') or 'medium'} pace",
+                expressive=channel.get("expressive_voice", True))
+
+
+async def _synthesize(ctx, chunk, aud: Path) -> float:
+    kw = _voice_kwargs(ctx, chunk)
+    return await media.synthesize_voice(chunk.get("voiceover", ""), kw.pop("voice"), kw.pop("speed"), aud, **kw)
+
+
+async def _caption(ctx, i, text, aud, dur, offset=0.0):
+    W, H = media.canvas()
+    return await asyncio.to_thread(captions.build, text, aud, dur, MEDIA_ROOT / "tmp" / f"{ctx['story_id']}-cap-{i:02d}",
+                                   ctx["opts"]["captions"], W, H, offset)
+
+
+def _fx_mood(ctx, chunk) -> str:
+    if ctx["opts"].get("fx") == "none":
+        return "none"
+    return chunk.get("music_mood") or ctx["channel"].get("music_mood") or "devotional"
+
+
+async def _stock_visual(ctx, i, chunk, frame: Path, dur: float):
+    """Stock mode: pick (or reuse) a stock clip for scene i and keep a still of it as the scene frame. Returns the pick
+    ({} when nothing matched; the scene then falls back to a stock photo / generated still)."""
+    from services import stock
+
+    picks = ctx["stock_picks"]
+    prev = picks.get(str(i)) or {}
+    W, H = media.canvas()
+    if prev.get("path") and Path(prev["path"]).exists() and frame.exists() and \
+            prev.get("orient", "portrait") == stock._orientation(W, H):
+        return prev
+    queries = (ctx.get("stock_queries") or {}).get(i) or []
+    pick = await stock.fetch_clip(queries, W, H, dur, ctx["stock_used"])
+    if pick:
+        frame.parent.mkdir(parents=True, exist_ok=True)
+        await media.run_ffmpeg("ffmpeg", "-y", "-ss", f"{min(1.0, max(0.0, pick['duration'] / 3)):.2f}", "-i", pick["path"],
+                               "-frames:v", "1", str(frame))
+        picks[str(i)] = pick
+    return pick
+
+
+async def _render_still(ctx, i, chunk, frame, aud, cap, clip, dur, hook_card=None, silence_pad=0.0, rate_mult=1.0):
+    """Segment clip for a scene that is not an AI clip: stock footage, parallax living still, or Ken Burns."""
+    from services import motion
+
+    opts = ctx["opts"]
+    vv = float(ctx["channel"].get("voice_volume") or 1.0)
+    pick = (ctx.get("stock_picks") or {}).get(str(i)) if ctx["mode"] == "stock" else None
+    if pick and Path(pick.get("path", "")).exists():
+        await media.compose_ai_clip(Path(pick["path"]), aud, cap, clip, dur, hook_card=hook_card, voice_volume=vv,
+                                    fit="loop", caption_pos=opts["caption_pos"], silence_pad=silence_pad)
+        return "stock"
+    if opts["motion"] == "parallax":
+        W, H = media.canvas()
+        raw = MEDIA_ROOT / "tmp" / f"{ctx['story_id']}-px-{i:02d}.mp4"
+        try:
+            plate = await asyncio.to_thread(media.plate_for, frame)
+            await motion.parallax_clip(plate, raw, dur + 0.1, W, H, camera=chunk.get("camera") or "zoom_in",
+                                       fx=_fx_mood(ctx, chunk), seed=i)
+            await media.compose_ai_clip(raw, aud, cap, clip, dur, hook_card=hook_card, voice_volume=vv, fit="hold",
+                                        caption_pos=opts["caption_pos"], silence_pad=silence_pad)
+            return "parallax"
+        except Exception as e:
+            print(f"[pipeline] scene {i + 1} parallax failed, Ken Burns instead: {str(e)[:200]}", flush=True)
+        finally:
+            raw.unlink(missing_ok=True)
+    await media.make_segment_clip(frame, aud, cap, clip, chunk.get("camera", "zoom_in"), dur, rate_mult=rate_mult,
+                                  hook_card=hook_card, silence_pad=silence_pad, voice_volume=vv,
+                                  caption_pos=opts["caption_pos"])
+    return "kenburns"
+
+
+async def _ai_frame(ctx, i, chunk, frame):
     from services import router
 
     aid = ctx["story_id"]
-    channel = ctx["channel"]
+    res = await router.image(
+        f"STRICT CONTINUITY LOCK — copy every visible recurring character from the attached reference image and this bible exactly: {ctx['anchor']} "
+        f"ART DIRECTION LOCK: {ctx['style']}. "
+        f"SCENE FOR THIS SEGMENT: {chunk.get('video_prompt', chunk.get('visual', ''))}. "
+        "Vertical 9:16 composition, cohesive Indian miniature-painting treatment where specified, delicate linework, rich pigment, gold-leaf accents, "
+        "natural anatomy and hands, expressive faces, layered depth, cinematic lighting, highly detailed, no text, no watermark. "
+        "Do not redesign faces, clothing, palette, architecture, or illustration medium.",
+        frame, ref_image=ctx["char_path"], session=f"frame-{aid}-{i}",
+        query_hint=chunk.get("video_prompt") or chunk.get("visual") or "",
+        require_reference=bool(ctx["char_path"]), quality_required=True, segment_index=i)
+    if res.get("provider") not in ("procedural",):
+        await _save_cost(aid, "image", media.IMAGE_PRICE)
+    return res
+
+
+async def _render_segment(ctx, i, chunk, audio_urls, frame_urls, sem, setp, job_id):
+    from job_queue import is_cancelled, JobCancelled
+
+    aid = ctx["story_id"]
     chunks = ctx["chunks"]
     async with sem:
         if job_id and is_cancelled(job_id):
@@ -164,12 +259,7 @@ async def _render_segment(ctx, i, chunk, audio_urls, frame_urls, sem, setp, job_
         async def _voice():
             if aud.exists():
                 return media.ffprobe_duration(aud)
-            d = await media.synthesize_voice(
-                chunk.get("voiceover", ""), channel.get("voice", ""),
-                channel.get("voice_speed", 1.0), aud, lang_hint=channel.get("language", "hi"),
-                direction=f"{chunk.get('emotion') or 'storytelling'} emotion, "
-                          f"{chunk.get('pace') or 'medium'} pace",
-                expressive=channel.get("expressive_voice", True))
+            d = await _synthesize(ctx, chunk, aud)
             await _save_cost(aid, "tts", media.tts_cost(chunk.get("voiceover", "")))
             budget = ctx.get("seg_budget", 0.0)
             if budget:  # gently speed narration so the video hits its target length
@@ -177,27 +267,21 @@ async def _render_segment(ctx, i, chunk, audio_urls, frame_urls, sem, setp, job_
             return d
 
         async def _image():
-            if frame.exists():
+            if frame.exists() or ctx["mode"] == "stock":  # stock scenes are picked once the narration length is known
                 return None
-            res = await router.image(
-                f"STRICT CONTINUITY LOCK — copy every visible recurring character from the attached reference image and this bible exactly: {ctx['anchor']} "
-                f"ART DIRECTION LOCK: {ctx['style']}. "
-                f"SCENE FOR THIS SEGMENT: {chunk.get('video_prompt', chunk.get('visual', ''))}. "
-                "Vertical 9:16 composition, cohesive Indian miniature-painting treatment where specified, delicate linework, rich pigment, gold-leaf accents, "
-                "natural anatomy and hands, expressive faces, layered depth, cinematic lighting, highly detailed, no text, no watermark. "
-                "Do not redesign faces, clothing, palette, architecture, or illustration medium.",
-                frame, ref_image=ctx["char_path"], session=f"frame-{aid}-{i}",
-                query_hint=chunk.get("video_prompt") or chunk.get("visual") or "",
-                require_reference=True, quality_required=True, segment_index=i)
-            if res.get("provider") not in ("procedural",):
-                await _save_cost(aid, "image", media.IMAGE_PRICE)
-            return res
+            return await _ai_frame(ctx, i, chunk, frame)
 
         adur, _img_res = await asyncio.gather(_voice(), _image())
         dur = max(6.0, min(16.0, adur + 0.6))
+        if ctx["mode"] == "stock" and not await _stock_visual(ctx, i, chunk, frame, dur) and not frame.exists():
+            from services import pexels
+            if not await pexels.fetch_photo(chunk.get("video_prompt") or chunk.get("visual") or "", frame):
+                await _ai_frame(ctx, i, chunk, frame)
 
-        cap = MEDIA_ROOT / "tmp" / f"{aid}-{i:02d}.png"
-        await asyncio.to_thread(media.render_caption, chunk.get("voiceover", ""), cap)
+        if ctx["mode"] != "stock":
+            async def _qc_note(_p, text):
+                await set_story_async(aid, stage=text)
+            ctx["frame_qc"][str(i)] = await frame_gate(ctx, i, chunk, frame, setp=_qc_note)
         clip = MEDIA_ROOT / "clips" / aid / f"{i:02d}.mp4"
         if clip.exists():
             audio_urls.append((i, f"/api/media/audio/{aid}/{i:02d}.mp3"))
@@ -207,34 +291,28 @@ async def _render_segment(ctx, i, chunk, audio_urls, frame_urls, sem, setp, job_
         silence_pad = 0.0
         if ctx["editor"].get("silence_before_index") == i:
             silence_pad = 0.6
+        cap = await _caption(ctx, i, chunk.get("voiceover", ""), aud, dur + silence_pad, offset=silence_pad)
         rate_mult = {"climax": 1.7, "action": 1.4, "twist": 1.2, "hook": 1.15}.get(chunk.get("beat"), 1.0)
-        vid_res = {"provider": "kenburns"}
-        if ctx["mode"] == "clip":
-            vid_res = await router.video(
-                f"STRICT CONTINUITY LOCK: {ctx['anchor']} ART DIRECTION: {ctx['style']}. "
-                f"SCENE: {chunk.get('video_prompt', chunk.get('visual', ''))}. "
-                "Keep identical faces, hair, clothing, accessories, body proportions, palette, linework, lighting language and recurring locations.",
-                frame, MEDIA_ROOT / "tmp" / f"{aid}-raw-{i:02d}.mp4", dur + silence_pad,
-                preserve_reference=True, segment_index=i)
         hook_card = None
         if i == 0:
             hook_card = await asyncio.to_thread(
                 media.render_hook_card, chunks[0].get("voiceover", ""),
                 MEDIA_ROOT / "tmp" / f"{aid}-hook.png")
-        _voice_volume = float(channel.get("voice_volume") or 1.0)
-        if vid_res.get("provider") == "kenburns":
-            await media.make_segment_clip(frame, aud, cap, clip, chunk.get("camera", "zoom_in"),
-                                          dur + silence_pad, rate_mult=rate_mult,
-                                          hook_card=hook_card, silence_pad=silence_pad,
-                                          voice_volume=_voice_volume)
-        else:
-            await media.compose_ai_clip(MEDIA_ROOT / "tmp" / f"{aid}-raw-{i:02d}.mp4",
-                                        aud, cap, clip, dur + silence_pad,
-                                        hook_card=hook_card, voice_volume=_voice_volume)
-            await _save_cost(aid, "video", round(0.05 * dur, 3))
+        _voice_volume = float(ctx["channel"].get("voice_volume") or 1.0)
         audio_urls.append((i, f"/api/media/audio/{aid}/{i:02d}.mp3"))
         frame_urls.append((i, f"/api/media/frames/{aid}/{i:02d}.png"))
-        await setp(8 + int((i + 1) / len(chunks) * 50), f"Segments {i + 1}/{len(chunks)}")
+        span = ctx.get("seg_span", 50)
+        if i in ctx.get("clip_plan", ()):
+            # Animated after every still exists (_render_clips), so FLUX and Wan never compete for the GPU.
+            ctx["deferred"].append(dict(index=i, chunk=chunk, frame=frame, aud=aud, cap=cap, clip=clip,
+                                        dur=dur + silence_pad, hook_card=hook_card, silence_pad=silence_pad,
+                                        voice_volume=_voice_volume, rate_mult=rate_mult))
+            await setp(8 + int((i + 1) / len(chunks) * span), f"Segments {i + 1}/{len(chunks)} (clip queued)")
+            return
+        how = await _render_still(ctx, i, chunk, frame, aud, cap, clip, dur + silence_pad, hook_card=hook_card,
+                                  silence_pad=silence_pad, rate_mult=rate_mult)
+        await setp(8 + int((i + 1) / len(chunks) * span), f"Segments {i + 1}/{len(chunks)}"
+                   + ("" if how == "kenburns" else f" ({how})"))
 
 
 def _segment_concurrency() -> int:
@@ -257,6 +335,337 @@ async def _render_all_segments(ctx, setp, job_id):
     return audio_urls, frame_urls
 
 
+# ---------- clip mode ----------
+CLIP_BEAT_RANK = {"hook": 0, "climax": 1, "twist": 2, "action": 3}
+CAMERA_MOTION = {"zoom_in": "a steady cinematic push-in", "zoom_out": "a steady pull-back", "pan_left": "a smooth pan to the left",
+                 "pan_right": "a smooth pan to the right", "static": "a locked-off camera"}
+MAX_CLIP_TAKES = 2  # studio rule: bounded takes per scene, then fall back
+
+
+def clip_plan(story: dict, chunks: list) -> list:
+    """Scene indices to animate. full = every scene; mix = hook + key beats + ending (MIX_MAX_CLIPS, default 4)."""
+    if (story.get("mode") or "slide") != "clip" or not chunks:
+        return []
+    n = len(chunks)
+    chosen = [i for i in (story.get("clip_scenes") or []) if isinstance(i, int) and 0 <= i < n]
+    if chosen:  # the owner picked exactly which scenes to animate
+        return sorted(set(chosen))
+    if (story.get("clip_coverage") or "mix") == "full":
+        return list(range(n))
+    cap = max(1, int(os.environ.get("MIX_MAX_CLIPS", "4")))
+    beat = lambda i: (chunks[i].get("beat") or "").lower()
+    key_beats = sorted((i for i in range(1, n - 1) if beat(i) in CLIP_BEAT_RANK), key=lambda i: (CLIP_BEAT_RANK[beat(i)], i))
+    picks = [0] + ([n - 1] if n > 1 else []) + key_beats   # hook and ending always, then climax > twist > action
+    return sorted(set(picks[:cap]))
+
+
+async def pending_clip_scenes(story: dict) -> list:
+    """Planned clip scenes that a render would actually animate (no cached segment clip, or settings changed)."""
+    chunks = ((story.get("script") or {}).get("chunks") or [])[:24]
+    plan = clip_plan(story, chunks)
+    if not plan:
+        return []
+    try:
+        channel = await _load_channel(story)
+    except Exception:
+        channel = {}
+    opts = render_opts.resolve(story, channel)
+    prev = story.get("render_state") or {}
+    stale = any(prev.get(k) and prev[k] != render_opts.signature(opts, *keys)
+                for k, keys in (("clip", render_opts.CLIP_KEYS), ("voice", render_opts.VOICE_KEYS)))
+    clips = MEDIA_ROOT / "clips" / story["_id"]
+    reused = set((story.get("media") or {}).get("reuse_raw") or [])
+    return [i for i in plan if i not in reused and (stale or not (clips / f"{i:02d}.mp4").exists())]
+
+
+def clip_engine(story: dict) -> str:
+    return story.get("clip_engine") if story.get("clip_engine") in CLIP_ENGINES else "studio"
+
+
+# Cameras that never reveal off-frame space. Pans let Wan2.2-A14B invent people/props at the revealed edge
+# (A/B 2026-10-19, scene "Kartikeya mounts the peacock": a new woman holding a rat walked in on pan_left).
+NO_REVEAL_CAMERA = {"pan_left": "zoom_in", "pan_right": "zoom_in", "zoom_out": "static"}
+
+
+def motion_prompt(chunk: dict, style: str, no_reveal: bool = False) -> str:
+    """MOTION-only prompt: the approved still is frame 0, so characters are never re-described (that causes drift)."""
+    action = str(chunk.get("video_prompt") or chunk.get("visual") or "").strip()[:600]
+    camera = chunk.get("camera") or ""
+    if no_reveal:
+        camera = NO_REVEAL_CAMERA.get(camera, camera)
+    cam = CAMERA_MOTION.get(camera, "a slow, gentle camera drift")
+    if no_reveal:
+        cam += " that keeps the whole original frame in view; nothing enters from outside the frame"
+    return (f"Animate this exact scene: {action}. Clearly visible, natural movement at real-life speed - breathing, blinking, expressive gestures, "
+            f"hair and cloth stirring, ambient light and particles - with {cam}. Keep every character's face, body, costume "
+            f"and colours exactly as in the first frame; keep the setting, lighting and {style[:160]} art style unchanged. "
+            "No new characters, no morphing, no text, no watermark.")
+
+
+async def grounded_motion_prompt(chunk: dict, frame: Path, style: str, no_reveal: bool = False) -> str:
+    """Motion prompt written by the local vision model FROM THE APPROVED FRAME (services/vision_qc.motion): only what
+    the still contains, one clear fluid main action. Scene text often names off-frame characters and stronger clip
+    models obey it (A/B 2026-10-19: the 14B invented "Ganesha with his mouse" in a Kartikeya-only frame).
+    Cached beside the frame; falls back to the text-only prompt when the vision model is unavailable."""
+    from services import vision_qc
+
+    base = motion_prompt(chunk, style, no_reveal=no_reveal)
+    scene = str(chunk.get("video_prompt") or chunk.get("visual") or "").strip()[:800]
+    cache = Path(f"{frame}.motion.json")
+    key = hashlib.sha1(f"{vision_qc.VERSION}|{scene}|{frame.stat().st_mtime if frame.exists() else 0}".encode()).hexdigest()
+    motion = ""
+    try:
+        cached = json.loads(cache.read_text())
+        if cached.get("key") == key:
+            motion = cached.get("motion", "")
+    except (OSError, ValueError):
+        pass
+    if not motion and vision_qc.enabled() and frame.exists():
+        try:
+            out = await vision_qc.motion(scene, frame)
+            motion = str(out.get("motion") or "").strip()[:600]
+            if motion:
+                cache.write_text(json.dumps({"key": key, "motion": motion, "visible": out.get("visible", [])}, ensure_ascii=False))
+        except Exception as e:
+            print(f"[pipeline] vision motion prompt unavailable ({str(e)[:140]}); using the scene text", flush=True)
+    if not motion:
+        return base
+    # same camera / identity / style locks as the text prompt, with the action replaced by what is actually visible
+    return base.replace(base[base.index("Animate this exact scene: "):base.index(". Clearly visible, natural movement")],
+                        f"Animate this exact scene: {motion.rstrip('.')}", 1)
+
+
+# ---------- character-consistency gate for scene stills ----------
+FRAME_QC_RETRIES = int(os.environ.get("FRAME_QC_RETRIES", "3"))
+# "generic": the studio's standard regeneration text, which it handles deterministically (a fresh composition, no LLM).
+# "specific": our correction text, which the studio turns into an edit through its CPU director LLM — that step timed
+# out (240 s) on every attempt while other projects loaded the shared CPU (2026-10-19/20), so it is opt-in.
+QC_REGEN_MODE = os.environ.get("STUDIO_QC_REGEN_MODE", "generic").strip().lower()
+
+
+def _qc_feedback(story: dict, issues: list) -> str:
+    from services import vision_qc
+    heads = {}
+    for c in story.get("characters") or []:
+        heads.setdefault(vision_qc.character_head(c), []).append(c.get("name") or c.get("id"))
+    rule = "; ".join(f"{', '.join(n)}: {'HUMAN face and head (no trunk, no animal features)' if k == 'human' else f'{k} head'}"
+                     for k, n in heads.items())
+    return ("Regenerate this scene from scratch. The previous image had a character-identity error: " + " | ".join(issues)
+            + f". Heads must follow the character bible exactly: {rule}. Every character appears at most once and keeps "
+              "its own face, skin tone, costume and attributes; never give one character another character's features.")
+
+
+async def _regenerate_frame(ctx, i, chunk, frame: Path, feedback: str, attempt: int):
+    """Fresh image for scene i through the image engine's regenerate path (studio: a new revision with feedback)."""
+    from services.generation import generation_context
+
+    gen_ctx = generation_context.get()
+    saved = {k: gen_ctx.get(k) for k in ("regenerate", "feedback", "job_id")}
+    request = f"{saved['job_id'] or 'adhoc-' + ctx['story_id']}:qc{attempt}"
+    if QC_REGEN_MODE == "specific":
+        # distinct text per attempt: the studio caches director decisions by their exact input, and a failed attempt
+        # stays cached as RUNNING, which would block an identical retry
+        gen_ctx["feedback"] = f"{feedback} (QC regeneration attempt {attempt}, request {request})"
+    else:
+        gen_ctx["feedback"] = ""  # empty -> studio_local sends its standard text -> deterministic fresh composition
+    gen_ctx["regenerate"] = i
+    gen_ctx["job_id"] = request  # one studio revision per attempt
+    fresh = frame.with_name(f"{frame.stem}.regen{frame.suffix}")
+    from services import vision_qc
+    await vision_qc.release_gpu()  # the studio's director step refuses to run while any Ollama model is in VRAM
+    try:
+        # never delete the current image before a replacement exists: a failed regeneration keeps the old one
+        await _ai_frame(ctx, i, {**chunk, "video_prompt": f"{chunk.get('video_prompt') or chunk.get('visual') or ''} "
+                                                         f"{feedback}"[:2500]}, fresh)
+        if not fresh.exists() or fresh.stat().st_size < 1000:
+            raise RuntimeError("image engine returned no image")
+        fresh.replace(frame)
+    finally:
+        fresh.unlink(missing_ok=True)
+        for k, v in saved.items():
+            if v is None:
+                gen_ctx.pop(k, None)
+            else:
+                gen_ctx[k] = v
+
+
+async def frame_gate(ctx, i, chunk, frame: Path, setp=None) -> dict:
+    """Check scene i's still against the character bible; regenerate it from scratch (bounded) until it passes.
+    Returns {"ok", "issues", "advisory", "attempts"}; the story cannot be approved while any scene fails."""
+    from services import vision_qc
+
+    if not vision_qc.enabled() or ctx["mode"] == "stock" or not frame.exists():
+        return {"ok": True, "skipped": True}
+    story = ctx["story"]
+    attempts = 0
+    while True:
+        try:
+            qc = await vision_qc.frame_check(story, chunk, frame)
+        except Exception as e:
+            print(f"[pipeline] frame QC unavailable for scene {i + 1}: {str(e)[:160]}", flush=True)
+            return {"ok": True, "skipped": True, "error": str(e)[:200]}
+        if qc["ok"] or attempts >= FRAME_QC_RETRIES:
+            break
+        attempts += 1
+        print(f"[pipeline] scene {i + 1} failed character QC ({'; '.join(qc['issues'])[:200]}) — regenerating "
+              f"({attempts}/{FRAME_QC_RETRIES})", flush=True)
+        if setp:
+            await setp(None, f"Scene {i + 1}: character QC failed — regenerating the image ({attempts}/{FRAME_QC_RETRIES})")
+        try:
+            await _regenerate_frame(ctx, i, chunk, frame, _qc_feedback(story, qc["issues"]), attempts)
+        except Exception as e:
+            print(f"[pipeline] scene {i + 1} regeneration {attempts} failed: {str(e)[:240]}", flush=True)
+            if attempts >= FRAME_QC_RETRIES:
+                qc = {**qc, "issues": qc["issues"] + [f"regeneration failed: {str(e)[:160]}"]}
+                break
+            continue  # try another fresh composition
+        (MEDIA_ROOT / "clips" / ctx["story_id"] / f"{i:02d}.mp4").unlink(missing_ok=True)
+    return {"ok": qc["ok"], "issues": qc["issues"], "advisory": qc.get("advisory", []), "attempts": attempts}
+
+
+async def _clip_identity_check(story: dict, still: Path, raw: Path, i: int) -> dict:
+    """Mid and last frames of a generated clip vs its approved still (services/vision_qc.clip_check)."""
+    from services import vision_qc
+    if not vision_qc.enabled():
+        return {"ok": True, "skipped": True}
+    dur = media.ffprobe_duration(raw) or 5.0
+    shots = []
+    for name, t in (("mid", dur * 0.5), ("last", max(0.0, dur - 0.2))):
+        p = MEDIA_ROOT / "tmp" / f"{story['_id']}-idqc-{i:02d}-{name}.jpg"
+        await media.run_ffmpeg("ffmpeg", "-y", "-ss", f"{t:.2f}", "-i", str(raw), "-frames:v", "1", str(p))
+        shots.append(p)
+    try:
+        return await vision_qc.clip_check(story, still, shots)
+    except Exception as e:
+        print(f"[pipeline] clip character QC unavailable for scene {i + 1}: {str(e)[:160]}", flush=True)
+        return {"ok": True, "skipped": True, "error": str(e)[:200]}
+
+
+async def _record_clip(story_id: str, entry: dict):
+    await db.stories.update_one({"_id": story_id}, {"$set": {f"media.clip_report.{entry['index']}": entry}})
+
+
+async def animate_segment(story: dict, seg: dict, style: str, job_id: str = "", note=None, ctx: dict = None) -> dict:
+    """Animate one approved frame with the story's clip engine (bounded takes + QC), Ken Burns on failure."""
+    from job_queue import JobCancelled
+    from services import router, studio_video
+
+    aid, i, chunk = story["_id"], seg["index"], seg["chunk"]
+    engine = clip_engine(story)
+    raw = MEDIA_ROOT / "tmp" / f"{aid}-raw-{i:02d}.mp4"
+    entry = {"index": i, "engine": engine, "takes": 0, "status": "fallback", "qc": {}, "reason": "", "job_id": job_id}
+    errors = []
+    if i in ((story.get("media") or {}).get("reuse_raw") or []) and raw.exists():
+        # language version: the source story's approved animation, re-voiced and re-captioned
+        await media.compose_ai_clip(raw, seg["aud"], seg["cap"], seg["clip"], seg["dur"],
+                                    hook_card=seg.get("hook_card"), voice_volume=seg["voice_volume"], fit="hold",
+                                    caption_pos=(ctx or {}).get("opts", {}).get("caption_pos", "bottom"),
+                                    silence_pad=seg.get("silence_pad", 0.0))
+        entry.update(status="animated", engine="reused", takes=0)
+        await _record_clip(aid, entry)
+        return entry
+    if note:
+        await note(f"Scene {i + 1}: reading the approved frame to plan its motion")
+    prompt = await grounded_motion_prompt(chunk, seg["frame"], style,
+                                          no_reveal=engine == "studio" and studio_video.clip_model() == "wan22_a14b")
+    for take in range(1, MAX_CLIP_TAKES + 1):
+        entry["takes"] = take
+        try:
+            if engine == "studio":
+                seed = int(hashlib.sha256(f"{aid}:{i}:{take}".encode()).hexdigest()[:8], 16)
+                res = await studio_video.generate_clip(aid, i, seg["frame"], prompt, raw, take=take, seed=seed,
+                                                       note=note, job_id=job_id)
+                qc = res.get("qc") or {}
+            elif engine == "cloud":
+                from job_queue import is_cancelled
+                from services import cloud_video, keys
+                key, source = cloud_video.resolve_key({"FAL_KEY": keys.get("FAL_KEY")})
+                if not key:
+                    raise RuntimeError("cloud clips need a FAL_KEY (Settings → API keys) — platform key not available")
+
+                async def cloud_note(text, _i=i):
+                    if note:
+                        await note(f"Scene {_i + 1}: {text}")
+                seed = int(hashlib.sha256(f"{aid}:{i}:{take}".encode()).hexdigest()[:8], 16)
+                res = await cloud_video.generate(story.get("clip_cloud_model") or "", seg["frame"], prompt, seg["dur"], raw,
+                                                 key, seed=seed, note=cloud_note,
+                                                 cancelled=(lambda: bool(job_id) and is_cancelled(job_id)))
+                entry.update(model=res["model"], key_source=source)
+                await _save_cost(aid, "video", res["usd"])
+                qc = await studio_video.qc_clip(raw, seg["frame"])
+            else:
+                if note:
+                    await note(f"Scene {i + 1}: Google Veo is animating the approved frame")
+                data = await router._veo_video(prompt, seg["dur"], seg["frame"])
+                raw.parent.mkdir(parents=True, exist_ok=True)
+                raw.write_bytes(data)
+                qc = await studio_video.qc_clip(raw, seg["frame"])
+            entry["qc"] = qc
+            if qc.get("hard_fail"):
+                errors.append(f"take {take}: QC " + "; ".join(qc["hard_fail"]))
+                continue
+            ident = await _clip_identity_check(story, seg["frame"], raw, i)
+            entry["identity"] = ident
+            if not ident.get("ok", True):
+                errors.append(f"take {take}: character QC " + "; ".join(ident["issues"]))
+                continue
+            await media.compose_ai_clip(raw, seg["aud"], seg["cap"], seg["clip"], seg["dur"],
+                                        hook_card=seg.get("hook_card"), voice_volume=seg["voice_volume"], fit="hold",
+                                        caption_pos=(ctx or {}).get("opts", {}).get("caption_pos", "bottom"),
+                                        silence_pad=seg.get("silence_pad", 0.0))
+            entry.update(status="animated", reason="")
+            if engine == "gemini_veo":
+                await _save_cost(aid, "video", round(0.05 * seg["dur"], 3))
+            break
+        except JobCancelled:
+            raise
+        except Exception as e:
+            errors.append(f"take {take}: {str(e)[:220]}")
+            if getattr(e, "code", "") in ("NOT_CONFIGURED", "STUDIO_REFUSED_ENV_PROBE") or engine == "gemini_veo" and "key" in str(e).lower():
+                break  # configuration problems do not improve on retry
+            if engine == "cloud" and ("submit failed 4" in str(e) or "FAL_KEY" in str(e)):
+                break  # key / balance / validation errors: a second paid attempt would fail the same way
+    if entry["status"] != "animated":
+        entry["reason"] = " | ".join(errors)[:600] or "no clip produced"
+        ident = entry.get("identity") or {}
+        if ctx is not None and errors and all("character QC" in e for e in errors) and ident.get("issues"):
+            # every take broke the character bible although the still passed: the still itself is suspect, so the
+            # scene fails QC (the fallback would show the same still)
+            prev = ctx.setdefault("frame_qc", {}).get(str(i)) or {}
+            ctx["frame_qc"][str(i)] = {**prev, "ok": False, "clip_issues": ident["issues"][:3],
+                                       "issues": (prev.get("issues") or []) + [f"animated frames: {ident['issues'][0]}"]}
+        print(f"[pipeline] scene {i + 1} clip fell back to a still: {entry['reason']}", flush=True)
+        if ctx:
+            entry["fallback"] = await _render_still(ctx, i, chunk, seg["frame"], seg["aud"], seg["cap"], seg["clip"],
+                                                    seg["dur"], hook_card=seg.get("hook_card"),
+                                                    silence_pad=seg.get("silence_pad", 0.0),
+                                                    rate_mult=seg.get("rate_mult", 1.0))
+        else:
+            await media.make_segment_clip(seg["frame"], seg["aud"], seg["cap"], seg["clip"], chunk.get("camera", "zoom_in"),
+                                          seg["dur"], rate_mult=seg.get("rate_mult", 1.0), hook_card=seg.get("hook_card"),
+                                          silence_pad=seg.get("silence_pad", 0.0), voice_volume=seg["voice_volume"])
+    await _record_clip(aid, entry)
+    return entry
+
+
+async def _render_clips(ctx, setp, job_id):
+    """Second pass in clip mode: animate the planned scenes one by one (single studio GPU)."""
+    pending = sorted(ctx.get("deferred", []), key=lambda d: d["index"])
+    if not pending:
+        return
+    aid = ctx["story_id"]
+    n = len(pending)
+    for k, seg in enumerate(pending):
+        pct = 30 + int(k / n * 30)
+
+        async def note(text, _pct=pct):
+            await setp(_pct, text)
+            await set_story_async(aid, stage=f"Clips {k + 1}/{n} · {text}")
+
+        await animate_segment(ctx["story"], seg, ctx["style"], job_id=job_id, note=note, ctx=ctx)
+    await setp(60, f"{n} scene clip(s) done")
+
+
 async def _assemble_video(ctx, setp):
     """Concat segments → mix music + ambience → append end card. Returns (main, mixed, final)."""
     aid = ctx["story_id"]
@@ -268,19 +677,9 @@ async def _assemble_video(ctx, setp):
     clips = sorted((MEDIA_ROOT / "clips" / aid).glob("*.mp4"))
     main = MEDIA_ROOT / "final" / f"{aid}_main.mp4"
     await media.concat_clips(clips, main)
-    total = media.ffprobe_duration(main)
 
-    mood = (story["script"].get("chunks", [{}])[0].get("music_mood")
-            or channel.get("music_mood") or "devotional")
-    music = MEDIA_ROOT / "music" / f"{mood}.wav"
-    if not music.exists():
-        await asyncio.to_thread(media.synth_music, mood, music)
-    ambience = MEDIA_ROOT / "music" / f"{mood}_amb.wav"
-    if not ambience.exists():
-        await asyncio.to_thread(media.synth_ambience, mood, ambience)
     mixed = MEDIA_ROOT / "final" / f"{aid}_mix.mp4"
-    await media.mix_music(main, music, mixed, total, channel.get("music_volume", 0.16),
-                          ambience=ambience)
+    await _music_mix(story, channel, ctx["opts"], main, mixed)
 
     end_png = MEDIA_ROOT / "tmp" / f"{aid}-end.png"
     await asyncio.to_thread(media.render_endcard, channel.get("name", "StoryForge"),
@@ -290,6 +689,17 @@ async def _assemble_video(ctx, setp):
     final = MEDIA_ROOT / "final" / f"{aid}.mp4"
     await media.concat_clips([mixed, end_clip], final)
     return main, mixed, final
+
+
+async def _music_mix(story, channel, opts, main: Path, mixed: Path):
+    from services import music
+
+    chunks = (story.get("script") or {}).get("chunks") or [{}]
+    mood = chunks[0].get("music_mood") or channel.get("music_mood") or "devotional"
+    info = await music.mix(story["_id"], mood, opts.get("music", "auto"), main, mixed, channel.get("music_volume", 0.16))
+    await db.stories.update_one({"_id": story["_id"]}, {"$set": {"media.music": info}})
+    story.setdefault("media", {})["music"] = info
+    return info
 
 
 async def _qa_pass(story, channel):
@@ -367,6 +777,10 @@ async def produce_video(story_id: str, setp, job_id=""):
         for sub in ("frames", "clips"):
             shutil.rmtree(MEDIA_ROOT / sub / story_id, ignore_errors=True)
 
+    opts = render_opts.resolve(story, channel)
+    media.set_canvas(opts["aspect"])
+    render_state = _invalidate_for_settings(story_id, story, opts)
+
     await set_story(status="rendering", stage="Fact check & edit")
     if (story.get("script") or {}).get("imported_verbatim"):
         editor = (story.get("script") or {}).get("editor") or {}
@@ -418,28 +832,54 @@ async def produce_video(story_id: str, setp, job_id=""):
     anchor = cs.get("anchor") or "; ".join(
         f"{c.get('name')}: {c.get('description')}" for c in story.get("characters", []))
     style = channel.get("style_prefix") or story.get("visual_style") or "Indian miniature painting style"
-    char_path = await _character_sheet(story_id, story, mode, anchor, style)
+    # stock mode uses real footage, so there is no character sheet to keep generated stills consistent with
+    char_path = None if mode == "stock" else await _character_sheet(story_id, story, mode, anchor, style)
 
+    plan = clip_plan(story, chunks)
     ctx = {"story_id": story_id, "story": story, "channel": channel, "chunks": chunks,
-           "mode": mode, "style": style, "anchor": anchor, "char_path": char_path,
-           "editor": editor,
+           "mode": mode, "style": style, "anchor": anchor, "char_path": char_path, "opts": opts,
+           "editor": editor, "clip_plan": set(plan), "deferred": [], "seg_span": 22 if plan else 50,
+           "stock_picks": dict((story.get("media") or {}).get("stock") or {}), "stock_used": set(), "frame_qc": {},
            "seg_budget": max(4.0, (max(30, min(240, int(story.get("target_seconds") or 90))) - 3.2)
                              / max(len(chunks), 1))}
+    if mode == "stock":
+        from services import stock
+        if not any(stock.configured().values()):
+            raise RuntimeError("Stock footage needs PEXELS_API_KEY or PIXABAY_API_KEY on the server")
+        await set_story(stage="Finding stock footage")
+        await setp(6, "Choosing stock footage searches")
+        ctx["stock_used"] = {p.get("id") for p in ctx["stock_picks"].values() if p.get("id")}
+        ctx["stock_queries"] = dict(enumerate(await stock.scene_queries(chunks)))
     if job_id and is_cancelled(job_id):
         raise JobCancelled()
     if mode == "storyboard":
         ctx["slides"] = await _storyboard_poster(story_id, chunks, style, anchor, char_path, channel, set_story, setp, job_id)
 
+    if plan:
+        await db.stories.update_one({"_id": story_id}, {"$set": {"media.clip_plan": plan}})
     audio_urls, frame_urls = await _render_all_segments(ctx, setp, job_id)
+    await _render_clips(ctx, setp, job_id)
     main, mixed, final = await _assemble_video(ctx, setp)
 
     await setp(72, "QA & metadata")
     await set_story(stage="QA & metadata")
     qa, meta = await asyncio.gather(_qa_pass(story, channel), _metadata_pass(story, channel))
 
+    picked = (story.get("metadata") or {}).get("thumbnail_text")
+    if isinstance(meta, dict) and picked and (story.get("variants") or {}).get("applied_thumbnail") is not None:
+        meta["thumbnail_text"] = picked  # the user chose this text from the variants panel
     await setp(86, "Thumbnail")
     await set_story(stage="Thumbnail")
     await _thumbnail(story, channel, ctx, meta if isinstance(meta, dict) else {}, char_path)
+    credits = []
+    if mode == "stock":
+        from services import stock
+        credits.append(stock.attribution(ctx["stock_picks"]))
+    credits.append(((story.get("media") or {}).get("music") or {}).get("attribution", ""))
+    if isinstance(meta, dict):
+        for credit in filter(None, credits):  # licence-required credit lines (CC-BY music, stock authors)
+            if credit not in (meta.get("description") or ""):
+                meta["description"] = ((meta.get("description") or "") + "\n\n" + credit).strip()
 
     audio_urls.sort(key=lambda t: t[0])
     frame_urls.sort(key=lambda t: t[0])
@@ -456,8 +896,11 @@ async def produce_video(story_id: str, setp, job_id=""):
     qa_score = qa.get("score") if isinstance(qa, dict) else None
     hard_fail = (qa_fail_count >= 3) or (
         isinstance(qa_score, (int, float)) and qa_score < 5)
-    final_status = "needs_rework" if hard_fail else "in_review"
+    qc_failed = sorted(int(k) + 1 for k, v in ctx["frame_qc"].items() if not v.get("ok", True))
+    final_status = "needs_rework" if hard_fail or qc_failed else "in_review"
     final_stage = (
+        f"Character QC failed on scene {', '.join(map(str, qc_failed))} after regeneration — fix before approving"
+        if qc_failed else
         f"QA flagged {qa_fail_count} failing checks (score {qa_score}) — "
         f"review before approving"
         if hard_fail else "Awaiting review"
@@ -466,20 +909,37 @@ async def produce_video(story_id: str, setp, job_id=""):
         print(f"[pipeline] QA hard-fail: {qa_fail_count} checks failed, "
               f"score {qa_score} — marking needs_rework", flush=True)
 
-    await set_story(
-        status=final_status, stage=final_stage,
-        character_sheet={**(story.get("character_sheet") or {}), "visuals_stale": False},
-        qa=qa if isinstance(qa, dict) else {},
-        metadata=meta if isinstance(meta, dict) else {},
-        media={
-            "final": f"/api/media/final/{story_id}.mp4",
-            "duration_sec": round(media.ffprobe_duration(final), 1),
-            "char_sheet": f"/api/media/char/{story_id}.png",
-            "audio": [u for _, u in audio_urls],
-            "frames": [u for _, u in frame_urls],
-            "thumbnail": f"/api/media/thumbs/{story_id}.jpg",
-        },
-    )
+    # dotted keys: clip_report / clip_plan written during the render must survive
+    await set_story(**{
+        "status": final_status, "stage": final_stage,
+        "character_sheet": {**(story.get("character_sheet") or {}), "visuals_stale": False},
+        "qa": qa if isinstance(qa, dict) else {},
+        "metadata": meta if isinstance(meta, dict) else {},
+        "render_state": render_state,
+        "media.final": f"/api/media/final/{story_id}.mp4",
+        "media.duration_sec": round(media.ffprobe_duration(final), 1),
+        "media.char_sheet": f"/api/media/char/{story_id}.png" if char_path else "",
+        "media.audio": [u for _, u in audio_urls],
+        "media.frames": [u for _, u in frame_urls],
+        "media.thumbnail": f"/api/media/thumbs/{story_id}.jpg",
+        "media.aspect": opts["aspect"],
+        "media.stock": ctx["stock_picks"] if mode == "stock" else {},
+        "media.frame_qc": ctx["frame_qc"],
+    })
+
+
+async def _segment_ctx(story, channel, chunks) -> dict:
+    """The render context produce_video builds, for re-rendering a single segment."""
+    opts = render_opts.resolve(story, channel)
+    media.set_canvas(opts["aspect"])
+    char_path = MEDIA_ROOT / "char" / f"{story['_id']}.png"
+    picks = dict((story.get("media") or {}).get("stock") or {})
+    return {"story_id": story["_id"], "story": story, "channel": channel, "chunks": chunks, "opts": opts,
+            "mode": story.get("mode") or "slide", "editor": {}, "clip_plan": set(clip_plan(story, chunks)),
+            "style": channel.get("style_prefix") or story.get("visual_style") or "Indian miniature painting style",
+            "anchor": (story.get("character_sheet") or {}).get("anchor", ""),
+            "char_path": char_path if char_path.exists() else None,
+            "stock_picks": picks, "stock_used": {p.get("id") for p in picks.values() if p.get("id")}}
 
 
 async def regenerate_segment(story_id: str, index: int, setp, kind: str = "all", notes: str = ""):
@@ -514,16 +974,13 @@ async def regenerate_segment(story_id: str, index: int, setp, kind: str = "all",
 
     await set_story_async(story_id, stage=f"Regenerating segment {index + 1}", status="rendering")
     await setp(10, f"Segment {index + 1}")
+    ctx = await _segment_ctx(story, channel, chunks)
+    mode = ctx["mode"]
 
     audio_dir = MEDIA_ROOT / "audio" / aid
     aud = audio_dir / f"{index:02d}.mp3"
     if kind in {"all", "voice"} or not aud.exists():
-        adur = await media.synthesize_voice(chunk.get("voiceover", ""), channel.get("voice", ""),
-                                            channel.get("voice_speed", 1.0), aud,
-                                            lang_hint=channel.get("language", "hi"),
-                                            direction=f"{chunk.get('emotion') or 'storytelling'} emotion, "
-                                                      f"{chunk.get('pace') or 'medium'} pace",
-                                            expressive=channel.get("expressive_voice", True))
+        adur = await _synthesize(ctx, chunk, aud)
         await _save_cost(story_id, "tts", media.tts_cost(chunk.get("voiceover", "")))
     else:
         adur = media.ffprobe_duration(aud)
@@ -531,7 +988,17 @@ async def regenerate_segment(story_id: str, index: int, setp, kind: str = "all",
 
     frame = MEDIA_ROOT / "frames" / aid / f"{index:02d}.png"
     char_path = MEDIA_ROOT / "char" / f"{aid}.png"
-    if kind in {"all", "visual"} or not frame.exists():
+    if mode == "stock" and (kind in {"all", "visual"} or not frame.exists()):
+        from services import stock
+        ctx["stock_picks"].pop(str(index), None)  # a different clip than the current one (its id stays in "used")
+        ctx["stock_queries"] = dict(enumerate(await stock.scene_queries(chunks)))
+        frame.unlink(missing_ok=True)
+        if not await _stock_visual(ctx, index, chunk, frame, dur):
+            from services import pexels
+            if not await pexels.fetch_photo(chunk.get("video_prompt") or chunk.get("visual") or "", frame):
+                await _ai_frame(ctx, index, chunk, frame)
+        await db.stories.update_one({"_id": story_id}, {"$set": {"media.stock": ctx["stock_picks"]}})
+    elif kind in {"all", "visual"} or not frame.exists():
         if (story.get("character_sheet") or {}).get("visuals_stale") or not char_path.exists():
             if (story.get("character_sheet") or {}).get("visuals_stale"):
                 char_path.unlink(missing_ok=True)
@@ -559,44 +1026,37 @@ async def regenerate_segment(story_id: str, index: int, setp, kind: str = "all",
         if res.get("provider") not in ("procedural",):
             await _save_cost(story_id, "image", media.IMAGE_PRICE)
 
-    cap = MEDIA_ROOT / "tmp" / f"{aid}-{index:02d}.png"
-    await asyncio.to_thread(media.render_caption, chunk.get("voiceover", ""), cap)
+    if mode != "stock" and kind in {"all", "visual"}:
+        gate = await frame_gate(ctx, index, chunk, frame)
+        await db.stories.update_one({"_id": story_id}, {"$set": {f"media.frame_qc.{index}": gate}})
+    cap = await _caption(ctx, index, chunk.get("voiceover", ""), aud, dur)
     clip = MEDIA_ROOT / "clips" / aid / f"{index:02d}.mp4"
-    if kind == "voice" and clip.exists() and (story.get("mode") or "slide") == "clip":
+    if kind == "voice" and clip.exists() and mode == "clip" and index in ctx["clip_plan"]:
+        # keep the animated clip, only swap narration (captions are re-timed by the next full re-render)
         tmp_clip = clip.with_suffix(".voice.mp4")
         await media.run_ffmpeg("ffmpeg", "-y", "-i", str(clip), "-i", str(aud),
                                "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac",
                                "-b:a", "192k", "-shortest", str(tmp_clip))
         tmp_clip.replace(clip)
-    elif (story.get("mode") or "slide") == "clip" and kind in {"visual", "all"}:
-        raw = MEDIA_ROOT / "tmp" / f"{aid}-raw-{index:02d}-r.mp4"
-        video_res = await router.video(
-            f"STRICT CONTINUITY LOCK: {(story.get('character_sheet') or {}).get('anchor', '')}. "
-            f"ART DIRECTION: {channel.get('style_prefix') or story.get('visual_style', '')}. "
-            f"SCENE: {chunk.get('video_prompt', chunk.get('visual', ''))}. Match the reference image exactly.",
-            frame, raw, dur, preserve_reference=True, segment_index=index)
-        if video_res.get("provider") == "kenburns":
-            await media.make_segment_clip(frame, aud, cap, clip,
-                                          chunk.get("camera", "zoom_in"), dur,
-                                          voice_volume=_voice_volume)
-        else:
-            await media.compose_ai_clip(raw, aud, cap, clip, dur,
-                                        voice_volume=_voice_volume)
+    elif index in ctx["clip_plan"] and kind in {"visual", "all"}:
+        async def note(text):
+            await setp(40, text)
+            await set_story_async(story_id, stage=text)
+        await animate_segment(story, dict(index=index, chunk=chunk, frame=frame, aud=aud, cap=cap, clip=clip, dur=dur,
+                                          voice_volume=_voice_volume),
+                              ctx["style"], note=note, ctx=ctx)
     else:
-        await media.make_segment_clip(frame, aud, cap, clip,
-                                      chunk.get("camera", "zoom_in"), dur,
-                                      voice_volume=_voice_volume)
+        await _render_still(ctx, index, chunk, frame, aud, cap, clip, dur)
 
     await setp(70, "Re-stitching")
     final = await _restitch(story, channel, aid, chunks)
 
-    await set_story_async(
-        story_id, status="in_review", stage="Awaiting review",
-        media={**(story.get("media") or {}),
-               "final": f"/api/media/final/{aid}.mp4",
-               "duration_sec": round(media.ffprobe_duration(final), 1),
-               "audio": [f"/api/media/audio/{aid}/{i:02d}.mp3" for i in range(len(chunks))],
-               "frames": [f"/api/media/frames/{aid}/{i:02d}.png" for i in range(len(chunks))]})
+    await set_story_async(story_id, **{
+        "status": "in_review", "stage": "Awaiting review",
+        "media.final": f"/api/media/final/{aid}.mp4",
+        "media.duration_sec": round(media.ffprobe_duration(final), 1),
+        "media.audio": [f"/api/media/audio/{aid}/{i:02d}.mp3" for i in range(len(chunks))],
+        "media.frames": [f"/api/media/frames/{aid}/{i:02d}.png" for i in range(len(chunks))]})
 
 
 async def apply_review_edits(story_id: str, notes: str, setp):
@@ -641,15 +1101,10 @@ async def _restitch(story, channel, aid, chunks):
     clips = sorted((MEDIA_ROOT / "clips" / aid).glob("*.mp4"))
     main = MEDIA_ROOT / "final" / f"{aid}_main.mp4"
     await media.concat_clips(clips, main)
-    total = media.ffprobe_duration(main)
-    mood = chunks[0].get("music_mood") or channel.get("music_mood") or "devotional"
-    music = MEDIA_ROOT / "music" / f"{mood}.wav"
-    if not music.exists():
-        await asyncio.to_thread(media.synth_music, mood, music)
     mixed = MEDIA_ROOT / "final" / f"{aid}_mix.mp4"
-    await media.mix_music(main, music, mixed, total, channel.get("music_volume", 0.16))
+    await _music_mix(story, channel, render_opts.resolve(story, channel), main, mixed)
     end_clip = MEDIA_ROOT / "tmp" / f"{aid}-end.mp4"
-    if not end_clip.exists():
+    if not end_clip.exists() or media._media_size(end_clip) != media.canvas():
         end_png = MEDIA_ROOT / "tmp" / f"{aid}-end.png"
         await asyncio.to_thread(media.render_endcard, channel.get("name", "StoryForge"),
                                 channel.get("cta_text", "Subscribe"), end_png)
@@ -689,6 +1144,21 @@ def _apply_improvements(sug, chunks):
         chunks[0]["voiceover"] = hook_line
         changed.add(0)
     return changed
+
+
+def _invalidate_for_settings(story_id, story, opts) -> dict:
+    """Drop cached segment clips (and narration, when voice/language changed) rendered with other settings."""
+    import shutil
+
+    state = {"clip": render_opts.signature(opts, *render_opts.CLIP_KEYS),
+             "voice": render_opts.signature(opts, *render_opts.VOICE_KEYS)}
+    prev = story.get("render_state") or {}
+    if prev.get("voice") and prev["voice"] != state["voice"]:
+        shutil.rmtree(MEDIA_ROOT / "audio" / story_id, ignore_errors=True)
+        shutil.rmtree(MEDIA_ROOT / "clips" / story_id, ignore_errors=True)
+    elif prev.get("clip") and prev["clip"] != state["clip"]:
+        shutil.rmtree(MEDIA_ROOT / "clips" / story_id, ignore_errors=True)
+    return state
 
 
 def _invalidate_caches(story_id, changed):
@@ -783,16 +1253,17 @@ async def _stitch_item(ctx, i, ch, clips, sem, setp, job_id):
             aud = MEDIA_ROOT / "audio" / aid / f"{i:02d}.mp3"
             if not aud.exists():
                 await media.synthesize_voice(
-                    vo, channel.get("voice", ""), channel.get("voice_speed", 1.0), aud,
-                    lang_hint=channel.get("language", "hi"),
+                    vo, ctx["opts"]["voice_spec"], channel.get("voice_speed", 1.0), aud,
+                    lang_hint=ctx["opts"]["lang"],
                     direction=ch.get("direction") or (channel.get("tone") or "warm storyteller"),
                     expressive=channel.get("expressive_voice", True))
             await _save_cost(aid, "tts", media.tts_cost(vo))
         if ch.get("media_kind") == "video":
             if aud:
                 adur = media.ffprobe_duration(aud)
-                await media.compose_ai_clip(src, aud, None, clip,
-                                            ch.get("duration") or max(3.0, adur + 0.6))
+                vdur = ch.get("duration") or max(3.0, adur + 0.6)
+                await media.compose_ai_clip(src, aud, await _caption(ctx, i, vo, aud, vdur), clip, vdur,
+                                            caption_pos=ctx["opts"]["caption_pos"])
             else:
                 await media.stitch_video_clip(
                     src, clip, min(60.0, ch.get("duration") or media.ffprobe_duration(src)))
@@ -802,12 +1273,10 @@ async def _stitch_item(ctx, i, ch, clips, sem, setp, job_id):
                 dur = max(dur, media.ffprobe_duration(aud) + 0.6)
             elif script.get("beat_sync", True):  # silent slides cut on the music's beat
                 dur = _beat_snap(dur, channel.get("music_mood") or "devotional")
-            cap = None
-            if vo:
-                cap = MEDIA_ROOT / "tmp" / f"{aid}-s{i:02d}.png"
-                await asyncio.to_thread(media.render_caption, vo, cap)
+            cap = await _caption(ctx, i, vo, aud, dur) if vo else None
             await media.make_segment_clip(src, aud, cap, clip,
-                                          "zoom_in" if i % 2 == 0 else "zoom_out", dur)
+                                          "zoom_in" if i % 2 == 0 else "zoom_out", dur,
+                                          caption_pos=ctx["opts"]["caption_pos"])
         clips.append(clip)
         await setp(10 + int((i + 1) / len(chunks) * 60), f"Item {i + 1}/{len(chunks)}")
 
@@ -824,15 +1293,12 @@ async def _stitch_assemble(ctx, clips, setp):
     await set_story_async(aid, stage="Stitching")
     main = MEDIA_ROOT / "final" / f"{aid}_main.mp4"
     await media.concat_clips(clips, main)
-    total = media.ffprobe_duration(main)
     mixed = main
     if script.get("music", True):
-        mood = channel.get("music_mood") or "devotional"
-        music = MEDIA_ROOT / "music" / f"{mood}.wav"
-        if not music.exists():
-            await asyncio.to_thread(media.synth_music, mood, music)
+        from services import music
         mixed = MEDIA_ROOT / "final" / f"{aid}_mix.mp4"
-        await media.mix_music(main, music, mixed, total, min(channel.get("music_volume", 0.12), 0.2))
+        ctx["music_info"] = await music.mix(aid, channel.get("music_mood") or "devotional", ctx["opts"].get("music", "auto"),
+                                            main, mixed, min(channel.get("music_volume", 0.12), 0.2))
 
     final = MEDIA_ROOT / "final" / f"{aid}.mp4"
     if script.get("endcard", True):
@@ -880,7 +1346,9 @@ async def produce_stitch(story_id: str, setp, job_id=""):
     chunks = chunks[:30]
 
     await set_story_async(story_id, status="rendering", stage="Stitching your media", error="")
-    ctx = {"story_id": story_id, "story": story, "channel": channel,
+    opts = render_opts.resolve(story, channel)
+    media.set_canvas(opts["aspect"])
+    ctx = {"story_id": story_id, "story": story, "channel": channel, "opts": opts,
            "script": script, "chunks": chunks}
     clips = []
     sem = asyncio.Semaphore(_segment_concurrency())
@@ -892,6 +1360,9 @@ async def produce_stitch(story_id: str, setp, job_id=""):
 
     main, mixed, final = await _stitch_assemble(ctx, clips, setp)
     meta = await _stitch_metadata(story, channel)
+    credit = (ctx.get("music_info") or {}).get("attribution")
+    if credit and credit not in (meta.get("description") or ""):
+        meta["description"] = ((meta.get("description") or "") + "\n\n" + credit).strip()
 
     await set_story_async(
         story_id, status="in_review", stage="Awaiting review",
@@ -899,6 +1370,7 @@ async def produce_stitch(story_id: str, setp, job_id=""):
         metadata=meta,
         media={"final": f"/api/media/final/{story_id}.mp4",
                "duration_sec": round(media.ffprobe_duration(final), 1),
+               "aspect": opts["aspect"],
                "thumbnail": f"/api/media/thumbs/{story_id}.jpg"})
 
     for inter in (main, mixed if mixed != main else None):  # intermediates are rebuildable

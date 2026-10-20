@@ -1,0 +1,336 @@
+"""Character-consistency QC with a local vision model (Ollama qwen3-vl).
+
+Two stages, because a vision model that is told who should be in a picture tends to "see" them (the 30B model passed
+Shiva-with-a-trunk as "Lord Shiva, matches"):
+  1. DESCRIBE — literal, name-free description of every figure (head type, face, skin, hair, costume, held items).
+  2. JUDGE    — the same model, text only, maps those descriptions to the character bible and lists contradictions.
+
+frame_check(): scene still vs. the bible.         clip_check(): later clip frames vs. the approved still.
+motion():      motion prompt written from the still (only what is visible; confident, fluid motion).
+
+Placement: the studio's director step aborts when ANY Ollama model sits in VRAM ("Ollama CPU placement required",
+studio_story_batch_v012/director_edit.py), and the CPU is shared with other heavy LLM work (one image can take >10 min).
+So a call uses the A2 only under StoryForge's studio lock (no StoryForge image batch / director step can start), with no
+studio queue job running and >= 7.5 GB VRAM free, and the model is unloaded right after (keep_alive 0). Otherwise CPU.
+VISION_QC_GPU=false forces the CPU.
+The verdicts are advisory evidence for a gate with bounded regenerations; a human reviewer can accept a flagged frame.
+"""
+import base64
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+
+import httpx
+
+MODEL = os.environ.get("VISION_QC_MODEL", "qwen3-vl:8b-instruct")
+TIMEOUT = float(os.environ.get("VISION_QC_TIMEOUT_SECONDS", "900"))
+VERSION = "v6"  # bump to invalidate cached verdicts when the prompts change
+
+
+def enabled() -> bool:
+    from services import llm
+    return bool(llm.ollama_url()) and os.environ.get("VISION_QC", "true").strip().lower() in ("1", "true", "yes")
+
+
+async def _gpu_free() -> bool:
+    """Call only while holding studio_local._GLOBAL."""
+    if os.environ.get("VISION_QC_GPU", "true").strip().lower() not in ("1", "true", "yes"):
+        return False
+    try:
+        import subprocess
+        from services import studio_video
+        if studio_video._any_queue_job_running():
+            return False
+        # an IDLE ComfyUI left resident by image batches holds ~12 GB: release it like clip jobs do, rather than
+        # falling back to the CPU (a CPU vision call took 46 of 64 cores for 10+ minutes, 2026-10-20)
+        async def _quiet(_text):
+            return None
+        await studio_video._release_comfy(_quiet)
+        import asyncio
+        for _ in range(8):  # our previous call may still be unloading (keep_alive 0 is asynchronous): give it ~15 s
+            free = subprocess.run(["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+                                  capture_output=True, text=True, timeout=10).stdout.split()
+            if bool(free) and int(free[0]) >= 7500:
+                return True
+            await asyncio.sleep(2)
+        # our own model still resident from the previous call (unload is asynchronous): reuse it
+        from services import llm
+        ps = httpx.get(f"{llm.ollama_url()}/api/ps", timeout=10).json().get("models", [])
+        return any(m.get("name") == MODEL and (m.get("size_vram") or 0) > 0 for m in ps)
+    except Exception:
+        return False
+
+
+def _jpeg(path: Path, size: int = 896) -> str:
+    from PIL import Image
+    with Image.open(path) as im:
+        im = im.convert("RGB")
+        im.thumbnail((size, size))
+        buf = io.BytesIO()
+        im.save(buf, "JPEG", quality=90)
+    return base64.b64encode(buf.getvalue()).decode()
+
+
+async def _ask(images: list, system: str, prompt: str, schema: dict, max_tokens: int = 700) -> dict:
+    from services import studio_local
+    if not studio_local._GLOBAL.locked():
+        async with studio_local._GLOBAL:  # no StoryForge studio job (and its CPU-placement check) can start meanwhile
+            if await _gpu_free():
+                return await _call(images, system, prompt, schema, max_tokens, gpu=True)
+    return await _call(images, system, prompt, schema, max_tokens, gpu=False)
+
+
+async def release_gpu():
+    """Unload the vision model now (before a studio job whose director step requires an empty GPU)."""
+    from services import llm
+    try:
+        async with httpx.AsyncClient(timeout=60) as c:
+            await c.post(f"{llm.ollama_url()}/api/generate", json={"model": MODEL, "keep_alive": 0})
+    except Exception:
+        pass
+
+
+async def _call(images: list, system: str, prompt: str, schema: dict, max_tokens: int, gpu: bool) -> dict:
+    from services import llm
+    if gpu:
+        # Ollama reuses an already-loaded copy whatever num_gpu says: evict a CPU-resident copy first
+        try:
+            async with httpx.AsyncClient(timeout=15) as c:
+                ps = (await c.get(f"{llm.ollama_url()}/api/ps")).json().get("models", [])
+            if any(m.get("name") == MODEL and not m.get("size_vram") for m in ps):
+                await release_gpu()
+        except Exception:
+            pass
+    # keep_alive 0 either way: a lingering CPU copy would pin later GPU calls to the CPU, and a lingering GPU copy
+    # would block the studio's director step
+    body = {"model": MODEL, "stream": False, "format": schema, "keep_alive": 0,
+            "options": {"temperature": 0, "num_ctx": 8192, "num_predict": max_tokens, "num_gpu": 99 if gpu else 0,
+                        # CPU fallback stays polite: memory-bound inference gains little beyond ~12 threads
+                        **({} if gpu else {"num_thread": int(os.environ.get("VISION_QC_CPU_THREADS", "12"))})},
+            "messages": [{"role": "system", "content": system},
+                         {"role": "user", "content": prompt, **({"images": [_jpeg(Path(p)) for p in images]} if images else {})}]}
+    async with httpx.AsyncClient(timeout=TIMEOUT) as c:
+        r = await c.post(f"{llm.ollama_url()}/api/chat", json=body)
+        r.raise_for_status()
+        return json.loads(r.json()["message"]["content"])
+
+
+def bible(story: dict) -> str:
+    chars = story.get("characters") or []
+    if chars:
+        return "\n".join(f"- {c.get('name') or c.get('id')}: {str(c.get('description') or '')[:500]}" for c in chars)
+    return str((story.get("character_sheet") or {}).get("anchor") or "")[:2500]
+
+
+def _key(*parts) -> str:
+    h = hashlib.sha1(VERSION.encode())
+    for p in parts:
+        h.update(p if isinstance(p, bytes) else str(p).encode())
+    return h.hexdigest()
+
+
+# ---------- 1. describe (name-free) ----------
+_FIELDS = ["position", "head", "face", "skin", "hair", "costume", "holding_or_riding"]
+DESCRIBE_SCHEMA = {"type": "object", "required": ["figures"], "properties": {"figures": {"type": "array", "items": {
+    "type": "object", "required": _FIELDS, "properties": {k: {"type": "string"} for k in _FIELDS}}}}}
+DESCRIBE_SYSTEM = ("You describe images precisely and literally, like a police sketch artist. You never guess who a figure "
+                   "is; you only describe what is drawn.")
+DESCRIBE_PROMPT = ("Describe EVERY human or human-bodied figure in this image, left to right, including partly visible ones. "
+                   "For each: position; HEAD (exactly what kind of head: human head, elephant head with trunk, animal head, "
+                   "more than one head, etc.); face; skin colour; hair; costume; what it holds or rides. Be literal.")
+
+
+async def describe(image: Path) -> list:
+    return (await _ask([image], DESCRIBE_SYSTEM, DESCRIBE_PROMPT, DESCRIBE_SCHEMA, max_tokens=900)).get("figures") or []
+
+
+# ---------- 2. judge (text only) ----------
+JUDGE_SYSTEM = ("You are the continuity supervisor of an illustrated story video. You compare literal descriptions of the "
+                "figures in a picture with the CHARACTER BIBLE and report only real identity errors. Art style, lighting, "
+                "poses and minor costume details are not errors.")
+JUDGE_SCHEMA = {"type": "object", "required": ["mapping", "issues"], "properties": {
+    "mapping": {"type": "array", "items": {"type": "object", "required": ["figure", "character", "consistent"], "properties": {
+        "figure": {"type": "string"}, "character": {"type": "string"}, "consistent": {"type": "boolean"}}}},
+    "issues": {"type": "array", "items": {"type": "string"}}}}
+
+
+def _figures_text(figs: list) -> str:
+    return "\n".join(f"{n + 1}. " + "; ".join(f"{k}: {f.get(k, '')}" for k in _FIELDS) for n, f in enumerate(figs)) or "(no figures)"
+
+
+async def frame_check(story: dict, chunk: dict, frame: Path) -> dict:
+    """{"ok", "issues", "figures", "mapping"} for a scene still. Descriptions are cached in <frame>.figs.json (by image),
+    verdicts in <frame>.qc.json (by descriptions + bible + scene cast + prompt version)."""
+    frame = Path(frame)
+    img_key = hashlib.sha1(frame.read_bytes()).hexdigest()
+    figs_side = Path(f"{frame}.figs.json")
+    try:
+        cached = json.loads(figs_side.read_text())
+        figs = cached["figures"] if cached.get("key") == img_key else None
+    except (OSError, ValueError, KeyError):
+        figs = None
+    if figs is None:
+        figs = await describe(frame)
+        figs_side.write_text(json.dumps({"key": img_key, "figures": figs}, ensure_ascii=False))
+    cast = _cast_names(story, chunk)
+    k = _key(img_key, json.dumps(figs, sort_keys=True), bible(story), cast)
+    side = Path(f"{frame}.qc.json")
+    try:
+        cached = json.loads(side.read_text())
+        if cached.get("key") == k:
+            return cached["result"]
+    except (OSError, ValueError, KeyError):
+        pass
+    prompt = (f"CHARACTER BIBLE:\n{bible(story)}\n\nCHARACTERS THIS SCENE IS MEANT TO SHOW (a hint, may be incomplete): {cast or 'not given'}\n\n"
+              f"FIGURES IN THE PICTURE (literal descriptions):\n{_figures_text(figs)}\n\n"
+              "Step 1 - for each figure pick the bible character it fits BEST overall: head type first (human head vs "
+              "elephant head), then costume colours, animal/mount beside it, hair, and held items (several characters may "
+              "carry similar weapons, so never decide on a weapon alone). Use 'unknown' only if nothing fits.\n"
+              "Step 2 - report an issue ONLY for: (a) a figure whose head or face belongs to a different character than its "
+              "costume/role (e.g. an elephant head with trunk on a figure dressed and placed as a character whose bible "
+              "face is human); (b) the same character appearing twice (e.g. two elephant-headed figures when the bible has "
+              "one elephant-headed character); (c) a figure that fits no bible character and is not plausibly a background "
+              "extra. Name the figure's position and say what is wrong. Leave issues empty when every figure fits.")
+    out = await _ask([], JUDGE_SYSTEM, prompt, JUDGE_SCHEMA, max_tokens=700)
+    advisory = [str(i).strip() for i in (out.get("issues") or []) if str(i).strip()]
+    counts = await head_counts(frame, _count_kinds(story))
+    issues = list(dict.fromkeys(head_rule_issues(story, figs) + count_rule_issues(story, counts)))
+    result = {"ok": not issues, "issues": issues, "advisory": advisory[:4], "figures": figs, "counts": counts,
+              "mapping": out.get("mapping") or []}
+    side.write_text(json.dumps({"key": k, "result": result}, ensure_ascii=False))
+    return result
+
+
+# ---------- deterministic identity rules (the hard gate) ----------
+# The literal descriptions are reliable about head type; LLM judgements over them are not (they both missed
+# Shiva-with-a-trunk and flagged correct frames). So the gate is a count rule on head types; LLM findings are advisory.
+HEAD_TYPES = {"elephant": ("elephant", "trunk", "gaja"), "monkey": ("monkey", "vanara", "ape"), "lion": ("lion",),
+              "bird": ("bird", "eagle", "garuda", "beak"), "horse": ("horse",), "bull": ("bull", "nandi")}
+
+
+def head_type(text: str) -> str:
+    t = (text or "").lower()
+    for kind, words in HEAD_TYPES.items():
+        if any(w in t for w in words):
+            return kind
+    return "human"
+
+
+def character_head(c: dict) -> str:
+    """Head type a bible character is described with ("elephant head", "curved trunk", ... else human)."""
+    desc = str(c.get("description") or "").lower()
+    return next((k for k, ws in HEAD_TYPES.items() if any(f"{w} head" in desc or f"{w}-head" in desc or
+                                                         (w == "trunk" and w in desc) for w in ws)), "human")
+
+
+def bible_head_counts(story: dict) -> dict:
+    """How many bible characters have each head type."""
+    counts = {}
+    for c in story.get("characters") or []:
+        kind = character_head(c)
+        counts[kind] = counts.get(kind, 0) + 1
+    return counts
+
+
+def head_rule_issues(story: dict, figs: list) -> list:
+    allowed = bible_head_counts(story)
+    seen = {}
+    for f in figs:
+        kind = head_type(f.get("head"))
+        if kind != "human":
+            seen[kind] = seen.get(kind, 0) + 1
+    out = []
+    for kind, n in seen.items():
+        if n > allowed.get(kind, 0):
+            who = [c.get("name") for c in story.get("characters") or [] if character_head(c) == kind]
+            out.append(f"{n} figure(s) with a {kind} head, but the character bible has {allowed.get(kind, 0)}"
+                       + (f" ({', '.join(who)})" if who else "") + " — a character got another character's head")
+    return out
+
+
+# Targeted counting is the second hard signal: a free description once labelled Shiva-with-a-trunk "human head",
+# while "count every face with a trunk" got all 7 calibration images right (2026-10-20).
+HEAD_COUNT_ASK = {"elephant": "an elephant head OR an elephant trunk hanging from the face (even if the rest of the face looks human)",
+                  "monkey": "a monkey or ape face", "lion": "a lion head or lion face", "bird": "a bird head or a beak",
+                  "horse": "a horse head", "bull": "a bull head or bull horns"}
+COUNT_SYSTEM = "You count things in images precisely. Look at every face closely, including small and background figures."
+
+
+async def head_counts(image: Path, kinds: list) -> dict:
+    props = {k: {"type": "integer"} for k in kinds}
+    schema = {"type": "object", "required": [*kinds, "total_figures"], "properties": {**props, "total_figures": {"type": "integer"}}}
+    asks = "; ".join(f"'{k}': figures with {HEAD_COUNT_ASK[k]}" for k in kinds)
+    out = await _ask([image], COUNT_SYSTEM,
+                     f"Look closely at the FACE of every human-bodied figure, including tall figures in the background. Count: {asks}. "
+                     "Then count all human-bodied figures as total_figures.", schema, max_tokens=150)
+    return {k: int(out.get(k) or 0) for k in [*kinds, "total_figures"]}
+
+
+def count_rule_issues(story: dict, counts: dict) -> list:
+    allowed = bible_head_counts(story)
+    return [f"{n} figure(s) with a {k} head or {k} features, but the character bible has {allowed.get(k, 0)} "
+            f"— a character got another character's head" for k, n in counts.items()
+            if k != "total_figures" and n > allowed.get(k, 0)]
+
+
+def _count_kinds(story: dict) -> list:
+    """Animal head types to count: those in the bible, plus elephant as the commonest leak in Indian mythology art."""
+    return sorted({k for k in bible_head_counts(story) if k != "human"} | {"elephant"})
+
+
+def _cast_names(story: dict, chunk: dict) -> str:
+    names = {c.get("id"): c.get("name") or c.get("id") for c in story.get("characters") or []}
+    return ", ".join(names.get(c, c) for c in (chunk.get("cast") or []) if c)
+
+
+CLIP_SCHEMA = {"type": "object", "required": ["issues"], "properties": {"issues": {"type": "array", "items": {"type": "string"}}}}
+
+
+async def clip_check(story: dict, still: Path, frames: list) -> dict:
+    """Later frames of a clip vs. its approved still: same figures with the same heads/faces, nobody new or merged."""
+    ref = await describe(still)
+    later = [await describe(f) for f in frames]
+    listing = "\n\n".join(f"LATER FRAME {n + 1}:\n{_figures_text(f)}" for n, f in enumerate(later))
+    prompt = (f"CHARACTER BIBLE:\n{bible(story)}\n\nFIRST FRAME (approved):\n{_figures_text(ref)}\n\n{listing}\n\n"
+              "Compare each later frame with the first frame. Issues: a figure that is not in the first frame appears; "
+              "a figure's head type, face or skin changes (e.g. a human head becomes an elephant head); two figures merge; "
+              "a figure is duplicated. Ignore changes in pose, position, camera framing and lighting, and ignore a figure "
+              "that is simply cropped by the frame edge. Empty issues when the figures stay the same.")
+    out = await _ask([], JUDGE_SYSTEM, prompt, CLIP_SCHEMA, max_tokens=400)
+    advisory = [str(i).strip() for i in (out.get("issues") or []) if str(i).strip()]
+    # hard rules: nobody new (allow one miscount), no head-type change (e.g. a human head becoming a trunk)
+    issues = []
+    ref_heads = [head_type(f.get("head")) for f in ref]
+    for n, figs in enumerate(later, 1):
+        heads = [head_type(f.get("head")) for f in figs]
+        if len(figs) > len(ref) + 1:
+            issues.append(f"frame {n}: {len(figs)} figures, the approved frame has {len(ref)} — someone new appeared")
+        for kind in set(heads) - {"human"}:
+            if heads.count(kind) > ref_heads.count(kind):
+                issues.append(f"frame {n}: {heads.count(kind)} {kind}-headed figure(s), the approved frame has "
+                              f"{ref_heads.count(kind)} — a head changed")
+        issues += head_rule_issues(story, figs)
+    for n, f in enumerate(frames, 1):
+        issues += [f"frame {n}: {i}" for i in count_rule_issues(story, await head_counts(f, _count_kinds(story)))]
+    return {"ok": not issues, "issues": list(dict.fromkeys(issues))[:6], "advisory": advisory[:4], "first": ref, "later": later}
+
+
+# ---------- motion prompts ----------
+MOTION_SYSTEM = (
+    "You direct motion for an image-to-video model. The image is the exact first frame. Write one vivid motion prompt for "
+    "a 5 second shot. The main visible character performs ONE clear, full-range action at real-life speed and completes "
+    "it within the shot (e.g. turns fully toward another character and raises a hand while speaking, lifts and plants a "
+    "spear, bows deeply, steps forward, laughs; an animal spreads its wings wide or swings its head round), plus lively "
+    "secondary motion (breathing, blinking, hair and cloth swaying in a breeze, flickering light). Do NOT use the words "
+    "slowly, gently, subtle, slightly or barely; motion must be clearly visible, smooth and physically realistic. "
+    "Use only people, animals and things VISIBLE in the image; never mention anyone not visible, even if the scene text "
+    "names them. 2-3 sentences, English.")
+MOTION_SCHEMA = {"type": "object", "required": ["visible", "motion"], "properties": {
+    "visible": {"type": "array", "items": {"type": "string"}}, "motion": {"type": "string"}}}
+
+
+async def motion(scene: str, frame: Path) -> dict:
+    return await _ask([frame], MOTION_SYSTEM, f"Scene text: {scene}\nList what is visible, then the motion prompt.",
+                      MOTION_SCHEMA, max_tokens=400)

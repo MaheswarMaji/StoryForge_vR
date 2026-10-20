@@ -1,0 +1,9 @@
+[Unit]
+Description=StoryForge morning digest (Telegram)
+[Service]
+Type=oneshot
+WorkingDirectory=/home/siddhesh/apps/storyforge/backend
+ExecStart=/home/siddhesh/studio/runtime/miniforge/envs/storyforge/bin/python /home/siddhesh/apps/storyforge/backend/health.py digest
+Nice=19
+StandardOutput=append:/home/siddhesh/logs/storyforge-health.log
+StandardError=append:/home/siddhesh/logs/storyforge-health.log

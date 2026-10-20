@@ -733,7 +733,9 @@ async def run_publish_job(job, setp):
     meta = story.get("metadata", {})
     title = meta.get("title") or story.get("title_english") or story.get("title_hindi", "Story")
     desc = meta.get("description", "")
-    desc = desc + "\n\nThis video contains AI-generated visuals and voice-over."
+    desc = desc + ("\n\nThis video uses stock footage and an AI-generated voice-over."
+                   if story.get("mode") == "stock" else
+                   "\n\nThis video contains AI-generated visuals and voice-over.")
     tags = meta.get("hashtags", [])
     channel = await db.channels.find_one({"_id": story["channel_id"]})
     base = os.environ.get("PUBLIC_BASE_URL") or ""
@@ -746,7 +748,8 @@ async def run_publish_job(job, setp):
         thumb = MEDIA_ROOT / "thumbs" / f"{story_id}.jpg"
         result = await _aio.to_thread(
             social.yt_upload, video_path, title, desc, tags,
-            bool((channel or {}).get("is_kids")), thumb)
+            bool((channel or {}).get("is_kids")), thumb,
+            shorts=(story.get("media") or {}).get("aspect", "9:16") == "9:16")
     elif platform == "instagram":
         if not social.cred_status()["instagram"]:
             raise RuntimeError("The story owner's Instagram account is not connected — add a "
@@ -829,6 +832,50 @@ async def run_news_job(job, setp):
     await setp(95, f"{created} approved, {deferred} deferred (quota-safe)")
 
 
+async def run_translate_job(job, setp):
+    """Language version: translate the source story's narration; visuals were linked at creation."""
+    import copy
+    from services import agents
+    from services.render_opts import LANG_NAMES
+
+    story = await db.stories.find_one({"_id": job["ref_id"]})
+    src = await db.stories.find_one({"_id": (story or {}).get("source_story_id")})
+    if not story or not src:
+        raise RuntimeError("language version or its source story no longer exists")
+    lang = (story.get("render") or {}).get("language") or "en"
+    name = LANG_NAMES.get(lang, lang)
+    await setp(10, f"Translating narration to {name}")
+    data, cost = await agents.translate_script(src, name)
+    chunks = copy.deepcopy((src.get("script") or {}).get("chunks") or [])
+    for c, vo in zip(chunks, data["voiceovers"]):
+        c["voiceover"] = vo
+    script = {**(src.get("script") or {}), "chunks": chunks, "imported_verbatim": True,
+              "translated_from": src["_id"], "language": lang}
+    title = data["title"] or f"{src.get('title_english') or src.get('title_hindi', '')} ({name})"
+    await db.stories.update_one({"_id": story["_id"]}, {
+        "$set": {"script": script, "status": "script_ready", "title_hindi": title, "title_english": title[:100],
+                 "stage": f"{name} narration ready — visuals reused from the original", "updated_at": utcnow()},
+        "$inc": {"cost.llm": round(cost, 5), "cost.total": round(cost, 5)}})
+    await setp(100, "Translated")
+
+
+async def run_variants_job(job, setp):
+    """Alternative hooks + thumbnail texts (stored on story.variants; never changes the story status)."""
+    from services import agents
+
+    sid = job["ref_id"]
+    story = await db.stories.find_one({"_id": sid})
+    try:
+        channel = await db.channels.find_one({"_id": story["channel_id"]}) or {}
+        await setp(20, "Writing hook and thumbnail variants")
+        data, _ = await agents.make_variants(story, channel)
+        await db.stories.update_one({"_id": sid}, {"$set": {"variants": {**data, "status": "ready", "at": utcnow()}}})
+    except Exception as e:
+        await db.stories.update_one({"_id": sid}, {"$set": {"variants": {"status": "failed", "error": str(e)[:300],
+                                                                          "at": utcnow()}}})
+        raise
+
+
 def register_all():
     from job_queue import register
     register("ocr", run_ocr_job)
@@ -841,4 +888,6 @@ def register_all():
     register("publish", run_publish_job)
     register("improve", run_improve_job)
     register("engagement", run_engagement_job)
+    register("translate", run_translate_job)
+    register("variants", run_variants_job)
     register("news", run_news_job)

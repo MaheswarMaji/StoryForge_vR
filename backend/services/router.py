@@ -48,6 +48,10 @@ def _fail(provider: str):
         print(f"[router] {provider} benched for {COOLDOWN}s after {h['fails']} failures", flush=True)
 
 
+class NotApplicable(RuntimeError):
+    """The provider cannot serve THIS request (language, voice): skip it without counting a health failure."""
+
+
 def _ok(provider: str):
     HEALTH[provider] = {"fails": 0, "until": 0}
 
@@ -147,6 +151,7 @@ async def tts(text: str, voice_spec: str, lang_hint: str, out_path: Path,
     from services.media import ffprobe_duration, humanize_audio
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    Path(str(out_path) + ".words.json").unlink(missing_ok=True)  # only the provider that writes this take may time captions
     lang = (lang_hint or "hi").split("-")[0]
 
     async def finish(provider: str, dur: float) -> dict:
@@ -162,7 +167,7 @@ async def tts(text: str, voice_spec: str, lang_hint: str, out_path: Path,
         try:
             if provider == "gemini":
                 if not (voice_spec or "").startswith("gemini:") or not gemini.gemini_key():
-                    raise RuntimeError("gemini tts not applicable")
+                    raise NotApplicable("gemini tts not applicable")
                 dur = await gemini.tts(text, voice_spec.split(":", 1)[1] or "Kore", out_path,
                                        direction=direction if expressive else None)
                 _ok(provider)
@@ -170,7 +175,7 @@ async def tts(text: str, voice_spec: str, lang_hint: str, out_path: Path,
 
             if provider == "kokoro":
                 if lang not in KOKORO_LANGS:
-                    raise RuntimeError(f"kokoro lacks lang {lang}")
+                    raise NotApplicable(f"kokoro lacks lang {lang}")
                 spec_voice = (voice_spec or "").split(":", 1)[1] if (voice_spec or "").startswith("kokoro:") else ""
                 voice = spec_voice if spec_voice in KOKORO_ALL else KOKORO_VOICES.get(lang, "af_heart")
                 dur = await _kokoro(text, voice, out_path)
@@ -179,8 +184,22 @@ async def tts(text: str, voice_spec: str, lang_hint: str, out_path: Path,
 
             if provider == "xtts":
                 if lang not in XTTS_LANGS:
-                    raise RuntimeError(f"xtts lacks lang {lang}")
+                    raise NotApplicable(f"xtts lacks lang {lang}")
                 dur = await _xtts(text, lang, out_path)
+                _ok(provider)
+                return await finish(provider, dur)
+
+            if provider == "edge":
+                if not edge_enabled():
+                    raise NotApplicable("Edge voices are switched off (EDGE_TTS_ENABLED=false)")
+                dur = await _edge(text, voice_spec.split(":", 1)[1], lang, out_path, speed)
+                _ok(provider)
+                return {"provider": provider, "duration": dur}
+
+            if provider == "clone":
+                if lang not in XTTS_LANGS:
+                    raise NotApplicable(f"cloned voices speak Hindi/English only, not {lang}")
+                dur = await _xtts(text, lang, out_path, speaker_wav=await _clone_sample(voice_spec.split(":", 1)[1]))
                 _ok(provider)
                 return await finish(provider, dur)
 
@@ -195,6 +214,8 @@ async def tts(text: str, voice_spec: str, lang_hint: str, out_path: Path,
                 dur = await openai_tts(text, voice_spec.removeprefix('openai:'), out_path)
                 _ok(provider)
                 return await finish(provider, dur)
+        except NotApplicable as e:
+            errors.append(f"{provider}: {e}")
         except Exception as e:
             _fail(provider)
             event = await generation.record_event('voice', provider, 'failed', error=e)
@@ -232,34 +253,103 @@ async def _kokoro(text: str, voice: str, out_path: Path) -> float:
     return ffprobe_duration(out_path)
 
 
-async def _xtts(text: str, lang: str, out_path: Path) -> float:
-    """XTTS v2 (Coqui, local CPU) — deep open-source fallback with expressive Hindi/English voices."""
-    global _xtts_model
-    os.environ.setdefault("COQUI_TOS_AGREED", "1")
+async def _xtts(text: str, lang: str, out_path: Path, speaker_wav: str = None) -> float:
+    """XTTS v2 (Coqui, CPU) in its own env via the persistent worker (services/xtts_worker): the API env's transformers
+    cannot import Coqui TTS. speaker_wav = a cloned voice sample."""
+    from services import xtts_worker
+    from services.media import ffprobe_duration, run_ffmpeg
 
-    def run():
-        global _xtts_model
-        if _xtts_model is None:
-            import torch
-            from TTS.api import TTS as CoquiTTS
-            device = "cuda" if torch.cuda.is_available() else "cpu"
-            print(f"[router] loading XTTS v2 on {device} (first call downloads ~1.8GB)…", flush=True)
-            _xtts_model = CoquiTTS("tts_models/multilingual/multi-dataset/xtts_v2").to(device)
-        speaker = "Damien Black" if lang == "hi" else "Ana Florence"
-        _xtts_model.tts_to_file(text=" ".join(str(text).split())[:800], language=lang,
-                                speaker=speaker, file_path=str(out_path))
-
-    # Serialize: _xtts_model is one shared Coqui TTS model reused by every caller,
-    # including the lazy-init itself (two threads racing into the `if _xtts_model
-    # is None` branch would each start loading the ~1.8GB model at once).
-    # wait_for bounds it — see LOCAL_TTS_TIMEOUT note above _LOCAL_TTS_LOCK.
-    async with _LOCAL_TTS_LOCK:
-        try:
-            await asyncio.wait_for(asyncio.to_thread(run), timeout=LOCAL_TTS_TIMEOUT)
-        except asyncio.TimeoutError:
-            raise RuntimeError(f"xtts: no result after {LOCAL_TTS_TIMEOUT:.0f}s (stalled, not a normal failure)")
-    from services.media import ffprobe_duration
+    wav = out_path.with_name(out_path.stem + ".xtts.wav")
+    speaker = None if speaker_wav else ("Damien Black" if lang == "hi" else "Ana Florence")
+    await xtts_worker.synthesize(" ".join(str(text).split())[:800], lang, wav, speaker_wav=speaker_wav, speaker=speaker)
+    try:
+        await run_ffmpeg("ffmpeg", "-y", "-i", str(wav), "-ar", "44100", "-ac", "2", str(out_path))
+    finally:
+        wav.unlink(missing_ok=True)
     return ffprobe_duration(out_path)
+
+
+async def _clone_sample(voice_id: str) -> str:
+    from db import db
+    v = await db.voices.find_one({"_id": voice_id, "status": "ready"})
+    if not v or not Path(v.get("path", "")).exists():
+        raise NotApplicable("cloned voice not found (deleted?)")
+    return v["path"]
+
+
+# Edge (Microsoft neural voices): free, no key, good Indian-language coverage. Unofficial endpoint, so it runs only for an
+# explicitly selected edge: voice and falls back to the local chain. Word boundaries feed exact caption timing.
+EDGE_VOICES = {
+    "hi": ["hi-IN-SwaraNeural", "hi-IN-MadhurNeural"], "en": ["en-IN-NeerjaNeural", "en-IN-PrabhatNeural"],
+    "bn": ["bn-IN-TanishaaNeural", "bn-IN-BashkarNeural"], "ta": ["ta-IN-PallaviNeural", "ta-IN-ValluvarNeural"],
+    "te": ["te-IN-ShrutiNeural", "te-IN-MohanNeural"], "mr": ["mr-IN-AarohiNeural", "mr-IN-ManoharNeural"],
+    "gu": ["gu-IN-DhwaniNeural", "gu-IN-NiranjanNeural"], "kn": ["kn-IN-SapnaNeural", "kn-IN-GaganNeural"],
+    "ml": ["ml-IN-SobhanaNeural", "ml-IN-MidhunNeural"], "ur": ["ur-IN-GulNeural", "ur-IN-SalmanNeural"],
+}
+EDGE_TIMEOUT = float(os.environ.get("EDGE_TTS_TIMEOUT_SECONDS", "60"))
+
+
+def edge_enabled() -> bool:
+    return os.environ.get("EDGE_TTS_ENABLED", "true").strip().lower() in ("1", "true", "yes")
+
+
+def _boundary_times(text: str, marks: list) -> list:
+    """Per whitespace word [(start, end)] from Edge word boundaries (which may split or merge words)."""
+    words = text.split()
+    starts, pos = [], 0
+    for w in words:
+        pos = text.find(w, pos)
+        starts.append(pos)
+        pos += len(w)
+    span = [None] * len(words)
+    cursor = 0
+    for m in marks:
+        at = text.find(m["text"], cursor)
+        if at < 0:
+            continue
+        cursor = at + len(m["text"])
+        wi = max(i for i, s0 in enumerate(starts) if s0 <= at) if starts and starts[0] <= at else 0
+        a, b = m["offset"] / 1e7, (m["offset"] + m["duration"]) / 1e7
+        span[wi] = (min(a, span[wi][0]), max(b, span[wi][1])) if span[wi] else (a, b)
+    for i in range(len(span)):  # words with no boundary (punctuation runs) borrow their neighbours' edges
+        if span[i] is None:
+            prev = next((span[j][1] for j in range(i - 1, -1, -1) if span[j]), 0.0)
+            nxt = next((span[j][0] for j in range(i + 1, len(span)) if span[j]), prev + 0.3)
+            span[i] = (prev, max(prev + 0.05, nxt))
+    return [(round(a, 3), round(b, 3)) for a, b in span]
+
+
+async def _edge(text: str, voice: str, lang: str, out_path: Path, speed: float = 1.0) -> float:
+    import json as _json
+    import edge_tts
+    from services.media import ffprobe_duration
+
+    if not voice or "Neural" not in voice:
+        voice = (EDGE_VOICES.get(lang) or EDGE_VOICES["en"])[0]
+    rate = int(round((max(0.5, min(2.0, float(speed or 1.0))) - 1.0) * 100))
+    comm = edge_tts.Communicate(text[:3000], voice, rate=f"{rate:+d}%", boundary="WordBoundary")
+    marks, tmp = [], out_path.with_name(out_path.stem + ".edge.mp3")
+
+    async def run():
+        with open(tmp, "wb") as fh:
+            async for ch in comm.stream():
+                if ch["type"] == "audio":
+                    fh.write(ch["data"])
+                elif ch["type"] == "WordBoundary":
+                    marks.append(ch)
+
+    try:
+        await asyncio.wait_for(run(), timeout=EDGE_TIMEOUT)
+        if not tmp.exists() or tmp.stat().st_size < 1000:
+            raise RuntimeError("edge returned no audio")
+        tmp.replace(out_path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    dur = ffprobe_duration(out_path)
+    if marks:
+        Path(str(out_path) + ".words.json").write_text(_json.dumps(
+            {"text": text, "times": _boundary_times(text, marks), "src_duration": dur}, ensure_ascii=False))
+    return dur
 
 
 # ---------------- IMAGE ----------------

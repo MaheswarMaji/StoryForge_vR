@@ -11,10 +11,11 @@ HEARTBEAT = {"last_beat": None, "active": 0, "workers": 0}
 HANDLERS = {}
 PRIORITY = {"produce": 0, "publish": 0, "improve": 0, "script": 1, "script_segment": 1,
             "segment_fix": 1, "edit_request": 1,
-            "ocr": 2, "segment": 2, "news": 3, "engagement": 3}
+            "ocr": 2, "segment": 2, "news": 3, "engagement": 3, "translate": 1, "variants": 1}
 FAILURE_COLLECTION = {"ocr": "books", "segment": "books", "script": "stories",
                       "script_segment": "stories",
-                      "produce": "stories", "segment_fix": "stories", "edit_request": "stories"}
+                      "produce": "stories", "segment_fix": "stories", "edit_request": "stories",
+                      "translate": "stories"}
 CANCELLED = set()          # job ids cancelled while running (same-process workers)
 QUEUE_PAUSED = {"paused": False}
 
@@ -79,7 +80,7 @@ async def _settle_tokens(job, ok: bool, reason: str = ""):
     import credits
     try:
         if ok:
-            await credits.consume_reservation(reservation_id)
+            await credits.consume_reservation(reservation_id, job.get("_id", ""))
         else:
             await credits.release_reservation(reservation_id, reason)
     except Exception as e:
@@ -120,7 +121,11 @@ async def _execute_job(job, idx):
             raise RuntimeError(f"no handler for job type {job['type']}")
 
         async def setp(progress, stage, jid=job_id):
-            await _update(jid, progress=int(progress), stage=stage)
+            # heartbeat_at lets the health check tell a slow job from a stuck one
+            fields = {"stage": stage, "heartbeat_at": now()}
+            if progress is not None:
+                fields["progress"] = int(progress)
+            await _update(jid, **fields)
 
         await handler(job, setp)
         await _update(job_id, status="done", progress=100, stage="complete", finished_at=now())

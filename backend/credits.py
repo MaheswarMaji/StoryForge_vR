@@ -15,6 +15,7 @@ SIGNUP_BONUS = "SIGNUP_BONUS"
 VIDEO_RESERVE = "VIDEO_RESERVE"
 VIDEO_CONSUME = "VIDEO_CONSUME"
 VIDEO_REFUND = "VIDEO_REFUND"
+VIDEO_PARTIAL_REFUND = "VIDEO_PARTIAL_REFUND"
 RECHARGE = "RECHARGE"
 COUPON = "COUPON"
 ADMIN_ADJUSTMENT = "ADMIN_ADJUSTMENT"
@@ -108,15 +109,34 @@ def costs() -> dict:
 
 
 # ---------------- Video charging (reserve -> consume | release) ----------
-async def reserve_for_video(user_id: str, story_id: str) -> dict:
-    """Debit the per-video cost up front (402 if insufficient) and record a
+async def quote_for(story: dict) -> dict:
+    """Itemised token price for rendering this story now (see pricing.video_quote)."""
+    import pricing
+    from pipeline import clip_engine, pending_clip_scenes
+    from services import studio_video
+
+    source = await key_source(story.get("owner_id") or "") if story.get("owner_id") else SOURCE_PLATFORM
+    pending = await pending_clip_scenes(story)
+    cloud_source = ""
+    if clip_engine(story) == "cloud":
+        from services import cloud_video, keys
+        vault = await keys.load_for_owner(story.get("owner_id") or "") if story.get("owner_id") else {}
+        cloud_source = cloud_video.resolve_key(vault)[1]
+    return pricing.video_quote(story, source, len(pending), clip_engine(story), studio_video.settings()["res"],
+                               cloud_key_source=cloud_source)
+
+
+async def reserve_for_video(user_id: str, story: dict) -> dict:
+    """Debit the quoted cost up front (402 if insufficient) and record a
     reservation that is later consumed (success) or released (failure/cancel)."""
-    source = await key_source(user_id)
-    amount = video_cost(source)
+    story_id = story["_id"]
+    q = await quote_for(story)
+    source, amount = q["key_source"], q["total"]
     row = await debit(user_id, amount, VIDEO_RESERVE, story_id=story_id,
-                      reference="Reserved for video", metadata={"key_source": source})
+                      reference="Reserved for video", metadata={"key_source": source, "quote": q["lines"]})
     res = {"id": row["id"], "user_id": user_id, "story_id": story_id, "amount": amount,
-           "key_source": source, "status": "RESERVED", "created_at": now_iso()}
+           "key_source": source, "per_clip": q["per_clip"], "clips": q["clips"], "lines": q["lines"],
+           "status": "RESERVED", "created_at": now_iso()}
     await db.video_reservations.insert_one(dict(res))
     await audit("TOKENS_RESERVED", user_id=user_id, reference=story_id, amount=amount,
                 key_source=source)
@@ -132,8 +152,9 @@ async def _settle(reservation_id: str, status: str):
         {"$set": {"status": status, "settled_at": now_iso()}})
 
 
-async def consume_reservation(reservation_id: str) -> None:
-    """Mark reserved tokens as consumed (accounting only; tokens already debited)."""
+async def consume_reservation(reservation_id: str, job_id: str = "") -> None:
+    """Mark reserved tokens as consumed (accounting only; tokens already debited), then refund
+    every charged AI clip scene that fell back to a still during this job."""
     res = await _settle(reservation_id, "CONSUMED")
     if not res:
         return
@@ -145,6 +166,22 @@ async def consume_reservation(reservation_id: str) -> None:
                                   "key_source": res.get("key_source")})
     await audit("TOKENS_CONSUMED", user_id=res["user_id"],
                 reference=res.get("story_id"), amount=res["amount"])
+    await _refund_fallback_clips(res, job_id)
+
+
+async def _refund_fallback_clips(res: dict, job_id: str):
+    per, charged = int(res.get("per_clip") or 0), int(res.get("clips") or 0)
+    if per <= 0 or charged <= 0 or not job_id:
+        return
+    story = await db.stories.find_one({"_id": res.get("story_id")}, {"media.clip_report": 1})
+    report = ((story or {}).get("media") or {}).get("clip_report") or {}
+    fell = sorted(int(r["index"]) + 1 for r in report.values()
+                  if r.get("job_id") == job_id and r.get("status") != "animated")
+    n = min(len(fell), charged)
+    if n:
+        await credit(res["user_id"], n * per, VIDEO_PARTIAL_REFUND, story_id=res.get("story_id"),
+                     reference=f"Refund: {n} clip scene(s) fell back to stills (scene {', '.join(map(str, fell[:n]))})",
+                     metadata={"reservation_id": res["id"], "scenes": fell[:n]})
 
 
 async def release_reservation(reservation_id: str, reason: str = "video failed") -> None:

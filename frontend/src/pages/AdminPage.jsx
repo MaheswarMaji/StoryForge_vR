@@ -9,6 +9,8 @@ import {
 import { toast } from "sonner";
 import AdminWallet from "@/components/AdminWallet";
 import AdminAccess from "@/components/AdminAccess";
+import MusicLibrary from "@/components/MusicLibrary";
+import SystemHealth from "@/components/SystemHealth";
 
 const num = (n) => (n || 0).toLocaleString("en-IN");
 const dur = (s) => (s ? `${Math.floor(s / 60)}m ${Math.round(s % 60)}s` : "—");
@@ -305,9 +307,13 @@ export default function AdminPage() {
         <button data-testid="admin-refresh-button" onClick={refresh} className="rounded-full border border-white/10 bg-[#12141F] px-4 py-2 text-xs text-slate-300 hover:bg-white/5">Refresh</button>
       </div>
 
+      <SystemHealth />
+
       <AdminAccess />
 
       <AdminWallet />
+
+      <MusicLibrary />
 
       <LiveYouTubeCard live={live} liveErr={liveErr} forcing={forcing} onForce={forceLive} onReconnect={reconnectYouTube} />
 

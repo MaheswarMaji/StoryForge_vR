@@ -106,7 +106,7 @@ def _yt_client(scopes=None):
 
 
 def yt_upload(video_path: Path, title: str, description: str, tags, is_kids: bool,
-              thumb_path: Path = None, privacy: str = "public") -> dict:
+              thumb_path: Path = None, privacy: str = "public", shorts: bool = True) -> dict:
     from googleapiclient.http import MediaFileUpload
 
     yt = _yt_client()
@@ -127,7 +127,8 @@ def yt_upload(video_path: Path, title: str, description: str, tags, is_kids: boo
                                 media_body=MediaFileUpload(str(thumb_path))).execute()
         except Exception as e:
             print(f"[social] thumbnail set failed: {str(e)[:120]}")
-    return {"video_id": video_id, "url": f"https://www.youtube.com/shorts/{video_id}"}
+    url = f"https://www.youtube.com/shorts/{video_id}" if shorts else f"https://www.youtube.com/watch?v={video_id}"
+    return {"video_id": video_id, "url": url}
 
 
 def yt_list_comments(video_id: str, max_results: int = 50):

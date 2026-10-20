@@ -31,6 +31,18 @@ class Settings:
     # Per-video cost by key source: the owner's own provider keys vs platform.
     VIDEO_COST_USER_KEY = int(os.environ.get("VIDEO_COST_USER_KEY", "25"))
     VIDEO_COST_PLATFORM_KEY = int(os.environ.get("VIDEO_COST_PLATFORM_KEY", "50"))
+    # Cost-based pricing (tokens). Base = the VIDEO_COST_* above for slide / storyboard / clip videos.
+    VIDEO_COST_STOCK = int(os.environ.get("VIDEO_COST_STOCK", "10"))              # stock footage: no generation at all
+    VIDEO_COST_LANGUAGE = int(os.environ.get("VIDEO_COST_LANGUAGE", "15"))        # language version reusing visuals
+    PARALLAX_EXTRA = int(os.environ.get("VIDEO_COST_PARALLAX_EXTRA", "10"))      # CPU living stills
+    CLONE_VOICE_EXTRA = int(os.environ.get("VIDEO_COST_CLONE_VOICE_EXTRA", "10"))
+    CLIP_COST_STUDIO = int(os.environ.get("CLIP_COST_PER_SCENE_STUDIO", "15"))   # ~20 GPU-min per scene
+    CLIP_COST_STUDIO_720 = int(os.environ.get("CLIP_COST_PER_SCENE_STUDIO_720", "35"))
+    CLIP_COST_VEO = int(os.environ.get("CLIP_COST_PER_SCENE_VEO", "5"))          # owner's own Gemini key pays Google
+    # Cloud clips (fal.ai) on the platform key: tokens per second of video, by model; own FAL_KEY: flat per scene
+    CLOUD_TOKENS_PER_SEC = {m: int(os.environ.get(f"CLOUD_CLIP_TOKENS_PER_SEC_{m.upper()}", d))
+                            for m, d in (("minimax_h3", "7"), ("wan3", "12"), ("kling3", "14"), ("seedance25", "55"))}
+    CLOUD_OWN_KEY_PER_SCENE = int(os.environ.get("CLIP_COST_PER_SCENE_CLOUD_OWN_KEY", "5"))
     # Usage-credit pricing is the final amount charged to the customer.
     # Tax must not be added or represented unless the merchant is registered
     # and the invoicing flow has been reviewed for compliance.
