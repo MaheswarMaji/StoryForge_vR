@@ -8,6 +8,7 @@ import RenderPanel from "@/components/RenderPanel";
 import VersionsPanel from "@/components/VersionsPanel";
 import VariantsPanel from "@/components/VariantsPanel";
 import CharacterQCPanel from "@/components/CharacterQCPanel";
+import DirectorPanel from "@/components/DirectorPanel";
 import { BEATS, beatMeta, MODES, modeLabel, PIPELINE_STEPS, PRODUCIBLE, pipelineStepIndex, statusMeta } from "@/lib/ui";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -17,7 +18,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from 
 import { toast } from "sonner";
 import { StoryEngineControls, GenerationDiagnostics, StudioStoryPanel } from '../components/MediaEngines';
 
-const CAMERAS = { zoom_in: "Zoom In", zoom_out: "Zoom Out", pan_left: "Pan Left", pan_right: "Pan Right", static: "Static" };
+const CAMERAS = { zoom_in: "Zoom In", zoom_out: "Zoom Out", pan_left: "Pan Left", pan_right: "Pan Right", tilt_up: "Tilt Up", tilt_down: "Tilt Down", orbit: "Orbit", crane_up: "Crane Up", dolly_follow: "Dolly Follow", handheld: "Handheld", static: "Static" };
 
 function StoryHeader({ story, channel, chunks, busy, genScript, produce }) {
   return (
@@ -240,7 +241,18 @@ function CharacterPanel({ story, media, busy, onSave }) {
         )}
         <div className="mt-3 flex flex-wrap gap-2 text-[11px] text-slate-400">
           {(story.characters || []).map((c, i) => (
-            <span key={`char-${c.name || i}`} className="rounded-full bg-black/30 px-3 py-1">{c.name}: {c.description}</span>
+            <span key={`char-${c.name || i}`} className="rounded-full bg-black/30 px-3 py-1">
+              {c.library_id && <span title="From your character library" className="mr-1 text-amber-300">★</span>}
+              {c.name}: {c.description}
+              {c.id && !c.library_id && (
+                <button data-testid={`save-char-${c.id}`} title="Save this character (description + studio portrait) to your library" className="ml-2 text-amber-300 hover:underline"
+                  onClick={() => api.post(`/stories/${story.id}/characters/${c.id}/save-to-library`)
+                    .then((r) => toast.success(`${r.data.name} saved to your character library${r.data.has_portrait ? " with its portrait" : ""}`))
+                    .catch((e) => toastApiError(e, "Could not save"))}>
+                  Save to library
+                </button>
+              )}
+            </span>
           ))}
         </div>
       </div>
@@ -254,7 +266,7 @@ function CharacterPanel({ story, media, busy, onSave }) {
   );
 }
 
-function SegmentRow({ chunk, i, media, editing, drafts, setDraft, regen, busy, storyId }) {
+function SegmentRow({ chunk, i, media, editing, drafts, setDraft, regen, busy, storyId, isClip }) {
   const bm = beatMeta(chunk.beat);
   return (
     <div key={chunk.chunk_id ?? `seg-${i}`} data-testid={`story-beat-${chunk.beat}`} className={`rise rounded-2xl border p-5 ${bm.cls}`}>
@@ -262,6 +274,8 @@ function SegmentRow({ chunk, i, media, editing, drafts, setDraft, regen, busy, s
         <Badge className={`${bm.text} border ${bm.border} bg-black/30 text-[11px] font-semibold uppercase tracking-wider`}>{bm.label}</Badge>
         <span className="font-mono2 text-[11px] text-slate-400">segment {i + 1} · ~10s · {bm.hint}</span>
         <span className="ml-auto flex items-center gap-2">
+          {chunk.shot && <span className="rounded-full bg-black/30 px-3 py-1 text-[11px] text-slate-300">{chunk.shot.replace(/_/g, " ")}</span>}
+          {chunk.group !== undefined && chunk.group !== null && <span className="rounded-full bg-violet-500/15 px-3 py-1 text-[11px] text-violet-200">shot {Number(chunk.shot_index) + 1}/{chunk.shots_in_group}</span>}
           <span className="rounded-full bg-black/30 px-3 py-1 text-[11px] text-slate-300">{CAMERAS[chunk.camera] || chunk.camera}</span>
           <span className="rounded-full bg-black/30 px-3 py-1 text-[11px] text-slate-300">{chunk.emotion}</span>
         </span>
@@ -320,6 +334,7 @@ function SegmentRow({ chunk, i, media, editing, drafts, setDraft, regen, busy, s
               <Button data-testid={`regenerate-segment-visual-button-${i}`} size="sm" variant="outline" className="border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/10" disabled={busy} onClick={() => regen(i, "visual")}>
                 <Sparkles className="mr-1.5 h-3.5 w-3.5" /> Image / clip
               </Button>
+              <DirectorPanel storyId={storyId} chunk={chunk} i={i} frame={media.frames?.[i]} disabled={busy} isClip={isClip} />
             </div>
           </div>
         </div>
@@ -581,7 +596,7 @@ export default function StoryDetailPage() {
             </div>
             {chunks.map((c, i) => (
               <SegmentRow key={c.chunk_id ?? `seg-${i}`} chunk={c} i={i} media={media}
-                editing={editing} drafts={drafts} setDraft={setDraft} regen={regen} busy={busy || story.status === 'rendering'} storyId={id} />
+                editing={editing} drafts={drafts} setDraft={setDraft} regen={regen} busy={busy || story.status === 'rendering'} storyId={id} isClip={story.mode === "clip"} />
             ))}
           </div>
         </>

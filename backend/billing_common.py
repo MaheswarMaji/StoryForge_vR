@@ -35,6 +35,8 @@ class Settings:
     VIDEO_COST_STOCK = int(os.environ.get("VIDEO_COST_STOCK", "10"))              # stock footage: no generation at all
     VIDEO_COST_LANGUAGE = int(os.environ.get("VIDEO_COST_LANGUAGE", "15"))        # language version reusing visuals
     PARALLAX_EXTRA = int(os.environ.get("VIDEO_COST_PARALLAX_EXTRA", "10"))      # CPU living stills
+    MOTION_TRANSFER_EXTRA = int(os.environ.get("VIDEO_COST_MOTION_TRANSFER_EXTRA", "25"))  # per scene, Wan Animate ~25 GPU-min
+    LIPSYNC_EXTRA = int(os.environ.get("VIDEO_COST_LIPSYNC_EXTRA", "10"))        # per talking scene, LatentSync ~5 GPU-min
     CLONE_VOICE_EXTRA = int(os.environ.get("VIDEO_COST_CLONE_VOICE_EXTRA", "10"))
     CLIP_COST_STUDIO = int(os.environ.get("CLIP_COST_PER_SCENE_STUDIO", "15"))   # ~20 GPU-min per scene
     CLIP_COST_STUDIO_720 = int(os.environ.get("CLIP_COST_PER_SCENE_STUDIO_720", "35"))

@@ -57,6 +57,11 @@ Things only you can do (dashboards, accounts, decisions). Tick them off as you g
 - [ ] Review the 14B clip-model rollout (PASS, live): `ops/rollout_a14b_report.md` and `~/studio/projects/storyforge_clips/_ab_a14b/s02_v2/compare.jpg`.
 - [x] Job queue resumed 2026-10-19 (it had been paused; the waiting news fetch ran).
 
+## Operations (2026-10-20)
+- [x] Core split applied 2026-10-20: shared Ollama (NyAI + StoryForge + studio) pinned to cores 0-29; RLKB's own numactl layout untouched (`ops/cpu_allocation_20261020.md`, rollback inside).
+- [ ] RLKB: Google prepaid credit for the Gemini worker is used up (RLKB health amber) — top up if you want that pass to continue.
+- [x] Health monitoring live: checks every 5 min, Telegram when red 30 min, digest 08:05 IST (Admin → System health).
+
 ## Repo
 - [ ] Merge branch `wallet-access-social-accounts` into `main` if you keep committing to main:
   `git checkout main && git merge --ff-only wallet-access-social-accounts`.
@@ -66,3 +71,14 @@ Things only you can do (dashboards, accounts, decisions). Tick them off as you g
   `REACT_APP_BACKEND_URL` and a test session because `AUTH_REQUIRED=true`.
 
 _Last updated: 2026-10-18_
+
+## OpenArt-derived features (2026-10-20)
+- [ ] **Character Library** (menu → Character Library): add your recurring deities/heroes once (description +
+      generated or uploaded portrait). Stories that name them reuse that look automatically.
+- [ ] Prices for the new GPU extras (in `backend/.env`, tokens per scene): `VIDEO_COST_MOTION_TRANSFER_EXTRA=25`,
+      `VIDEO_COST_LIPSYNC_EXTRA=10`. Both are refunded when the feature could not be applied.
+- [ ] Optional: upload real recorded sound effects (Admin API `POST /api/admin/sfx`, tag + licence) — until then
+      SFX are synthesised (fine for wind/fire/rumble/rain, basic for bells/conch/crowd).
+- [ ] Smart Shot (`multishot`) is OFF by default: turn it on per story ("key" = hook/twist/climax/action scenes) —
+      it increases the number of stills/clips and therefore GPU time and clip tokens.
+- [ ] Read the Dhundhumar end-to-end review: `ops/e2e_dhundhumar_report.md` (script-stage fixes applied).

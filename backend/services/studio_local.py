@@ -306,7 +306,8 @@ def build_request(story, channel, project_id, prefs_refs=None, allow_unresolved=
         prompt=chunk.get("image_prompt") or chunk.get("visual")
         if not isinstance(prompt,str) or not prompt.strip() or len(prompt)>3000:
             raise ProviderFailure(f"Scene {i+1}: image_prompt/visual must contain 1..3000 characters.", code="INVALID_REQUEST")
-        scenes.append({"id":f"S{i+1:03d}","cast":cast,"image_prompt":prompt.strip()})
+        from services import shots
+        scenes.append({"id":f"S{i+1:03d}","cast":cast,"image_prompt":shots.with_shot(chunk, prompt.strip())})
     result={"project_id":project_id,"style":style,"characters":{k:d for k,_,d in chars},"scenes":scenes}
     refs=_safe_references(prefs_refs or {},set(result['characters']))
     if len(refs)!=len(prefs_refs or {}):
@@ -423,6 +424,23 @@ async def resolved_request(story, channel, project, refs, base):
 
 
 # ───────────────────────────────── reference path safety ─────────────────────
+
+def _library_refs(story: dict) -> dict:
+    """story.library_refs ({character id: portrait}) re-keyed to the batch's character keys (characters_from slugs)."""
+    lib = story.get("library_refs") or {}
+    if not lib:
+        return {}
+    rows = [c for c in story.get("characters") or []
+            if isinstance(c, dict) and (c.get("name") or "").strip() and (c.get("description") or "").strip()]
+    try:
+        keys = [k for k, _, _ in characters_from(story)]
+    except ProviderFailure:
+        return {}
+    if len(keys) != len(rows):
+        return {}
+    return {key: lib[c.get("id")] for key, c in zip(keys, rows)
+            if c.get("library_id") and c.get("id") in lib and Path(lib[c["id"]]).is_file()}
+
 
 def _safe_references(refs: dict, keys: set) -> dict:
     root, _, _ = paths()
@@ -735,6 +753,8 @@ async def generate_image(prompt, out_path, config, segment=None):
     channel  = await db.channels.find_one({"_id": story.get("channel_id")}) or {}
     prefs_doc= await db.story_engines.find_one({"_id": story_id}) or {}
     refs     = ((prefs_doc.get("studio") or {}).get("references")) or {}
+    # character library portraits (story.library_refs) for characters still in the story; an explicit engine ref wins
+    refs     = {**_library_refs(story), **refs}
     project  = f"storyforge_{_safe_id(story_id)}"
     base     = root / "projects" / project / "stills_v011"
     request  = await resolved_request(story, channel, project, refs, base)

@@ -319,8 +319,9 @@ async def put_scheduler(body: SchedulerBody):
 
 
 class SegmentRegenerateBody(BaseModel):
-    kind: str = "all"  # script | voice | visual | all
-    notes: str = ""    # optional review comments (used by the Studio image worker)
+    kind: str = "all"  # script | voice | visual | all | motion (re-take the clip) | edit (image edit, see `edit`)
+    notes: str = ""    # review comments (Studio image worker) / motion direction for kind=motion
+    edit: dict = {}    # kind=edit: {"op": edit|background|relight|inpaint, "prompt": str, "box": [x1,y1,x2,y2] 0-1000}
 
 
 @router.post("/stories/{story_id}/segments/{index}/regenerate")
@@ -330,11 +331,162 @@ async def regen_segment(story_id: str, index: int, request: Request, body: Optio
     if index < 0 or index >= len(chunks):
         raise HTTPException(400, "invalid segment index")
     kind = (body.kind if body else "all").strip().lower()
-    if kind not in {"script", "voice", "visual", "all"}:
-        raise HTTPException(400, "kind must be script|voice|visual|all")
-    job_id = await enqueue("segment_fix", story_id, f"Regenerate {kind} · segment {index + 1}",
-                           payload={"index": index, "kind": kind, "notes": (body.notes if body else "").strip()[:2000]})
+    from pipeline import EDIT_OPS, REGEN_KINDS
+    if kind not in REGEN_KINDS:
+        raise HTTPException(400, f"kind must be {'|'.join(sorted(REGEN_KINDS))}")
+    edit = {}
+    if kind == "edit":
+        e = body.edit or {}
+        edit = {"op": str(e.get("op") or "edit"), "prompt": str(e.get("prompt") or "").strip()[:800], "box": e.get("box")}
+        if edit["op"] not in EDIT_OPS or not edit["prompt"]:
+            raise HTTPException(400, f"image edit needs op ({'|'.join(EDIT_OPS)}) and a prompt")
+        if edit["op"] == "inpaint" and not (isinstance(edit["box"], list) and len(edit["box"]) == 4
+                                             and all(isinstance(v, (int, float)) and 0 <= v <= 1000 for v in edit["box"])):
+            raise HTTPException(400, "inpaint needs box [x1, y1, x2, y2] in 0-1000")
+    if kind in {"motion", "edit"} and s.get("mode") == "stock":
+        raise HTTPException(400, "stock-footage scenes have no generated still to edit or animate")
+    job_id = await enqueue("segment_fix", story_id, f"{'Image edit' if kind == 'edit' else 'Regenerate ' + kind} · segment {index + 1}",
+                           payload={"index": index, "kind": kind, "notes": (body.notes if body else "").strip()[:2000], "edit": edit})
+    if not job_id:
+        raise HTTPException(409, "this story already has a scene job queued — wait for it to finish")
     return {"job_id": job_id}
+
+
+class SceneEditBody(BaseModel):
+    voiceover: Optional[str] = None
+    visual: Optional[str] = None
+    video_prompt: Optional[str] = None
+    shot: Optional[str] = None
+    camera: Optional[str] = None
+    sfx: Optional[list[str]] = None
+    cast: Optional[list[str]] = None
+    lipsync: Optional[bool] = None     # talking character: the clip's mouth follows the narration (clip mode)
+
+
+@router.patch("/stories/{story_id}/scenes/{index}")
+async def edit_scene(story_id: str, index: int, body: SceneEditBody, request: Request):
+    """Director: change one scene's fields. Media that depend on a changed field are dropped so only that scene
+    re-renders (voiceover → narration + clip; picture fields → still + clip; camera → clip; sfx → final mix only)."""
+    from pipeline import _invalidate_caches
+    from services import sfx, shots
+    s = await _owned_story(request, story_id)
+    if s.get("status") in ("rendering", "scripting"):
+        raise HTTPException(409, "wait for the active job to finish")
+    chunks = (s.get("script") or {}).get("chunks") or []
+    if not 0 <= index < len(chunks):
+        raise HTTPException(400, "invalid scene index")
+    ch, patch = chunks[index], body.model_dump(exclude_none=True)
+    if "shot" in patch and patch["shot"] not in shots.SHOTS and patch["shot"] != "":
+        raise HTTPException(400, f"shot must be one of {', '.join(shots.SHOTS)}")
+    if "camera" in patch and patch["camera"] not in shots.CAMERAS:
+        raise HTTPException(400, f"camera must be one of {', '.join(shots.CAMERAS)}")
+    if "sfx" in patch:
+        patch["sfx"] = [t for t in patch["sfx"] if t in sfx.TAGS][:2]
+    if "cast" in patch:
+        ids = {c.get("id") for c in s.get("characters") or []}
+        if any(c not in ids for c in patch["cast"]) or len(patch["cast"]) > 4:
+            raise HTTPException(400, "cast must be 0-4 ids of this story's characters")
+    for k in ("voiceover", "visual", "video_prompt"):
+        if k in patch:
+            patch[k] = patch[k].strip()[:2500]
+    if patch.get("voiceover") == "":
+        raise HTTPException(400, "voiceover cannot be empty")
+    if patch.get("lipsync") and s.get("mode") != "clip":
+        raise HTTPException(400, "lip-sync needs AI video clips mode (it animates the speaking character's mouth)")
+    changed = {k for k, v in patch.items() if ch.get(k) != v}
+    if not changed:
+        return {"changed": []}
+    ch.update(patch)
+    media_dir = MEDIA_ROOT
+    if changed & {"voiceover"}:
+        (media_dir / "audio" / story_id / f"{index:02d}.mp3").unlink(missing_ok=True)
+    if changed & {"visual", "video_prompt", "shot", "cast"}:
+        _invalidate_caches(story_id, {index})
+    elif changed & {"voiceover", "camera", "lipsync"}:
+        (media_dir / "clips" / story_id / f"{index:02d}.mp4").unlink(missing_ok=True)
+    await db.stories.update_one({"_id": story_id}, {"$set": {
+        f"script.chunks.{index}": ch, "updated_at": utcnow(),
+        **({"status": "edits_requested", "stage": f"Scene {index + 1} edited — re-render to apply"}
+           if s.get("status") in ("in_review", "approved", "needs_rework") else {})},
+        "$push": {"edit_requests": {"notes": f"director edit scene {index + 1}: {', '.join(sorted(changed))}",
+                                    "segments": [index], "at": utcnow()}}})
+    return {"changed": sorted(changed)}
+
+
+@router.post("/stories/{story_id}/scenes/{index}/motion-reference")
+async def upload_motion_reference(story_id: str, index: int, request: Request, file: UploadFile = File(...)):
+    """Motion transfer (roadmap #10): a short video of the movement (a person dancing, fighting, gesturing…); the
+    scene's character performs it (Wan2.2-Animate on the studio GPU). Clip mode, local studio engine."""
+    import hashlib
+    from pipeline import clip_engine
+    from services import media, studio_video
+    s = await _owned_story(request, story_id)
+    if s.get("status") in ("rendering", "scripting"):
+        raise HTTPException(409, "wait for the active job to finish")
+    if s.get("mode") != "clip" or clip_engine(s) != "studio":
+        raise HTTPException(400, "motion transfer needs AI video clips mode with the Local Studio engine")
+    if not studio_video.motion_available():
+        raise HTTPException(503, "motion transfer is not installed on this server")
+    chunks = (s.get("script") or {}).get("chunks") or []
+    if not 0 <= index < len(chunks):
+        raise HTTPException(400, "invalid scene index")
+    data = await file.read()
+    if len(data) > 60 * 1024 * 1024:
+        raise HTTPException(413, "motion reference must be under 60 MB")
+    d = MEDIA_ROOT / "motion_refs" / story_id
+    d.mkdir(parents=True, exist_ok=True)
+    tmp = d / f"upload-{index:02d}{Path(file.filename or 'x.mp4').suffix.lower()[:6]}"
+    tmp.write_bytes(data)
+    dur = media.ffprobe_duration(tmp)
+    if not dur or dur < 1.0:
+        tmp.unlink(missing_ok=True)
+        raise HTTPException(400, "that file is not a playable video (min 1 s)")
+    name = f"{index:02d}-{hashlib.sha256(data).hexdigest()[:10]}.mp4"
+    await media.run_ffmpeg("ffmpeg", "-y", "-i", str(tmp), "-an", "-t", "10", "-vf", "scale=-2:960", "-c:v", "libx264",
+                           "-crf", "18", "-pix_fmt", "yuv420p", str(d / name))
+    tmp.unlink(missing_ok=True)
+    chunks[index]["motion_ref"] = name
+    (MEDIA_ROOT / "clips" / story_id / f"{index:02d}.mp4").unlink(missing_ok=True)
+    await db.stories.update_one({"_id": story_id}, {"$set": {f"script.chunks.{index}": chunks[index], "updated_at": utcnow()}})
+    return {"motion_ref": name, "seconds": round(min(dur, 10.0), 1)}
+
+
+@router.delete("/stories/{story_id}/scenes/{index}/motion-reference")
+async def delete_motion_reference(story_id: str, index: int, request: Request):
+    s = await _owned_story(request, story_id)
+    chunks = (s.get("script") or {}).get("chunks") or []
+    if not 0 <= index < len(chunks) or not chunks[index].get("motion_ref"):
+        raise HTTPException(404, "no motion reference on this scene")
+    (MEDIA_ROOT / "motion_refs" / story_id / chunks[index].pop("motion_ref")).unlink(missing_ok=True)
+    (MEDIA_ROOT / "clips" / story_id / f"{index:02d}.mp4").unlink(missing_ok=True)
+    await db.stories.update_one({"_id": story_id}, {"$set": {f"script.chunks.{index}": chunks[index], "updated_at": utcnow()}})
+    return {"ok": True}
+
+
+@router.post("/stories/{story_id}/scenes/{index}/split")
+async def split_scene(story_id: str, index: int, request: Request):
+    """Director: Smart Shot one scene — 2 framed shots (wide, then close/low angle) cut on a sentence boundary."""
+    from services import multishot
+    s = await _owned_story(request, story_id)
+    if s.get("status") in ("rendering", "scripting"):
+        raise HTTPException(409, "wait for the active job to finish")
+    chunks = (s.get("script") or {}).get("chunks") or []
+    if not 0 <= index < len(chunks):
+        raise HTTPException(400, "invalid scene index")
+    new, mapping = multishot.expand(chunks, s.get("characters") or [], only={index})
+    if len(new) == len(chunks):
+        raise HTTPException(400, "this scene's narration is too short to cut into shots (needs two sentences of 5+ words)")
+    if len(new) > 24:
+        raise HTTPException(400, "a story can have at most 24 scenes")
+    multishot.renumber_media(story_id, mapping)
+    remap = lambda xs: sorted({n for i in xs if i in mapping for n in mapping[i]})
+    upd = {"script.chunks": new, "updated_at": utcnow(), "media.frame_qc": {}, "media.clip_report": {}}
+    if s.get("clip_scenes"):
+        upd["clip_scenes"] = remap(s["clip_scenes"])
+    if s.get("status") in ("in_review", "approved", "needs_rework"):
+        upd.update(status="edits_requested", stage=f"Scene {index + 1} split into {len(mapping[index])} shots — re-render to apply")
+    await db.stories.update_one({"_id": story_id}, {"$set": upd})
+    return {"shots": mapping[index], "scenes": len(new)}
 
 
 @router.post("/stories/{story_id}/improve")
@@ -366,6 +518,13 @@ class CreateBody(BaseModel):
     clip_engine: str = "studio"  # clip mode: studio | gemini_veo | cloud
     clip_cloud_model: str = ""   # cloud engine: services/cloud_video.MODELS key
     create_mode: str = "auto"  # auto (parse-verbatim / AI-write) | segment (LLM segment existing script)
+    library_characters: list[str] = []  # character library ids to cast (AI-written stories start with them)
+    template: str = ""                  # services/templates id (recorded on the story)
+
+
+def _template_id(body) -> str:
+    from services import templates
+    return body.template if getattr(body, "template", "") in templates.BY_ID else ""
 
 
 def _clip_fields(body, mode: str) -> dict:
@@ -472,7 +631,7 @@ async def create_story(body: CreateBody, request: Request):
                       owner_id=owner_id,
                       title_hindi=supplied_title, title_english=supplied_title[:100],
                       source="Pasted script — LLM segmented", category=cfg["name"],
-                      target_seconds=target, mode=mode, **_clip_fields(body, mode), render=render,
+                      target_seconds=target, mode=mode, **_clip_fields(body, mode), render=render, template=_template_id(body),
                       source_text=body.source_text.strip()[:20000],
                       emotional_tone=cfg["tone"][:60], target_audience=cfg["audience"],
                       visual_style=cfg["style_prefix"][:120], estimated_length=f"{target}s",
@@ -483,6 +642,13 @@ async def create_story(body: CreateBody, request: Request):
         return {"story_id": story.id, "job_id": job_id, "imported": False, "segmented": True,
                 "imported_segments": 0, "is_partial": False,
                 "missing": {"voiceover": [], "visual": [], "video_prompt": []}}
+
+    seeded = []
+    if body.library_characters and owner_id:
+        import re as _re
+        async for c in db.characters.find({"_id": {"$in": body.library_characters[:8]}, "owner_id": owner_id}):
+            cid = _re.sub(r"[^a-z0-9_]+", "_", c["name"].lower()).strip("_")[:30] or c["_id"]
+            seeded.append({"id": cid, "name": c["name"], "description": c.get("description", ""), "library_id": c["_id"]})
 
     parsed = parse_scene_script(body.source_text)
     supplied_title = body.title.strip() or ((parsed or {}).get("title") or "")
@@ -501,7 +667,7 @@ async def create_story(body: CreateBody, request: Request):
                   owner_id=owner_id,
                   title_hindi=supplied_title, title_english=supplied_title[:100],
                   source="Pasted script / prompt", category=cfg["name"],
-                  target_seconds=target, mode=mode, **_clip_fields(body, mode), render=render,
+                  target_seconds=target, mode=mode, **_clip_fields(body, mode), render=render, template=_template_id(body),
                   source_text=body.source_text.strip()[:20000],
                   emotional_tone=cfg["tone"][:60], target_audience=cfg["audience"],
                   visual_style=cfg["style_prefix"][:120], estimated_length=f"{target}s",
@@ -509,11 +675,13 @@ async def create_story(body: CreateBody, request: Request):
                   stage=(f"Loaded {len(parsed['chunks'])} supplied scenes"
                          + (" · gaps queued for AI fill" if parsed and parsed["is_partial"] else "")
                          if parsed else ""),
-                  script=script_payload,
+                  script=script_payload, characters=[] if parsed else seeded,
                   character_sheet={"anchor": bible, "text": bible, "locked": bool(bible),
                                    "visuals_stale": False, "version": 1} if parsed else {})
     await db.stories.insert_one(story.to_mongo())
     if parsed:
+        from services import character_library
+        await character_library.apply_to_story(story.id)
         return {"story_id": story.id, "job_id": None, "imported": True,
                 "imported_segments": len(parsed["chunks"]),
                 "is_partial": parsed["is_partial"],

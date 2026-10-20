@@ -12,6 +12,8 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Switch } from "@/components/ui/switch";
 import ClipOptions from "@/components/ClipOptions";
+import CastPicker from "@/components/CastPicker";
+import TemplateGallery from "@/components/TemplateGallery";
 import { toast } from "sonner";
 
 const fmtSize = (b) => (b > 1e6 ? `${(b / 1e6).toFixed(1)} MB` : `${Math.round((b || 0) / 1e3)} KB`);
@@ -51,7 +53,16 @@ function ScriptCreator({ title, channels, channelKey, setChannelKey, busy, setBu
   const [clipEngine, setClipEngine] = useState("studio");
   const [cloudModel, setCloudModel] = useState("minimax_h3");
   const [length, setLength] = useState(90);
+  const [cast, setCast] = useState([]);
+  const [template, setTemplate] = useState(null);
+  const [multishot, setMultishot] = useState("off");
   const navigate = useNavigate();
+  const applyTemplate = (t, prompt) => {
+    setTemplate(t); setSource(prompt); setMode(t.mode); setLength(t.length_seconds);
+    if (t.clip_coverage) setClipCoverage(t.clip_coverage);
+    if ((channels || []).some((c) => c.key === t.channel_key)) setChannelKey(t.channel_key);
+    toast.success(`${t.name} template applied — review the prompt, then create`);
+  };
 
   const submit = async () => {
     if (!source.trim()) {
@@ -62,7 +73,8 @@ function ScriptCreator({ title, channels, channelKey, setChannelKey, busy, setBu
     try {
       const { data } = await api.post("/stories/create", {
         title, source_text: source, channel_key: channelKey, length_seconds: length, mode,
-        clip_coverage: clipCoverage, clip_engine: clipEngine, clip_cloud_model: cloudModel,
+        clip_coverage: clipCoverage, clip_engine: clipEngine, clip_cloud_model: cloudModel, library_characters: cast,
+        template: template?.id || "", render: { ...(template?.render || {}), multishot },
       });
       toast.success(data.imported
         ? `${data.imported_segments} supplied scenes loaded exactly — no dialogue or visual regeneration`
@@ -77,6 +89,8 @@ function ScriptCreator({ title, channels, channelKey, setChannelKey, busy, setBu
 
   return (
     <>
+      <TemplateGallery onApply={applyTemplate} />
+
       <div>
         <label className="mb-1.5 block text-xs font-semibold uppercase tracking-wider text-slate-400">Script, dialogue &amp; visuals — or a prompt *</label>
         <Textarea data-testid="create-script-textarea" value={source} onChange={(e) => setSource(e.target.value)} rows={8}
@@ -123,6 +137,19 @@ function ScriptCreator({ title, channels, channelKey, setChannelKey, busy, setBu
             className="mt-3 w-full accent-amber-500" />
           <div className="mt-1 flex justify-between text-[10px] text-slate-500"><span>30s</span><span>2 min</span><span>4 min</span></div>
         </div>
+      </div>
+
+      <CastPicker value={cast} onChange={setCast} />
+
+      <div>
+        <label className="mb-2 block text-xs font-semibold uppercase tracking-wider text-slate-400">Smart Shot — cut long scenes into framed shots</label>
+        <div className="flex flex-wrap gap-2">
+          {[["off", "Off"], ["key", "Key scenes (hook, twist, climax)"], ["all", "Every long scene"]].map(([k, l]) => (
+            <button key={k} type="button" data-testid={`multishot-${k}`} onClick={() => setMultishot(k)}
+              className={`rounded-full border px-3 py-1 text-xs ${multishot === k ? "border-amber-400 bg-amber-500/15 text-amber-200" : "border-white/10 text-slate-400"}`}>{l}</button>
+          ))}
+        </div>
+        <p className="mt-1 text-[11px] text-slate-500">A wide shot then a close-up / low angle within one narrated scene — more cuts, more stills and clips (more GPU time and clip tokens).</p>
       </div>
 
       {mode === "clip" && <ClipOptions coverage={clipCoverage} setCoverage={setClipCoverage} engine={clipEngine} setEngine={setClipEngine} cloudModel={cloudModel} setCloudModel={setCloudModel} />}

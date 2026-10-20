@@ -2,8 +2,42 @@ import json
 
 from services.llm import (ask_json, ask_json_fast, ask_json_reasoning,
                           estimate_llm_cost, pick_creative_model)
+from services import sfx, shots
 from services.pipeline_guard import (normalize_metadata, normalize_qa,
                                      normalize_script)
+
+
+# Native script per narration language — a bare code ("hi") made the writer produce romanised Hinglish
+# (E2E Dhundhumar 2026-10-20); naming the script fixes it, and voiceover_script_ok() verifies it.
+SCRIPTS = {"hi": ("Hindi", "Devanagari (देवनागरी)", "\u0900-\u097f"), "mr": ("Marathi", "Devanagari (देवनागरी)", "\u0900-\u097f"),
+           "bn": ("Bengali", "Bengali script (বাংলা)", "\u0980-\u09ff"), "ta": ("Tamil", "Tamil script (தமிழ்)", "\u0b80-\u0bff"),
+           "te": ("Telugu", "Telugu script (తెలుగు)", "\u0c00-\u0c7f"), "gu": ("Gujarati", "Gujarati script (ગુજરાતી)", "\u0a80-\u0aff"),
+           "kn": ("Kannada", "Kannada script (ಕನ್ನಡ)", "\u0c80-\u0cff"), "ml": ("Malayalam", "Malayalam script (മലയാളം)", "\u0d00-\u0d7f"),
+           "pa": ("Punjabi", "Gurmukhi (ਗੁਰਮੁਖੀ)", "\u0a00-\u0a7f"), "ur": ("Urdu", "Urdu (Perso-Arabic) script", "\u0600-\u06ff")}
+
+
+def narration_language(code: str) -> str:
+    code = (code or "hi").lower()
+    if code not in SCRIPTS:
+        return "English" if code == "en" else code
+    name, script, _ = SCRIPTS[code]
+    return (f"{name}, written in {script} — never in Latin/Roman letters (no Hinglish transliteration); "
+            f"Sanskrit names also in {script.split(' (')[0]}")
+
+
+def voiceover_script_ok(script: dict, code: str) -> bool:
+    """True unless the voiceovers of a non-English script are mostly Latin letters."""
+    import re
+    if (code or "hi") not in SCRIPTS:
+        return True
+    text = " ".join(str(c.get("voiceover") or "") for c in (script or {}).get("chunks") or [])
+    native = len(re.findall(f"[{SCRIPTS[code or 'hi'][2]}]", text))
+    latin = len(re.findall(r"[A-Za-z]", text))
+    return native >= latin
+
+
+def script_language(story: dict, channel: dict) -> str:
+    return ((story.get("render") or {}).get("language") or channel.get("language") or "hi").lower()
 
 
 # ── System prompts ────────────────────────────────────────────────────────────
@@ -105,6 +139,10 @@ async def plan_cast(story: dict, channel: dict):
                    "conflict", "twist", "climax", "resolution", "moral",
                    "emotional_tone", "visual_style", "target_audience")
                   if story.get(k)}
+    # prompt-created stories carry the whole legend only in source_text — without it the planner sees just the title
+    # and invents a one-person cast (E2E Dhundhumar 2026-10-20: Kuvalashva, Dhundhu, Uttanka all missing)
+    if story.get("source_text"):
+        story_view["source"] = str(story["source_text"])[:4000]
 
     seed_block = ""
     if seeded:
@@ -159,6 +197,7 @@ async def write_script(story: dict, channel: dict, target_seconds: int = 90,
     else:
         n_chunks = max(3, round(target_seconds / 10))
     kids = channel.get("is_kids")
+    lang = script_language(story, channel)
     story_view = {k: v for k, v in story.items()
                   if k not in ("source_text", "script", "media")}
     source = (story.get("source_text") or "").strip()
@@ -192,6 +231,11 @@ async def write_script(story: dict, channel: dict, target_seconds: int = 90,
                 "Each chunk advances the story; if you cannot think of new text for "
                 "a chunk, DELETE that chunk rather than duplicate."
             )
+        if "too_many_lessons" in quality_nudge:
+            lines.append(f"- {quality_nudge['too_many_lessons']} chunks were lesson/CTA. Exactly ONE lesson chunk (the last); "
+                         "spend the other chunks on the story's events, conflict and climax.")
+        if "wrong_script" in quality_nudge:
+            lines.append(f"- Voiceovers were written in Latin letters. Write EVERY voiceover in {narration_language(lang)}.")
         if "chunk_count_out_of_range" in quality_nudge:
             actual, lo, hi = quality_nudge["chunk_count_out_of_range"]
             lines.append(
@@ -217,7 +261,7 @@ async def write_script(story: dict, channel: dict, target_seconds: int = 90,
     prompt = f"""Create a ~{target_seconds} second vertical video script for this story, for the channel "{channel.get('name')}".
 
 CHANNEL DIRECTION:
-- Narration language: {channel.get('language', 'hi')} (write voiceover text in this language & script)
+- Narration language: {narration_language(lang)}
 - Tone: {channel.get('tone')}
 - Safety: {"STRICT for kids (7+): no gore, no terrifying imagery, ghosts must be playful/gentle, moral must be kind" if kids else "General audience 13+: tension and mild darkness allowed, no explicit content"}
 - Visual style: {channel.get('style_prefix')}
@@ -229,13 +273,14 @@ STORY JSON:
 
 REQUIREMENTS:
 - EXACTLY {n_chunks} chunks of ~10 seconds each (total ≈ {target_seconds}s; may run ±15%).
-- Across the chunks, cover ALL SIX beats in order: hook (first chunk), story, twist, climax, action, lesson. Multiple chunks may share a beat (e.g. two 'story' chunks), but hook is only chunk 1 and lesson is the last chunk which must end with the CTA woven naturally.
+- Across the chunks, cover ALL SIX beats in order: hook (first chunk), story, twist, climax, action, lesson. Only the LAST chunk is "lesson" — never more than one lesson/CTA chunk. Multiple chunks may share a beat (e.g. two 'story' chunks), but hook is only chunk 1 and lesson is the last chunk which must end with the CTA woven naturally.
 - Each chunk:
     "beat" (hook|story|twist|climax|action|lesson),
     "voiceover" (max 28 words, spoken word for word; chunk 1 must be an irresistible question or shocking line),
     "visual" (one-line scene summary),
     "video_prompt" (DETAILED English prompt for AI image generation: style, subject, action, setting, lighting, mood; 9:16 vertical; visuals must REVEAL information the narration does not state verbatim),
-    "camera" (zoom_in|zoom_out|pan_left|pan_right|static),
+    {shots.prompt_menu()},
+    {sfx.prompt_menu()},
     "emotion",
     "music_mood" (devotional|suspense|horror|moral|action|sad|happy),
     "cast" (array of character IDs who are PHYSICALLY VISIBLE in this scene — use exact IDs from the roster above, or an empty array [] for environment-only scenes).
@@ -303,7 +348,9 @@ Return ONLY valid JSON:
       "voiceover": "<the spoken narration/dialogue for this scene, in {lang}, max ~28 words, taken faithfully from the script>",
       "visual": "<one-line scene summary>",
       "video_prompt": "<DETAILED English prompt for AI image/video: subject, action, setting, lighting, mood; 9:16 vertical; no text; no watermark>",
-      "camera": "zoom_in|zoom_out|pan_left|pan_right|static",
+      "shot": "{'|'.join(shots.SHOTS)}",
+      "camera": "{'|'.join(shots.CAMERAS)}",
+      "sfx": ["<0-2 of {'|'.join(sfx.TAGS)}>"],
       "emotion": "<emotion>",
       "music_mood": "devotional|suspense|horror|moral|action|sad|happy",
       "cast": ["<exact id from the characters list who is PHYSICALLY VISIBLE in this scene>"]
@@ -366,7 +413,7 @@ Reviewer notes:
 {notes[:4000]}
 
 Return ONLY JSON with:
-- edits: a list of at most 6 objects, each with index (integer) and any changed string fields among voiceover, visual, video_prompt, camera, emotion, cast (array of visible character IDs for that scene)
+- edits: a list of at most 6 objects, each with index (integer) and any changed string fields among voiceover, visual, video_prompt, camera ({'|'.join(shots.CAMERAS)}), shot ({'|'.join(shots.SHOTS)}), sfx (array of {'|'.join(sfx.TAGS)}), emotion, cast (array of visible character IDs for that scene)
 - summary: one short sentence describing what was changed
 
 Only edit the segments needed by the notes. Preserve source facts, recurring-character continuity, the beat order, and the channel language. Keep video_prompt detailed, cinematic, English, vertical 9:16, with no text or watermark.

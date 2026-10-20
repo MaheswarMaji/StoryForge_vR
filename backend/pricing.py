@@ -51,7 +51,7 @@ def cloud_clip_cost(story: dict, cloud_key_source: str) -> int:
 
 
 def video_quote(story: dict, key_source: str, pending_clips: int = 0, clip_engine: str = "studio",
-                clip_res: str = "480", cloud_key_source: str = "") -> dict:
+                clip_res: str = "480", cloud_key_source: str = "", pending_idx: list = None) -> dict:
     """Token price of one render, itemised. per_clip is refunded for every planned clip that falls back to a still."""
     from services import render_opts
 
@@ -83,8 +83,17 @@ def video_quote(story: dict, key_source: str, pending_clips: int = 0, clip_engin
                 S.CLIP_COST_STUDIO_720 if clip_res == "720" else S.CLIP_COST_STUDIO)
             label = "AI clip scene(s)"
         lines.append((f"{pending_clips} {label} × {per_clip}", pending_clips * per_clip))
+        chunks = (story.get("script") or {}).get("chunks") or []
+        idx = pending_idx if pending_idx is not None else []
+        driven = sum(1 for i in idx if i < len(chunks) and chunks[i].get("motion_ref") and clip_engine == "studio")
+        talking = sum(1 for i in idx if i < len(chunks) and chunks[i].get("lipsync"))
+        if driven:
+            lines.append((f"{driven} motion-transfer scene(s) × {S.MOTION_TRANSFER_EXTRA}", driven * S.MOTION_TRANSFER_EXTRA))
+        if talking:
+            lines.append((f"{talking} lip-sync scene(s) × {S.LIPSYNC_EXTRA}", talking * S.LIPSYNC_EXTRA))
     return {"total": sum(a for _, a in lines), "lines": [{"label": l, "amount": a} for l, a in lines],
-            "per_clip": per_clip, "clips": pending_clips, "key_source": key_source}
+            "per_clip": per_clip, "clips": pending_clips, "key_source": key_source,
+            "extras": {"motion_transfer": S.MOTION_TRANSFER_EXTRA, "lipsync": S.LIPSYNC_EXTRA}}
 
 
 def price_list() -> dict:

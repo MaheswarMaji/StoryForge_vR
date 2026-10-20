@@ -172,9 +172,18 @@ def fingerprint(story_id: str, segment: int, frame: Path, prompt: str, take: int
     return h.hexdigest()
 
 
+MOTION_TOOL = "studio_storyforge_motion_v001/motion_transfer.py"   # roadmap #10: Wan2.2-Animate-2-14B
+MOTION_MIN = int(os.environ.get("STUDIO_MOTION_MIN", "25"))
+
+
+def motion_available() -> bool:
+    return (_root() / "tools" / MOTION_TOOL).exists() and (_root() / "runtime/envs/wan-animate2-v006/bin/python").exists()
+
+
 async def generate_clip(story_id: str, segment: int, frame: Path, prompt: str, out_path: Path, *,
-                        take: int = 1, seed: int = 0, note=None, job_id: str = "") -> dict:
-    """Render one clip via the studio queue. Returns {"video": path, "qc": {...}, "status": ...}; raises ProviderFailure."""
+                        take: int = 1, seed: int = 0, note=None, job_id: str = "", driver: Path = None) -> dict:
+    """Render one clip via the studio queue. Returns {"video": path, "qc": {...}, "status": ...}; raises ProviderFailure.
+    With `driver` (a motion-reference video) the still performs that motion (motion transfer tool) instead of i2v."""
     from job_queue import JobCancelled, is_cancelled
     from services import studio_local
 
@@ -188,7 +197,11 @@ async def generate_clip(story_id: str, segment: int, frame: Path, prompt: str, o
 
     s, p = settings(), _paths()
     fp = fingerprint(story_id, segment, frame, prompt, take)
-    qid = f"sf_{story_id}_s{segment + 1:02d}_t{take}_{fp[:8]}"
+    if driver:
+        if not motion_available():
+            raise ProviderFailure("motion transfer tool / Wan Animate env not installed", code="NOT_CONFIGURED")
+        fp = hashlib.sha256((fp + hashlib.sha256(Path(driver).read_bytes()).hexdigest()).encode()).hexdigest()
+    qid = f"sf_{'mt_' if driver else ''}{story_id}_s{segment + 1:02d}_t{take}_{fp[:8]}"
     job_file, spec_file = p["jobs"] / f"{qid}.json", p["specs"] / f"{qid}.spec.json"
     out_dir = p["out"] / story_id / f"S{segment + 1:02d}" / f"take{take}_{fp[:8]}"
 
@@ -204,14 +217,20 @@ async def generate_clip(story_id: str, segment: int, frame: Path, prompt: str, o
                 spec = {"image": str(Path(frame).resolve()), "prompt": prompt, "out_dir": str(out_dir),
                         "res": s["res"], "frames": s["frames"], "steps": s["steps"], "seed": int(seed),
                         "upscale": s["upscale"], "deliver": "1080x1920"}
+                tool = p["tool"]
+                if driver:
+                    spec = {"image": spec["image"], "driver": str(Path(driver).resolve()), "prompt": prompt,
+                            "out_dir": str(out_dir), "frames": 81, "seed": int(seed), "upscale": s["upscale"],
+                            "deliver": "1080x1920"}
+                    tool = p["root"] / "tools" / MOTION_TOOL
                 p["specs"].mkdir(parents=True, exist_ok=True)
                 spec_file.write_text(json.dumps(spec, indent=2, ensure_ascii=False))
                 job = {"id": qid, "priority": s["priority"], "spec_path": str(spec_file),
                        "spec_sha256": hashlib.sha256(spec_file.read_bytes()).hexdigest(), "n_images": 0,
-                       "est_min": gpu_minutes_per_clip(), "depends_on": [], "status": "queued",
-                       "cmd": [str(p["python"]), str(p["tool"]), "--spec", str(spec_file)],
+                       "est_min": MOTION_MIN if driver else gpu_minutes_per_clip(), "depends_on": [], "status": "queued",
+                       "cmd": [str(p["python"]), str(tool), "--spec", str(spec_file)],
                        "out_dir": str(out_dir), "name_prefix": "sfclip_", "qc": [], "source": "storyforge",
-                       "notes": f"StoryForge clip: story {story_id} scene {segment + 1} take {take}"}
+                       "notes": f"StoryForge {'motion transfer' if driver else 'clip'}: story {story_id} scene {segment + 1} take {take}"}
                 _write(job_file, job)
         deadline = time.monotonic() + s["timeout_s"]
         started = None
@@ -235,7 +254,7 @@ async def generate_clip(story_id: str, segment: int, frame: Path, prompt: str, o
             if st == "running":
                 started = started or time.monotonic()
                 await _note(f"Scene {segment + 1}: animating on the studio GPU "
-                            f"({int((time.monotonic() - started) // 60)} of ~{gpu_minutes_per_clip()} min)")
+                            f"({int((time.monotonic() - started) // 60)} of ~{MOTION_MIN if driver else gpu_minutes_per_clip()} min)")
             elif p["hold"].exists():
                 await _note(f"Scene {segment + 1}: studio queue is on HOLD")
             else:

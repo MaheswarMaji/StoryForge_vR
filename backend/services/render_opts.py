@@ -15,9 +15,11 @@ CHOICES = {
     "music": None,                        # "auto" | "synth" | "none" | "lib:<mood>/<file>"
     "voice": None,                        # "" = channel voice, else a voice spec (kokoro:…, edge:…, clone:…)
     "language": ("", "hi", "en", "bn", "ta", "te", "mr", "gu", "kn", "ml", "pa", "ur"),
+    "sfx": ("auto", "off"),               # scene sound effects (services/sfx)
+    "multishot": ("off", "key", "all"),   # Smart Shot: split long scenes into framed shots (services/multishot)
 }
 DEFAULTS = {"aspect": "9:16", "captions": "karaoke", "caption_pos": "bottom", "motion": "kenburns", "fx": "auto",
-            "music": "auto", "voice": "", "language": ""}
+            "music": "auto", "voice": "", "language": "", "sfx": "auto", "multishot": "off"}
 LANG_NAMES = {"hi": "Hindi", "en": "English", "bn": "Bengali", "ta": "Tamil", "te": "Telugu", "mr": "Marathi",
               "gu": "Gujarati", "kn": "Kannada", "ml": "Malayalam", "pa": "Punjabi", "ur": "Urdu"}
 

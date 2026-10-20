@@ -299,7 +299,10 @@ async def compose_ai_clip(ai_video: Path, narration: Path, caption: Path, out: P
     cw, ch = canvas()
     fade_out = max(0.0, dur - 0.35)
     timing = ""
-    if fit == "hold":
+    if fit == "sync":  # lip-synced video: already on the narration's timeline — never re-time it, only hold the end
+        rest = dur - (ffprobe_duration(ai_video) or dur)
+        timing = f"tpad=stop_mode=clone:stop_duration={rest + 0.5:.2f}," if rest > 0 else ""
+    elif fit == "hold":
         src = ffprobe_duration(ai_video) or dur
         slow = min(1.25, max(1.0, dur / src))
         rest = dur - src * slow
@@ -310,7 +313,7 @@ async def compose_ai_clip(ai_video: Path, narration: Path, caption: Path, out: P
         f"[fit]fps={FPS},eq=saturation=1.1:contrast=1.04,"
         f"fade=t=in:st=0:d=0.25,fade=t=out:st={fade_out:.2f}:d=0.32[bg]"
     )
-    inputs = (["-i", str(ai_video)] if fit == "hold" else ["-stream_loop", "-1", "-i", str(ai_video)]) + ["-i", str(narration)]
+    inputs = (["-i", str(ai_video)] if fit in ("hold", "sync") else ["-stream_loop", "-1", "-i", str(ai_video)]) + ["-i", str(narration)]
     fc, idx = _caption_overlay(fc, inputs, 2, caption, caption_pos)
     vmap = "[v]"
     if hook_card and Path(hook_card).exists():
@@ -543,6 +546,10 @@ def _kenburns_expr(camera: str, frames: int, rate_mult: float = 1.0):
         return "1.12", f"(iw-iw/zoom)*(1-on/{frames})", cy
     if camera == "static":
         return "1.06", cx, cy
+    if camera == "tilt_up":
+        return "1.12", cx, f"(ih-ih/zoom)*(1-on/{frames})"
+    if camera == "tilt_down":
+        return "1.12", cx, f"(ih-ih/zoom)*on/{frames}"
     return f"1+{rate}*on", cx, cy  # zoom_in
 
 

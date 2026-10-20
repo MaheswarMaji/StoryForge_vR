@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Captions, Coins, Loader2, Mic2, Monitor, Music, Play, Save, Sparkles } from "lucide-react";
+import { AudioWaveform, Captions, Coins, Loader2, Mic2, Monitor, Music, Play, Save, Sparkles } from "lucide-react";
 import { api, MEDIA } from "@/lib/api";
 import { toastApiError } from "@/lib/wallet";
 import { toast } from "sonner";
@@ -162,6 +162,12 @@ export default function RenderPanel({ story, channel, refresh, disabled }) {
               const t = tracks.find((x) => x.id === render.music); if (t) new Audio(`${MEDIA}${t.url}`).play().catch(() => {});
             }}><Play className="h-4 w-4" /></button>
           )}
+        </Field>
+        <Field icon={AudioWaveform} label="Sound effects">
+          <select data-testid="sfx-select" value={render.sfx || "auto"} disabled={off} onChange={(e) => save({ sfx: e.target.value })} className={sel}>
+            <option value="auto">Auto — scene sounds (fire, wind, bells…) under the narration</option>
+            <option value="off">Off</option>
+          </select>
         </Field>
         <Field icon={Mic2} label={`Narrator · ${(options.languages || {})[language] || language}`}>
           <VoiceSelect testid="voice-select" value={render.voice} onChange={(v) => save({ voice: v })} language={language}

@@ -31,16 +31,16 @@ languages. Features worth adopting, ranked by value for StoryForge:
 
 | # | OpenArt feature | StoryForge version | Effort | Status |
 |---|---|---|---|---|
-| 1 | Character Builder / library | Per-account **character library**: approve a character once (portrait, bible text, head type) and reuse it in every story and series; the cast planner picks from it, repairs use its portrait | M | planned |
-| 2 | Smart Shot (1 prompt → 3–5 cuts) | Each scene rendered as **2–3 shots** (wide / medium / close-up) so the edit cuts every 2–3 s; clips only on the key shot | M | planned |
-| 3 | Director (chat, shot-by-shot) | Per-scene **"change this"** box: instruction-based masked edits of the scene image (+ re-voice / re-time) | M | planned |
+| 1 | Character Builder / library | Per-account **character library**: approve a character once (portrait, bible text, head type) and reuse it in every story and series; the cast planner picks from it, repairs use its portrait | M | **done** — `/characters` page, Create → cast picker, "Save to library" on a story, portrait upload or GPU render; name/alias match pins bible text + portrait as studio reference (`services/character_library.py`) |
+| 2 | Smart Shot (1 prompt → 3–5 cuts) | Each scene rendered as **2–3 shots** (wide / medium / close-up) so the edit cuts every 2–3 s; clips only on the key shot | M | **done** — render option `multishot` off/key/all at script time + Director "Smart Shot" per scene; narration cut on sentence boundaries, min 5 words/shot (`services/multishot.py`) |
+| 3 | Director (chat, shot-by-shot) | Per-scene **"change this"** box: instruction-based masked edits of the scene image (+ re-voice / re-time) | M | **done** — Director panel per scene: shot, camera, SFX, lip-sync, motion reference, new motion take with direction, image edits, Smart Shot (`PATCH /stories/{id}/scenes/{i}`, regenerate kinds `motion`/`edit`) |
 | 4 | Model choice + Arena | Per-scene **"try with"** local 14B / MiniMax / Kling side by side, pick one | S–M | later (needs fal credit) |
-| 5 | Sound FX layer | Automatic **SFX** per scene from keywords (fire, thunder, wind, crowd, conch, bells), ducked under narration | S | planned |
-| 6 | Templates | **Templates** bundling pacing, captions, shot density, music, voice ("Devotional Short", "Kids Fable", "News Explainer", "Micro-drama") | S | planned |
-| 7 | Camera Angle Control | Per-scene **camera control** (wide / medium / close, push-in / pan / static, parallax strength) | S | planned |
-| 8 | Video edits (inpaint, relight, background, swap) | Scene-image **background swap / relight / inpaint** through the masked-edit tool before animation | M | planned |
-| 9 | Voiceover with lip-sync | **Talking characters** with lip-sync for dialogue scenes (needs a local audio-driven model) | L | planned |
-| 10 | Motion Sync / Motion Control | **Motion transfer** from a reference clip (dance, aarti, fight) with Wan2.2-Animate already in the studio | L | planned |
+| 5 | Sound FX layer | Automatic **SFX** per scene from keywords (fire, thunder, wind, crowd, conch, bells), ducked under narration | S | **done** — 17 tags, writer-picked or keyword-matched, library sounds (admin upload) or procedural synth, sidechain-ducked (`services/sfx.py`, render option `sfx`) |
+| 6 | Templates | **Templates** bundling pacing, captions, shot density, music, voice ("Devotional Short", "Kids Fable", "News Explainer", "Micro-drama") | S | **done** — 8 templates on Create (`services/templates.py`), recorded as `story.template` |
+| 7 | Camera Angle Control | Per-scene **camera control** (wide / medium / close, push-in / pan / static, parallax strength) | S | **done** — 10 shot types (image prompt) + 11 camera moves (clip prompt; Ken Burns/parallax incl. tilt) (`services/shots.py`) |
+| 8 | Video edits (inpaint, relight, background, swap) | Scene-image **background swap / relight / inpaint** through the masked-edit tool before animation | M | **done** — studio tool `studio_storyforge_repair_v002` modes edit/inpaint (FLUX.2 klein): relight ~3 min, inpaint ~2 min; character QC re-checks, old still kept as `.prev.png` |
+| 9 | Voiceover with lip-sync | **Talking characters** with lip-sync for dialogue scenes (needs a local audio-driven model) | L | **done** — LatentSync 1.5 (8 GB; 1.6 needs 18 GB) post-pass on the animated clip, studio tool `studio_storyforge_lipsync_v001`; scenes without a human face keep the plain clip; +10 tokens/scene, refunded if not applied |
+| 10 | Motion Sync / Motion Control | **Motion transfer** from a reference clip (dance, aarti, fight) with Wan2.2-Animate already in the studio | L | **done** — upload a ≤10 s driver video per scene; studio tool `studio_storyforge_motion_v001` (Wan2.2-Animate-2-14B low-VRAM worker, ~25 GPU-min); +25 tokens/scene, refunded on fallback |
 | – | 3D Worlds, MCP/CLI, AE plugin, daily free credits | Low value for StoryForge's audience now | – | skipped |
 
 Character consistency today: one character sheet per story, scene stills generated from a labelled cast board, vision

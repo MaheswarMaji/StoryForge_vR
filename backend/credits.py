@@ -123,7 +123,7 @@ async def quote_for(story: dict) -> dict:
         vault = await keys.load_for_owner(story.get("owner_id") or "") if story.get("owner_id") else {}
         cloud_source = cloud_video.resolve_key(vault)[1]
     return pricing.video_quote(story, source, len(pending), clip_engine(story), studio_video.settings()["res"],
-                               cloud_key_source=cloud_source)
+                               cloud_key_source=cloud_source, pending_idx=pending)
 
 
 async def reserve_for_video(user_id: str, story: dict) -> dict:
@@ -136,6 +136,7 @@ async def reserve_for_video(user_id: str, story: dict) -> dict:
                       reference="Reserved for video", metadata={"key_source": source, "quote": q["lines"]})
     res = {"id": row["id"], "user_id": user_id, "story_id": story_id, "amount": amount,
            "key_source": source, "per_clip": q["per_clip"], "clips": q["clips"], "lines": q["lines"],
+           "extras": q.get("extras") or {},
            "status": "RESERVED", "created_at": now_iso()}
     await db.video_reservations.insert_one(dict(res))
     await audit("TOKENS_RESERVED", user_id=user_id, reference=story_id, amount=amount,
@@ -182,6 +183,15 @@ async def _refund_fallback_clips(res: dict, job_id: str):
         await credit(res["user_id"], n * per, VIDEO_PARTIAL_REFUND, story_id=res.get("story_id"),
                      reference=f"Refund: {n} clip scene(s) fell back to stills (scene {', '.join(map(str, fell[:n]))})",
                      metadata={"reservation_id": res["id"], "scenes": fell[:n]})
+    # surcharges (motion transfer / lip-sync) of scenes where that feature did not end up in the video
+    extras = res.get("extras") or {}
+    mine = [r for r in report.values() if r.get("job_id") == job_id]
+    back = sum(int(extras.get("motion_transfer") or 0) for r in mine if r.get("motion_transfer") and r.get("status") != "animated")
+    back += sum(int(extras.get("lipsync") or 0) for r in mine if r.get("lipsync_requested") and r.get("lipsync") != "done")
+    if back:
+        await credit(res["user_id"], back, VIDEO_PARTIAL_REFUND, story_id=res.get("story_id"),
+                     reference="Refund: motion-transfer / lip-sync extras not delivered",
+                     metadata={"reservation_id": res["id"]})
 
 
 async def release_reservation(reservation_id: str, reason: str = "video failed") -> None:

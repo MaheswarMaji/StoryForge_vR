@@ -68,13 +68,14 @@ def warp_maps(disp, t, camera, strength=1.0):
     cx, cy = w / 2, h * 0.45
     zoom = {"zoom_in": 0.06, "zoom_out": -0.06, "static": 0.015}.get(camera, 0.03) * strength
     pan = {"pan_left": -1.0, "pan_right": 1.0}.get(camera, 0.0) * 0.035 * w * strength
+    tilt = {"tilt_up": 1.0, "tilt_down": -1.0}.get(camera, 0.0) * 0.035 * h * strength
     if zoom < 0:  # pull back: start pushed in, end wide
         e, zoom = 1 - e, -zoom
     d = disp
     for _ in range(2):  # refine with the depth at the (approximate) source position
         s = 1.05 + zoom * e * (0.5 + d)   # 5% base magnification keeps pans/drift off the frame edge
         mx = cx + (xx - cx) / s - (pan * e) * (0.35 + d) + pan * 0.5
-        my = cy + (yy - cy) / s
+        my = cy + (yy - cy) / s - (tilt * e) * (0.35 + d) + tilt * 0.5
         d = cv2.remap(disp, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
     return mx, my
 

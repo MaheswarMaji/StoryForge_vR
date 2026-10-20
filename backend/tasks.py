@@ -224,6 +224,11 @@ def _script_quality_issues(script: dict, target_seconds: int) -> dict:
     if missing:
         issues["missing_beats"] = missing
 
+    # E2E Dhundhumar 2026-10-20: 4 of 10 chunks were lesson/CTA — the story itself got 6 scenes
+    lessons = sum(1 for ch in chunks if isinstance(ch, dict) and (ch.get("beat") or "").lower() == "lesson")
+    if lessons > 1:
+        issues["too_many_lessons"] = lessons
+
     return issues
 
 
@@ -422,6 +427,31 @@ def _fallback_script(story):
     }
 
 
+def _apply_multishot(story: dict, script: dict, characters: list):
+    """Smart Shot (render option multishot = key | all): split long key scenes into 2-3 framed shots before saving."""
+    from services import multishot
+    mode = (story.get("render") or {}).get("multishot") or "off"
+    if mode == "off" or not script.get("chunks"):
+        return
+    new, mapping = multishot.expand(script["chunks"], characters, mode)
+    if len(new) > 24:  # the studio batch takes at most 24 scenes; never drop narration to fit
+        print(f"[script] multi-shot skipped: {len(new)} shots exceed 24", flush=True)
+    elif len(new) != len(script["chunks"]):
+        print(f"[script] multi-shot: {len(script['chunks'])} scenes -> {len(new)} shots", flush=True)
+        script["chunks"] = new
+
+
+async def _apply_character_library(story_id: str):
+    """Pin library characters (bible text + portrait as the studio reference) on a freshly written script."""
+    try:
+        from services import character_library
+        matched = await character_library.apply_to_story(story_id)
+        if matched:
+            print(f"[script] character library applied: {matched}", flush=True)
+    except Exception as e:
+        print(f"[script] character library apply failed: {str(e)[:140]}", flush=True)
+
+
 async def run_script_job(job, setp):
     story_id = job["ref_id"]
     story = await db.stories.find_one({"_id": story_id})
@@ -446,6 +476,16 @@ async def run_script_job(job, setp):
               f"using the seeded roster only", flush=True)
         roster = [c for c in (story.get("characters") or [])
                   if isinstance(c, dict) and c.get("name") and c.get("description")]
+
+    # character library (roadmap #1): library bible text replaces the planner's for known characters
+    try:
+        from services import character_library
+        lib = await character_library.match_story({"owner_id": story.get("owner_id"), "characters": roster})
+        if lib["matched"]:
+            roster = lib["characters"]
+            print(f"[script] character library: {lib['matched']}", flush=True)
+    except Exception as e:
+        print(f"[script] character library match failed: {str(e)[:140]}", flush=True)
 
     print(f"[script] roster planned: {[c['id'] for c in roster]}", flush=True)
 
@@ -503,7 +543,10 @@ async def run_script_job(job, setp):
     # wildly wrong chunk count, missing beats). Retry once with the specific
     # problems named; hard-fail if duplicates persist, because rendering a
     # video whose narration is the same line 6 times is worse than no video.
+    lang = agents.script_language(story, channel or {})
     quality = _script_quality_issues(script, int(story.get("target_seconds") or 90))
+    if not agents.voiceover_script_ok(script, lang):
+        quality["wrong_script"] = True
     if quality:
         print(f"[script] content quality issues: {quality}", flush=True)
         try:
@@ -513,6 +556,8 @@ async def run_script_job(job, setp):
             cost += retry_cost
             retry_quality = _script_quality_issues(
                 retry_script, int(story.get("target_seconds") or 90))
+            if not agents.voiceover_script_ok(retry_script, lang):
+                retry_quality["wrong_script"] = True
             if len(retry_quality) < len(quality):
                 script = retry_script
                 quality = retry_quality
@@ -594,6 +639,7 @@ async def run_script_job(job, setp):
                          "retry, or check the LLM output.")
     script["character_sheet"] = {**cs, "anchor": anchor}
 
+    _apply_multishot(story, script, characters)
     update = {
         "script": script,
         "status": "script_ready",
@@ -612,6 +658,7 @@ async def run_script_job(job, setp):
         {"$set": update, "$inc": {"cost.llm": round(cost, 5),
                                   "cost.total": round(cost, 5)}},
     )
+    await _apply_character_library(story_id)
 
 
 
@@ -661,6 +708,7 @@ async def run_script_segment_job(job, setp):
     }
     await setp(80, f"Structured into {len(chunks)} scenes")
     title = (data.get("title") or "").strip()
+    _apply_multishot(story, script, characters)
     update = {
         "script": script,
         "status": "script_ready",
@@ -679,6 +727,7 @@ async def run_script_segment_job(job, setp):
         {"$set": update, "$inc": {"cost.llm": round(cost, 5),
                                   "cost.total": round(cost, 5)}},
     )
+    await _apply_character_library(story_id)
 
 
 
@@ -695,7 +744,7 @@ async def run_segment_fix_job(job, setp):
     payload = job.get("payload") or {}
     await regenerate_segment(job["ref_id"], int(payload.get("index", 0)), setp,
                              kind=str(payload.get("kind") or "all"),
-                             notes=str(payload.get("notes") or ""))
+                             notes=str(payload.get("notes") or ""), payload=payload.get("edit") or {})
 
 
 async def run_edit_request_job(job, setp):
@@ -876,6 +925,23 @@ async def run_variants_job(job, setp):
         raise
 
 
+async def run_character_portrait_job(job, setp):
+    from services import character_library
+    payload = job.get("payload") or {}
+    cid = job["ref_id"]
+
+    async def note(text):
+        await setp(None, text)
+    await db.characters.update_one({"_id": cid}, {"$set": {"portrait_status": "rendering"}})
+    try:
+        await setp(10, "Rendering the reference portrait on the studio GPU")
+        await character_library.generate_portrait(cid, payload.get("style", ""), int(payload.get("seed") or 0), note=note)
+        await setp(100, "Portrait ready")
+    except Exception as e:
+        await db.characters.update_one({"_id": cid}, {"$set": {"portrait_status": "failed", "portrait_error": str(e)[:300]}})
+        raise
+
+
 def register_all():
     from job_queue import register
     register("ocr", run_ocr_job)
@@ -891,3 +957,4 @@ def register_all():
     register("translate", run_translate_job)
     register("variants", run_variants_job)
     register("news", run_news_job)
+    register("character_portrait", run_character_portrait_job)

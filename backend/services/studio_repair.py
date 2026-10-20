@@ -16,7 +16,7 @@ from pathlib import Path
 
 from services.generation import ProviderFailure
 
-TOOL = "studio_storyforge_repair_v001/repair.py"
+TOOL = "studio_storyforge_repair_v002/repair.py"  # v002 = v001 head/scene + edit/inpaint
 TIMEOUT_S = 45 * 60
 
 
@@ -39,8 +39,12 @@ def studio_run_dirs(story_id: str) -> list:
     return sorted(base.glob("run_*"), key=lambda d: d.stat().st_mtime, reverse=True) if base.exists() else []
 
 
-def portrait(story_id: str, char_id: str):
-    """The studio's reference portrait of a character (newest run that has one)."""
+def portrait(story_id: str, char_id: str, story: dict = None):
+    """The character's reference portrait: the library portrait when the story uses one, else the studio's (newest run
+    that has one)."""
+    lib = ((story or {}).get("library_refs") or {}).get(char_id)
+    if lib and Path(lib).is_file():
+        return Path(lib)
     for d in studio_run_dirs(story_id):
         p = d / "characters" / char_id / "candidate.png"
         if p.exists():
@@ -96,7 +100,8 @@ async def _run(kind: str, spec: dict, story_id: str, index: int, note=None) -> P
                 break
             if time.monotonic() > deadline:
                 raise ProviderFailure(f"repair job {qid} still {st} after {TIMEOUT_S // 60} min", code="POLL_TIMEOUT")
-            await _note(f"Scene {index + 1}: character repair ({kind}) {'running' if st == 'running' else 'queued'} on the studio GPU")
+            what = f"image edit ({kind})" if kind in ("edit", "inpaint") else f"character repair ({kind})"
+            await _note(f"Scene {index + 1}: {what} {'running' if st == 'running' else 'queued'} on the studio GPU")
             if st != "running":
                 await _release_comfy(_note)
             await asyncio.sleep(10)
@@ -115,7 +120,19 @@ async def head(story_id: str, index: int, image: Path, box: list, char_portrait:
     return await _run("head", spec, story_id, index, note)
 
 
-async def scene(story_id: str, index: int, portraits: list, prompt: str, seed: int, note=None) -> Path:
+async def scene(story_id: str, index: int, portraits: list, prompt: str, seed: int, note=None,
+                width: int = 576, height: int = 1024) -> Path:
     spec = {"mode": "scene", "portraits": [str(Path(p).resolve()) for p in portraits], "prompt": prompt, "seed": int(seed),
-            "width": 576, "height": 1024}
+            "width": int(width), "height": int(height)}
     return await _run("scene", spec, story_id, index, note)
+
+
+async def edit(story_id: str, index: int, image: Path, instruction: str, seed: int, box: list = None,
+               portraits: list = None, note=None) -> Path:
+    """Scene image edit: instruction edit of the whole still, or a masked re-render of `box` (inpaint)."""
+    spec = {"mode": "inpaint" if box else "edit", "image": str(Path(image).resolve()), "prompt": instruction, "seed": int(seed),
+            "portraits": [str(Path(p).resolve()) for p in portraits or []],
+            "image_sha256": hashlib.sha256(Path(image).read_bytes()).hexdigest()}
+    if box:
+        spec["box"] = [int(v) for v in box]
+    return await _run(spec["mode"], spec, story_id, index, note)

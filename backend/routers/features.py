@@ -366,3 +366,53 @@ async def system_health(request: Request):
         raise HTTPException(403, "admin only")
     snap = await db.settings.find_one({"key": "health"}, {"_id": 0, "alert_state": 0, "key": 0}) or {}
     return snap
+
+
+@router.get("/templates")
+async def list_templates():
+    from services import templates
+    return {"templates": templates.TEMPLATES}
+
+
+# ---------- scene sound effects library ----------
+@router.get("/sfx")
+async def list_sfx(request: Request):
+    from services import sfx
+    await _user(request)
+    return {"tags": [{"tag": t, "files": [f.name for f in sfx.library_files(t)]} for t in sfx.TAGS]}
+
+
+@router.post("/admin/sfx")
+async def upload_sfx(request: Request, tag: str = Form(...), license: str = Form(...), file: UploadFile = File(...)):
+    """Add a recorded sound for a tag (replaces the synthesised fallback for that tag). Record the licence."""
+    import json
+    from services import music, sfx
+
+    if not (await _current_user(request)).get("is_admin"):
+        raise HTTPException(403, "admin only")
+    if tag not in sfx.TAGS:
+        raise HTTPException(400, f"tag must be one of {', '.join(sfx.TAGS)}")
+    if not license.strip():
+        raise HTTPException(400, "record the sound's licence (e.g. 'CC0', 'Pixabay Content License')")
+    ext = Path(file.filename or "").suffix.lower()
+    if ext not in music.AUDIO_EXT:
+        raise HTTPException(400, "upload an mp3 / wav / m4a / ogg file")
+    data = await file.read()
+    if len(data) > 15 * 1024 * 1024:
+        raise HTTPException(400, "sound too large (max 15 MB)")
+    name = re.sub(r"[^a-z0-9]+", "-", Path(file.filename).stem.lower()).strip("-")[:50] or uuid.uuid4().hex[:8]
+    dest = sfx.LIBRARY / tag / f"{name}{ext}"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(data)
+    dest.with_suffix(dest.suffix + ".json").write_text(json.dumps({"license": license.strip()[:200], "uploaded_at": utcnow().isoformat()}))
+    return {"tag": tag, "file": dest.name}
+
+
+@router.get("/director/options")
+async def director_options():
+    """Vocabularies for the per-scene director panel."""
+    from pipeline import EDIT_OPS
+    from services import sfx, shots
+    return {"shots": {k: v for k, v in shots.SHOTS.items()},
+            "cameras": {k: v[0] for k, v in shots.CAMERAS.items()},
+            "sfx": list(sfx.TAGS), "edit_ops": list(EDIT_OPS)}

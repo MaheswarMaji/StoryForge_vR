@@ -74,6 +74,15 @@ def _jpeg(path: Path, size: int = 896) -> str:
 
 
 async def _ask(images: list, system: str, prompt: str, schema: dict, max_tokens: int = 700) -> dict:
+    """One vision call; a reply cut off by the token cap (invalid JSON) is retried once with double the cap instead of
+    failing the QC open (E2E 2026-10-20: scene 10's check was skipped on a truncated description)."""
+    try:
+        return await _ask_once(images, system, prompt, schema, max_tokens)
+    except json.JSONDecodeError:
+        return await _ask_once(images, system, prompt, schema, max_tokens * 2)
+
+
+async def _ask_once(images: list, system: str, prompt: str, schema: dict, max_tokens: int) -> dict:
     from services import studio_local
     if not studio_local._GLOBAL.locked():
         async with studio_local._GLOBAL:  # no StoryForge studio job (and its CPU-placement check) can start meanwhile

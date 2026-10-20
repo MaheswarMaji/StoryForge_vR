@@ -2,11 +2,12 @@ import asyncio
 import hashlib
 import json
 import os
+import shutil
 from pathlib import Path
 
 from db import db
 from models import utcnow
-from services import agents, captions, media, render_opts
+from services import agents, captions, media, render_opts, shots
 from services.catalog import CLIP_ENGINES
 from services.ocr import MEDIA_ROOT
 
@@ -204,7 +205,7 @@ async def _render_still(ctx, i, chunk, frame, aud, cap, clip, dur, hook_card=Non
         raw = MEDIA_ROOT / "tmp" / f"{ctx['story_id']}-px-{i:02d}.mp4"
         try:
             plate = await asyncio.to_thread(media.plate_for, frame)
-            await motion.parallax_clip(plate, raw, dur + 0.1, W, H, camera=chunk.get("camera") or "zoom_in",
+            await motion.parallax_clip(plate, raw, dur + 0.1, W, H, camera=shots.kenburns(chunk.get("camera")),
                                        fx=_fx_mood(ctx, chunk), seed=i)
             await media.compose_ai_clip(raw, aud, cap, clip, dur, hook_card=hook_card, voice_volume=vv, fit="hold",
                                         caption_pos=opts["caption_pos"], silence_pad=silence_pad)
@@ -213,7 +214,7 @@ async def _render_still(ctx, i, chunk, frame, aud, cap, clip, dur, hook_card=Non
             print(f"[pipeline] scene {i + 1} parallax failed, Ken Burns instead: {str(e)[:200]}", flush=True)
         finally:
             raw.unlink(missing_ok=True)
-    await media.make_segment_clip(frame, aud, cap, clip, chunk.get("camera", "zoom_in"), dur, rate_mult=rate_mult,
+    await media.make_segment_clip(frame, aud, cap, clip, shots.kenburns(chunk.get("camera")), dur, rate_mult=rate_mult,
                                   hook_card=hook_card, silence_pad=silence_pad, voice_volume=vv,
                                   caption_pos=opts["caption_pos"])
     return "kenburns"
@@ -226,7 +227,7 @@ async def _ai_frame(ctx, i, chunk, frame):
     res = await router.image(
         f"STRICT CONTINUITY LOCK — copy every visible recurring character from the attached reference image and this bible exactly: {ctx['anchor']} "
         f"ART DIRECTION LOCK: {ctx['style']}. "
-        f"SCENE FOR THIS SEGMENT: {chunk.get('video_prompt', chunk.get('visual', ''))}. "
+        f"SCENE FOR THIS SEGMENT: {shots.with_shot(chunk, chunk.get('video_prompt', chunk.get('visual', '')))}. "
         "Vertical 9:16 composition, cohesive Indian miniature-painting treatment where specified, delicate linework, rich pigment, gold-leaf accents, "
         "natural anatomy and hands, expressive faces, layered depth, cinematic lighting, highly detailed, no text, no watermark. "
         "Do not redesign faces, clothing, palette, architecture, or illustration medium.",
@@ -337,9 +338,16 @@ async def _render_all_segments(ctx, setp, job_id):
 
 # ---------- clip mode ----------
 CLIP_BEAT_RANK = {"hook": 0, "climax": 1, "twist": 2, "action": 3}
-CAMERA_MOTION = {"zoom_in": "a steady cinematic push-in", "zoom_out": "a steady pull-back", "pan_left": "a smooth pan to the left",
-                 "pan_right": "a smooth pan to the right", "static": "a locked-off camera"}
 MAX_CLIP_TAKES = 2  # studio rule: bounded takes per scene, then fall back
+
+
+def motion_reference(story: dict, chunk: dict):
+    """The scene's uploaded motion-reference video (roadmap #10), when the studio engine can use it."""
+    ref = chunk.get("motion_ref")
+    if not ref or clip_engine(story) != "studio":
+        return None
+    p = MEDIA_ROOT / "motion_refs" / story["_id"] / Path(str(ref)).name
+    return p if p.exists() else None
 
 
 def clip_plan(story: dict, chunks: list) -> list:
@@ -348,15 +356,16 @@ def clip_plan(story: dict, chunks: list) -> list:
         return []
     n = len(chunks)
     chosen = [i for i in (story.get("clip_scenes") or []) if isinstance(i, int) and 0 <= i < n]
+    driven = [i for i in range(n) if chunks[i].get("motion_ref")]  # a motion reference always animates its scene
     if chosen:  # the owner picked exactly which scenes to animate
-        return sorted(set(chosen))
+        return sorted(set(chosen) | set(driven))
     if (story.get("clip_coverage") or "mix") == "full":
         return list(range(n))
     cap = max(1, int(os.environ.get("MIX_MAX_CLIPS", "4")))
     beat = lambda i: (chunks[i].get("beat") or "").lower()
     key_beats = sorted((i for i in range(1, n - 1) if beat(i) in CLIP_BEAT_RANK), key=lambda i: (CLIP_BEAT_RANK[beat(i)], i))
     picks = [0] + ([n - 1] if n > 1 else []) + key_beats   # hook and ending always, then climax > twist > action
-    return sorted(set(picks[:cap]))
+    return sorted(set(picks[:cap]) | set(driven))
 
 
 async def pending_clip_scenes(story: dict) -> list:
@@ -384,7 +393,7 @@ def clip_engine(story: dict) -> str:
 
 # Cameras that never reveal off-frame space. Pans let Wan2.2-A14B invent people/props at the revealed edge
 # (A/B 2026-10-19, scene "Kartikeya mounts the peacock": a new woman holding a rat walked in on pan_left).
-NO_REVEAL_CAMERA = {"pan_left": "zoom_in", "pan_right": "zoom_in", "zoom_out": "static"}
+NO_REVEAL_CAMERA = {c: ("static" if c == "zoom_out" else "zoom_in") for c in shots.REVEALING}
 
 
 def motion_prompt(chunk: dict, style: str, no_reveal: bool = False) -> str:
@@ -393,7 +402,7 @@ def motion_prompt(chunk: dict, style: str, no_reveal: bool = False) -> str:
     camera = chunk.get("camera") or ""
     if no_reveal:
         camera = NO_REVEAL_CAMERA.get(camera, camera)
-    cam = CAMERA_MOTION.get(camera, "a slow, gentle camera drift")
+    cam = shots.clip_wording(camera)
     if no_reveal:
         cam += " that keeps the whole original frame in view; nothing enters from outside the frame"
     return (f"Animate this exact scene: {action}. Clearly visible, natural movement at real-life speed - breathing, blinking, expressive gestures, "
@@ -556,7 +565,7 @@ async def frame_gate(ctx, i, chunk, frame: Path, setp=None) -> dict:
             if heads < HEAD_REPAIRS and studio_repair.available():
                 heads += 1
                 where = await vision_qc.locate_impugned(story, frame, qc.get("counts") or {})
-                ref = studio_repair.portrait(aid, where["character"].get("id")) if where else None
+                ref = studio_repair.portrait(aid, where["character"].get("id"), story) if where else None
                 if where and ref:
                     step = f"head repair: {where['character'].get('name')}"
                     await say(f"character QC — repairing {where['character'].get('name')}'s head ({heads}/{HEAD_REPAIRS})")
@@ -573,7 +582,7 @@ async def frame_gate(ctx, i, chunk, frame: Path, setp=None) -> dict:
                     scenes += 1
                     ids = [x for x in (chunk.get("cast") or [])]
                     cast_chars = [c for c in story.get("characters") or [] if c.get("id") in ids] or story.get("characters") or []
-                    refs = [studio_repair.portrait(aid, c.get("id")) for c in cast_chars]
+                    refs = [studio_repair.portrait(aid, c.get("id"), story) for c in cast_chars]
                     if all(refs):
                         step = "contrasting re-render (separate references + positions)"
                         await say("character QC — re-rendering the scene with separate character references")
@@ -631,6 +640,7 @@ async def animate_segment(story: dict, seg: dict, style: str, job_id: str = "", 
     engine = clip_engine(story)
     raw = MEDIA_ROOT / "tmp" / f"{aid}-raw-{i:02d}.mp4"
     entry = {"index": i, "engine": engine, "takes": 0, "status": "fallback", "qc": {}, "reason": "", "job_id": job_id}
+    entry.update(motion_transfer=bool(motion_reference(story, chunk)), lipsync_requested=bool(chunk.get("lipsync")))
     errors = []
     if i in ((story.get("media") or {}).get("reuse_raw") or []) and raw.exists():
         # language version: the source story's approved animation, re-voiced and re-captioned
@@ -643,14 +653,21 @@ async def animate_segment(story: dict, seg: dict, style: str, job_id: str = "", 
         return entry
     if note:
         await note(f"Scene {i + 1}: reading the approved frame to plan its motion")
-    prompt = await grounded_motion_prompt(chunk, seg["frame"], style,
-                                          no_reveal=engine == "studio" and studio_video.clip_model() == "wan22_a14b")
+    no_reveal = engine == "studio" and studio_video.clip_model() == "wan22_a14b"
+    # director re-take: the owner's motion direction replaces the planned motion; a new retake number gives new seeds
+    # and a new studio fingerprint (take + 10*retake) instead of returning the cached take
+    direction, retake = str(seg.get("direction") or "").strip()[:600], int(seg.get("retake") or 0)
+    prompt = (motion_prompt({**chunk, "video_prompt": direction}, style, no_reveal=no_reveal) if direction
+              else await grounded_motion_prompt(chunk, seg["frame"], style, no_reveal=no_reveal))
+    salt = f":r{retake}" if retake else ""
     for take in range(1, MAX_CLIP_TAKES + 1):
         entry["takes"] = take
         try:
             if engine == "studio":
-                seed = int(hashlib.sha256(f"{aid}:{i}:{take}".encode()).hexdigest()[:8], 16)
-                res = await studio_video.generate_clip(aid, i, seg["frame"], prompt, raw, take=take, seed=seed,
+                seed = int(hashlib.sha256(f"{aid}:{i}:{take}{salt}".encode()).hexdigest()[:8], 16)
+                driver = motion_reference(story, chunk)
+                res = await studio_video.generate_clip(aid, i, seg["frame"], prompt, raw, take=take + 10 * retake, seed=seed,
+                                                       driver=driver,
                                                        note=note, job_id=job_id)
                 qc = res.get("qc") or {}
             elif engine == "cloud":
@@ -663,7 +680,7 @@ async def animate_segment(story: dict, seg: dict, style: str, job_id: str = "", 
                 async def cloud_note(text, _i=i):
                     if note:
                         await note(f"Scene {_i + 1}: {text}")
-                seed = int(hashlib.sha256(f"{aid}:{i}:{take}".encode()).hexdigest()[:8], 16)
+                seed = int(hashlib.sha256(f"{aid}:{i}:{take}{salt}".encode()).hexdigest()[:8], 16)
                 res = await cloud_video.generate(story.get("clip_cloud_model") or "", seg["frame"], prompt, seg["dur"], raw,
                                                  key, seed=seed, note=cloud_note,
                                                  cancelled=(lambda: bool(job_id) and is_cancelled(job_id)))
@@ -686,8 +703,11 @@ async def animate_segment(story: dict, seg: dict, style: str, job_id: str = "", 
             if not ident.get("ok", True):
                 errors.append(f"take {take}: character QC " + "; ".join(ident["issues"]))
                 continue
-            await media.compose_ai_clip(raw, seg["aud"], seg["cap"], seg["clip"], seg["dur"],
-                                        hook_card=seg.get("hook_card"), voice_volume=seg["voice_volume"], fit="hold",
+            video, fit = raw, "hold"
+            if chunk.get("lipsync"):
+                video, fit = await _lipsync(aid, i, raw, seg, entry, note)
+            await media.compose_ai_clip(video, seg["aud"], seg["cap"], seg["clip"], seg["dur"],
+                                        hook_card=seg.get("hook_card"), voice_volume=seg["voice_volume"], fit=fit,
                                         caption_pos=(ctx or {}).get("opts", {}).get("caption_pos", "bottom"),
                                         silence_pad=seg.get("silence_pad", 0.0))
             entry.update(status="animated", reason="")
@@ -718,11 +738,37 @@ async def animate_segment(story: dict, seg: dict, style: str, job_id: str = "", 
                                                     silence_pad=seg.get("silence_pad", 0.0),
                                                     rate_mult=seg.get("rate_mult", 1.0))
         else:
-            await media.make_segment_clip(seg["frame"], seg["aud"], seg["cap"], seg["clip"], chunk.get("camera", "zoom_in"),
+            await media.make_segment_clip(seg["frame"], seg["aud"], seg["cap"], seg["clip"], shots.kenburns(chunk.get("camera")),
                                           seg["dur"], rate_mult=seg.get("rate_mult", 1.0), hook_card=seg.get("hook_card"),
                                           silence_pad=seg.get("silence_pad", 0.0), voice_volume=seg["voice_volume"])
     await _record_clip(aid, entry)
     return entry
+
+
+async def _lipsync(aid, i, raw: Path, seg: dict, entry: dict, note=None):
+    """Talking character (roadmap #9): the animated take re-rendered with the mouth following the narration. The
+    narration is padded with the scene's leading silence first, so mouth and voice share one timeline. Any failure
+    (no human face, tool missing) keeps the plain take. Returns (video, compose fit)."""
+    from services import lipsync
+    if not lipsync.available():
+        entry["lipsync"] = "not installed"
+        return raw, "hold"
+    pad = float(seg.get("silence_pad") or 0.0)
+    drive = MEDIA_ROOT / "tmp" / f"{aid}-lipaudio-{i:02d}.wav"
+    await media.run_ffmpeg("ffmpeg", "-y", "-i", str(seg["aud"]), "-af",
+                           (f"adelay={int(pad * 1000)}:all=1," if pad > 0 else "") + "aresample=16000", "-ac", "1", str(drive))
+    try:
+        synced = await lipsync.apply(aid, i, raw, drive, note=note)
+    except Exception as e:
+        entry["lipsync"] = f"skipped: {str(e)[:160]}"
+        print(f"[pipeline] scene {i + 1} lip-sync skipped: {str(e)[:200]}", flush=True)
+        return raw, "hold"
+    finally:
+        drive.unlink(missing_ok=True)
+    out = MEDIA_ROOT / "tmp" / f"{aid}-lip-{i:02d}.mp4"
+    shutil.copyfile(synced, out)
+    entry["lipsync"] = "done"
+    return out, "sync"
 
 
 async def _render_clips(ctx, setp, job_id):
@@ -768,12 +814,33 @@ async def _assemble_video(ctx, setp):
     return main, mixed, final
 
 
+async def _sfx_layer(story, opts, main: Path) -> Path:
+    """Scene-timed sound effects under the narration (services/sfx). Returns the file to put music under."""
+    from services import sfx
+    if opts.get("sfx", "auto") == "off":
+        report = []
+    else:
+        out = MEDIA_ROOT / "final" / f"{story['_id']}_sfx.mp4"
+        try:
+            report = await sfx.mix_into(story, main, out)
+        except Exception as e:
+            print(f"[pipeline] SFX layer skipped: {str(e)[:200]}", flush=True)
+            report = []
+        if report:
+            main = out
+    await db.stories.update_one({"_id": story["_id"]}, {"$set": {"media.sfx": sfx.summary(report)}})
+    return main
+
+
 async def _music_mix(story, channel, opts, main: Path, mixed: Path):
     from services import music
 
     chunks = (story.get("script") or {}).get("chunks") or [{}]
     mood = chunks[0].get("music_mood") or channel.get("music_mood") or "devotional"
-    info = await music.mix(story["_id"], mood, opts.get("music", "auto"), main, mixed, channel.get("music_volume", 0.16))
+    bed_in = await _sfx_layer(story, opts, main)
+    info = await music.mix(story["_id"], mood, opts.get("music", "auto"), bed_in, mixed, channel.get("music_volume", 0.16))
+    if bed_in != main:
+        bed_in.unlink(missing_ok=True)
     await db.stories.update_one({"_id": story["_id"]}, {"$set": {"media.music": info}})
     story.setdefault("media", {})["music"] = info
     return info
@@ -1019,7 +1086,14 @@ async def _segment_ctx(story, channel, chunks) -> dict:
             "stock_picks": picks, "stock_used": {p.get("id") for p in picks.values() if p.get("id")}}
 
 
-async def regenerate_segment(story_id: str, index: int, setp, kind: str = "all", notes: str = ""):
+REGEN_KINDS = {"script", "voice", "visual", "all", "motion", "edit"}
+
+
+async def regenerate_segment(story_id: str, index: int, setp, kind: str = "all", notes: str = "", payload: dict = None):
+    """Re-make one scene. kinds: script | voice | visual | all, and the director's
+      motion — keep the approved still, re-animate it (notes = optional motion direction; always a NEW take)
+      edit   — image edit of the approved still (payload op: edit | background | relight | inpaint), then character QC and
+               re-animation / re-render of that scene only."""
     from services import router
     from services.generation import generation_context
     story = await _load_story(story_id)
@@ -1027,7 +1101,7 @@ async def regenerate_segment(story_id: str, index: int, setp, kind: str = "all",
     chunks = (story.get("script") or {}).get("chunks") or []
     if index < 0 or index >= len(chunks):
         raise RuntimeError("invalid segment index")
-    if kind not in {"script", "voice", "visual", "all"}:
+    if kind not in REGEN_KINDS:
         raise RuntimeError("invalid regeneration kind")
     chunk = chunks[index]
     aid = story_id
@@ -1086,7 +1160,7 @@ async def regenerate_segment(story_id: str, index: int, setp, kind: str = "all",
         visual_prompt = (
             f"STRICT CONTINUITY LOCK — copy every visible character from the reference and this bible exactly: {(story.get('character_sheet') or {}).get('anchor', '')}. "
             f"ART DIRECTION LOCK: {channel.get('style_prefix') or story.get('visual_style', '')}. "
-            f"{chunk.get('video_prompt', chunk.get('visual', ''))}. "
+            f"{shots.with_shot(chunk, chunk.get('video_prompt', chunk.get('visual', '')))}. "
             "Clear subject and readable facial expressions, natural anatomy and hands, strong foreground/midground/background separation, "
             "coherent lighting, rich material detail, cinematic composition, no text, no watermark. Do not redesign identity, clothing, palette, or medium."
         )
@@ -1103,7 +1177,15 @@ async def regenerate_segment(story_id: str, index: int, setp, kind: str = "all",
         if res.get("provider") not in ("procedural",):
             await _save_cost(story_id, "image", media.IMAGE_PRICE)
 
-    if mode != "stock" and kind in {"all", "visual"}:
+    retake = 0
+    if kind in {"motion", "edit"}:
+        if not frame.exists():
+            raise RuntimeError("this scene has no approved still yet — render the video first")
+        retake = int(((story.get("media") or {}).get("retakes") or {}).get(str(index), 0)) + 1
+        await db.stories.update_one({"_id": story_id}, {"$set": {f"media.retakes.{index}": retake}})
+    if kind == "edit":
+        await _edit_frame(ctx, index, chunk, frame, payload or {}, setp)
+    if mode != "stock" and kind in {"all", "visual", "edit"}:
         gate = await frame_gate(ctx, index, chunk, frame)
         await db.stories.update_one({"_id": story_id}, {"$set": {f"media.frame_qc.{index}": gate}})
     cap = await _caption(ctx, index, chunk.get("voiceover", ""), aud, dur)
@@ -1115,12 +1197,13 @@ async def regenerate_segment(story_id: str, index: int, setp, kind: str = "all",
                                "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac",
                                "-b:a", "192k", "-shortest", str(tmp_clip))
         tmp_clip.replace(clip)
-    elif index in ctx["clip_plan"] and kind in {"visual", "all"}:
+    elif index in ctx["clip_plan"] and kind in {"visual", "all", "motion", "edit"}:
         async def note(text):
             await setp(40, text)
             await set_story_async(story_id, stage=text)
         await animate_segment(story, dict(index=index, chunk=chunk, frame=frame, aud=aud, cap=cap, clip=clip, dur=dur,
-                                          voice_volume=_voice_volume),
+                                          voice_volume=_voice_volume, retake=retake,
+                                          direction=notes if kind == "motion" else ""),
                               ctx["style"], note=note, ctx=ctx)
     else:
         await _render_still(ctx, index, chunk, frame, aud, cap, clip, dur)
@@ -1153,10 +1236,12 @@ async def apply_review_edits(story_id: str, notes: str, setp):
         except (TypeError, ValueError):
             continue
         if 0 <= idx < len(chunks):
-            for key in ("voiceover", "visual", "video_prompt", "camera", "emotion"):
+            for key in ("voiceover", "visual", "video_prompt", "camera", "shot", "emotion"):
                 if edit.get(key) is not None:
                     chunks[idx][key] = str(edit[key])[:2500]
                     changed.add(idx)
+            if isinstance(edit.get("sfx"), list):
+                chunks[idx]["sfx"] = [str(t) for t in edit["sfx"]][:2]
     _invalidate_caches(story_id, changed)
     script = story.get("script") or {}
     script["chunks"] = chunks
@@ -1171,6 +1256,49 @@ async def apply_review_edits(story_id: str, notes: str, setp):
         "notes": notes, "summary": suggestion.get("summary", ""),
         "segments": sorted(changed), "at": utcnow(),
     }}})
+
+
+EDIT_OPS = {
+    "edit": "{prompt}. Change only that; keep every figure, face, costume, pose, the composition and the art style identical.",
+    "background": ("Replace only the background with: {prompt}. Keep every figure exactly as it is — same faces, bodies, "
+                   "costumes, poses, positions and scale — and match the lighting of the new background."),
+    "relight": ("Relight the scene: {prompt}. Keep every figure, face, costume, pose, object and the composition exactly the "
+                "same; change only the light, shadows and colour mood."),
+    "inpaint": "{prompt}",
+}
+
+
+async def _edit_frame(ctx, i, chunk, frame: Path, payload: dict, setp=None):
+    """Scene image edit (roadmap #8) on the studio GPU with the stills model (FLUX.2 klein): instruction edit of the
+    approved still (edit / background / relight) or a masked re-render of a box (inpaint). The previous still is kept
+    as <frame>.prev.png (undo)."""
+    from services import studio_repair
+    op = str(payload.get("op") or "edit")
+    text = str(payload.get("prompt") or "").strip()[:800]
+    if op not in EDIT_OPS or not text:
+        raise RuntimeError("image edit needs an op (edit|background|relight|inpaint) and a prompt")
+    box = payload.get("box") if op == "inpaint" else None
+    if op == "inpaint" and not (isinstance(box, list) and len(box) == 4):
+        raise RuntimeError("inpaint needs a box [x1, y1, x2, y2] (0-1000)")
+    story = ctx["story"]
+    cast = [c for c in story.get("characters") or [] if c.get("id") in (chunk.get("cast") or [])]
+    portraits = [p for p in (studio_repair.portrait(story["_id"], c.get("id"), story) for c in cast) if p]
+    instruction = EDIT_OPS[op].format(prompt=text)
+    if setp:
+        await setp(20, f"Editing scene {i + 1} ({op}) on the studio GPU")
+    await set_story_async(story["_id"], stage=f"Scene {i + 1}: image edit ({op})")
+    seed = int(hashlib.sha256(f"{story['_id']}:{i}:edit:{text}:{op}".encode()).hexdigest()[:8], 16)
+    out = await studio_repair.edit(story["_id"], i, frame, instruction, seed, box=box,
+                                   portraits=portraits if op == "inpaint" else [])
+    prev = frame.with_suffix(".prev.png")
+    shutil.copyfile(frame, prev)
+    tmp = frame.with_suffix(".edit.png")
+    shutil.copyfile(out, tmp)
+    tmp.replace(frame)
+    for side in frame.parent.glob(f"{frame.name}.*.json"):  # QC / motion caches belong to the old image
+        side.unlink(missing_ok=True)
+    edits = {"op": op, "prompt": text, "box": box, "at": utcnow().isoformat(), "source": str(out)}
+    await db.stories.update_one({"_id": story["_id"]}, {"$push": {f"media.image_edits.{i}": edits}})
 
 
 async def _restitch(story, channel, aid, chunks):
