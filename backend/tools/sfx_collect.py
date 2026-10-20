@@ -28,7 +28,8 @@ UA = "StoryForge-SFX-Collector/1.0 (https://storyforge.driftquant.com; sound-eff
 COMMONS = "https://commons.wikimedia.org/w/api.php"
 TAGS = {t: (v[2], v[3]) for t, v in CATALOG.items()}   # tag -> (search queries, CLAP description)
 NOT_SFX = re.compile(r"song|music|symphon|orchestra|concerto|sonata|anthem|band\b|choir|podcast|interview|lecture|speech|"
-                     r"read by|reading|poem|librivox|chapter|episode|radio|news|pronunciation|lyrics|album|track \d|- \d\d -", re.I)
+                     r"read by|reading|poem|librivox|chapter|episode|radio|news|pronunciation|lyrics|album|track \d|- \d\d -|"
+                     r"^LL-Q|\brag\b|\(\d{4}\)|waltz|march no|opera|sermon", re.I)
 
 
 def license_ok(lic: str) -> bool:
@@ -39,10 +40,17 @@ def license_ok(lic: str) -> bool:
     return bool(re.fullmatch(r"(cc[ -]by([ -]\d(\.\d)?)?|attribution( \d\.\d)?)", l))
 
 
-def http(url: str, timeout=60) -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read()
+def http(url: str, timeout=60, tries: int = 3) -> bytes:
+    """GET with retries (a network outage on 2026-10-20 left whole tags without search results)."""
+    for k in range(tries):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": UA})
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.read()
+        except Exception:
+            if k == tries - 1:
+                raise
+            time.sleep(10 * (k + 1))
 
 
 def strip(s: str) -> str:
