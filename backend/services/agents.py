@@ -261,6 +261,9 @@ async def write_script(story: dict, channel: dict, target_seconds: int = 90,
                 "Each chunk advances the story; if you cannot think of new text for "
                 "a chunk, DELETE that chunk rather than duplicate."
             )
+        if "repetitive_visuals" in quality_nudge:
+            lines.append("- The video_prompts were near-identical character portraits. Rewrite EVERY video_prompt as the "
+                         "specific event of its scene (action, other characters, setting, moment); no two alike.")
         if "too_many_lessons" in quality_nudge:
             lines.append(f"- {quality_nudge['too_many_lessons']} chunks were lesson/CTA. Exactly ONE lesson chunk (the last); "
                          "spend the other chunks on the story's events, conflict and climax.")
@@ -308,7 +311,7 @@ REQUIREMENTS:
     "beat" (hook|story|twist|climax|action|lesson),
     "voiceover" (max 28 words, spoken word for word; chunk 1 must be an irresistible question or shocking line),
     "visual" (one-line scene summary),
-    "video_prompt" (DETAILED English prompt for AI image generation: style, subject, action, setting, lighting, mood; 9:16 vertical; visuals must REVEAL information the narration does not state verbatim),
+    "video_prompt" (DETAILED English prompt for AI image generation of THIS scene's EVENT: who does what to whom, where, in which moment — the action the narration describes (a demon rising from the sand breathing fire, a prince drawing his bow, a sage pleading before a throne); name the visible characters by name but do NOT re-describe their faces or costumes (the character bible does that); the setting and lighting; 9:16 vertical. Every scene's video_prompt must be clearly DIFFERENT — never a character portrait, never "X standing in front of a landscape". When the narration involves the antagonist (fight, defeat, threat), the antagonist must be visible and in "cast".),
     {shots.prompt_menu()},
     {sfx.prompt_menu()},
     "emotion",

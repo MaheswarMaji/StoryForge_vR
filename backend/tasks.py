@@ -224,6 +224,14 @@ def _script_quality_issues(script: dict, target_seconds: int) -> dict:
     if missing:
         issues["missing_beats"] = missing
 
+    # E2E Dhundhumar v2 2026-10-20: every video_prompt was the same "X standing in front of a desert" portrait, so the
+    # stills repeated one pose and the demon/battle never appeared
+    import difflib
+    vps = [str(ch.get("video_prompt") or ch.get("visual") or "").lower() for ch in chunks if isinstance(ch, dict)]
+    similar = sum(difflib.SequenceMatcher(None, a, b).ratio() > 0.75 for a, b in zip(vps, vps[1:]))
+    if len(vps) > 2 and similar >= max(2, (len(vps) - 1) // 2):
+        issues["repetitive_visuals"] = similar
+
     # E2E Dhundhumar 2026-10-20: 4 of 10 chunks were lesson/CTA — the story itself got 6 scenes
     lessons = sum(1 for ch in chunks if isinstance(ch, dict) and (ch.get("beat") or "").lower() == "lesson")
     if lessons > 1:
@@ -576,6 +584,11 @@ async def run_script_job(job, setp):
             f"{[(a, b, t[:40]) for a, b, t in quality['duplicate_voiceovers'][:3]]}. "
             f"This is a model failure — retry, or switch OLLAMA_MODEL."
         )
+    if quality.get("duplicate_voiceovers"):
+        # a remaining duplicate line (v2: the lesson twice) is dropped rather than narrated twice
+        drop = {b for _, b, _ in quality["duplicate_voiceovers"]}
+        script["chunks"] = [ch for i, ch in enumerate(script.get("chunks") or []) if i not in drop]
+        print(f"[script] dropped {len(drop)} chunk(s) repeating an earlier voiceover: {sorted(drop)}", flush=True)
     if quality.get("chunk_count_out_of_range"):
         actual, lo, hi = quality["chunk_count_out_of_range"]
         print(f"[script] WARNING: {actual} chunks outside expected {lo}..{hi}",

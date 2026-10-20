@@ -86,6 +86,11 @@ async def main():
         record("6 Templates", "story records its template", "PASS" if s.get("template") == "puranic_legend" else "FAIL", s.get("template"))
         record("Fix: Devanagari", "narration in Devanagari", "PASS" if agents.voiceover_script_ok(s["script"], "hi") else "FAIL",
                chunks[0].get("voiceover", "")[:60] if chunks else "no script")
+        import tasks as _tasks
+        q = _tasks._script_quality_issues(s["script"], 45)
+        record("Fix: scene visuals", "scene prompts are distinct events (no repeated portraits)",
+               "PASS" if "repetitive_visuals" not in q else "FAIL", [str(ch.get("video_prompt") or "")[:70] for ch in chunks[:3]])
+        record("Fix: duplicates", "no repeated narration lines", "PASS" if "duplicate_voiceovers" not in q else "FAIL", q.get("duplicate_voiceovers"))
         lessons = sum((ch.get("beat") or "") == "lesson" for ch in chunks)
         record("Fix: lesson padding", "at most one lesson scene", "PASS" if lessons <= 1 else "FAIL", f"{lessons} lesson scenes")
         libc = [(ch.get("name"), ch.get("library_id")) for ch in s.get("characters") or []]
