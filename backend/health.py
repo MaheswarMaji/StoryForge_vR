@@ -9,7 +9,7 @@ The snapshot is cached in db.settings {"key": "health"} for the Admin console. T
 one alert when a component is red for 30 min (or amber for 6 h), a daily reminder while it lasts, one "resolved" after
 3 consecutive clear checks (no flapping); render failures and finished videos are reported as they happen; every
 message is logged in db.ops_events. At 08:05 IST `python health.py digest` sends status + yesterday's numbers.
-`python health.py test` sends a test message.
+`python health.py test` sends a test message; `python health.py report` the full current report.
 Self-healing is deliberately narrow: the API is restarted when it stops answering twice in a row.
 Alert channel: SF_ALERT_TELEGRAM_BOT_TOKEN / SF_ALERT_TELEGRAM_CHAT_ID in backend/.env (the RLKB bot and chat).
 """
@@ -382,10 +382,37 @@ async def digest():
     print(text)
 
 
+async def report():
+    """On-demand full health report (all components, live work) — `python health.py report`."""
+    from db import db
+    snap = await snapshot(db)
+    icon = {GREEN: "🟢", AMBER: "🟠", RED: "🔴"}
+    lines = [f"{icon[c['status']]} {c['name']}: {c['summary']}" for c in snap["components"]]
+    running = [j async for j in db.jobs.find({"status": "running"}, {"type": 1, "label": 1, "stage": 1, "progress": 1})]
+    queued = await db.jobs.count_documents({"status": "queued"})
+    work = [f"  ▶ {j.get('label') or j['type']}: {str(j.get('stage') or '')[:90]} ({j.get('progress', 0)}%)" for j in running]
+    try:
+        from services import assets
+        st = await assets.stats()
+        lib = f"{st['done']}/{st['planned']} assets" + (" · PAUSED" if st["paused"] else "") + \
+              (" · batch rendering" if st.get("pending_batch") else " · waiting for an idle GPU")
+    except Exception as e:
+        lib = f"unavailable ({str(e)[:60]})"
+    n = {k: sum(c["status"] == k for c in snap["components"]) for k in (GREEN, AMBER, RED)}
+    text = (f"🩺 StoryForge health report — {datetime.now(IST).strftime('%d %b %H:%M')} IST\n"
+            f"Overall: {icon[snap['overall']]} {snap['overall'].upper()} ({n[GREEN]} green, {n[AMBER]} amber, {n[RED]} red)\n\n"
+            + "\n".join(lines)
+            + f"\n\nWork now: {len(running)} running, {queued} queued\n" + ("\n".join(work) + "\n" if work else "")
+            + f"Asset library: {lib}\n{PUBLIC_URL}/admin")
+    ok = telegram(text)
+    print(text)
+    print("sent" if ok else "NOT sent")
+
+
 async def test():
     ok = telegram("🧪 StoryForge test message: Telegram alerts are wired (RLKB bot and chat).")
     print("sent" if ok else "NOT sent (check SF_ALERT_TELEGRAM_* in backend/.env)")
 
 
 if __name__ == "__main__":
-    asyncio.run({"check": check, "digest": digest, "test": test}[sys.argv[1] if len(sys.argv) > 1 else "check"]())
+    asyncio.run({"check": check, "digest": digest, "test": test, "report": report}[sys.argv[1] if len(sys.argv) > 1 else "check"]())
