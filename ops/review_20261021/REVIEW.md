@@ -26,6 +26,15 @@ SFX placed; picture covers the whole narration (no freeze); lip-sync, motion tra
 | 10 | Fact-check fails but the render continues | both | editor corrections are reported, not enforced | open — recommend applying corrections before render |
 | 11 | Shorter than target (51.7 s for 45-s target OK; 70.5 s for 90 s) | Dhundhumar v2 | 8 chunks instead of 9 | minor |
 
+## QC re-check of the acceptance stills with the new rules (2026-10-21)
+| Scene | Before | After |
+|---|---|---|
+| 2 (extra woman) | passed | **FAIL** — "4 figures, but this scene's cast is 3 (Ganesha, Parvati, Shiva) — an extra or duplicated character appeared" |
+| 3 (Ganesha with 2 arms) | passed | **FAIL** — "Ganesha is drawn with 2 arms; the character bible says 4" |
+| 5, 7 (four arms, right cast) | passed | pass |
+A failing still now goes through the remediation ladder (contrasting re-render with separate references → fresh
+composition, both with the new direction block) before any animation.
+
 ## Still to verify
 A re-render of the acceptance story's stills and clips with the new direction + QC (`ops/review_20261021/` will get
 `after_*` sheets).
