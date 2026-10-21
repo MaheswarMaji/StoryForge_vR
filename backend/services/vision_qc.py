@@ -26,6 +26,7 @@ import httpx
 
 MODEL = os.environ.get("VISION_QC_MODEL", "qwen3-vl:8b-instruct")
 TIMEOUT = float(os.environ.get("VISION_QC_TIMEOUT_SECONDS", "900"))
+RULES_VERSION = "r2"  # deterministic rules only (group/animal/public-setting aware since 2026-10-21): re-judges cached descriptions
 VERSION = "v7"  # v7 (2026-10-21): per-scene figure count + arms rule. Bump to invalidate cached verdicts when the prompts change
 
 
@@ -185,7 +186,8 @@ async def frame_check(story: dict, chunk: dict, frame: Path) -> dict:
         figs = await describe(frame)
         figs_side.write_text(json.dumps({"key": img_key, "version": VERSION, "figures": figs}, ensure_ascii=False))
     cast = _cast_names(story, chunk)
-    k = _key(img_key, json.dumps(figs, sort_keys=True), bible(story), cast)
+    k = _key(img_key, json.dumps(figs, sort_keys=True), bible(story), cast, RULES_VERSION,
+             json.dumps(chunk.get("video_prompt") or "", ensure_ascii=False))
     side = Path(f"{frame}.qc.json")
     try:
         cached = json.loads(side.read_text())
@@ -309,9 +311,10 @@ def scene_rule_issues(story: dict, chunk: dict, figs: list, counts: dict) -> lis
     out = []
     n_desc = len(figs)
     n_count = counts.get("total_figures") if isinstance(counts.get("total_figures"), int) else n_desc
-    if not scene_direction.allows_extras(chunk) and min(n_desc, n_count) > len(chars):
-        out.append(f"{min(n_desc, n_count)} figures, but this scene's cast is {len(chars)} "
-                   f"({', '.join(c.get('name') for c in chars)}) — an extra or duplicated character appeared")
+    humans = [c for c in chars if not scene_direction.is_animal(c)]   # figures are human-bodied; animals do not count
+    if not scene_direction.allows_extras(chunk, story) and min(n_desc, n_count) > len(humans):
+        out.append(f"{min(n_desc, n_count)} figures, but this scene's cast is {len(humans)} "
+                   f"({', '.join(c.get('name') for c in humans) or 'no person'}) — an extra or duplicated character appeared")
     want = {}
     for c in chars:
         want[character_head(c)] = want.get(character_head(c), 0) + 1

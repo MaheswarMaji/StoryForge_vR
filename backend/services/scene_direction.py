@@ -11,7 +11,25 @@ Deterministic (no LLM), so it is identical for every scene of the story.
 import re
 
 EXTRAS = re.compile(r"\b(crowd|people|villagers|army|armies|soldiers|devotees|courtiers|sons|princes|warriors|guards|"
-                    r"children|attendants|sages|rishis|followers|citizens|audience|gods|devas|asuras|demons)\b", re.I)
+                    r"children|attendants|sages|rishis|followers|citizens|audience|gods|devas|asuras|demons|guests|"
+                    r"priests|brahmins|kings|queens|ministers|family|court|hall|assembly|sabha|sacrifice|yajna|yagna|"
+                    r"ceremony|feast|wedding|festival|market|bazaar|procession|palace|temple|battle|battlefield|city|"
+                    r"town|village)\b", re.I)
+# one roster entry that stands for several people ("A starving Brahmin family", "the Pandava brothers")
+GROUP = re.compile(r"\b(family|brothers|sisters|sons|daughters|army|soldiers|group|couple|parents|villagers|people|crowd|"
+                   r"sages|rishis|warriors|princes|children|attendants|devotees|twins|gang|band|troop)\b", re.I)
+# a pure animal (not a human-bodied figure such as Ganesha or Hanuman)
+ANIMAL = re.compile(r"\b(mongoose|peacock|swan|mouse|rat|snake|serpent|cobra|deer|cow|bull|horse|elephant|tiger|lion|"
+                    r"bird|eagle|vulture|crow|parrot|dog|monkey|fish|tortoise|turtle|boar|jackal|wolf|bear)\b", re.I)
+
+
+def is_group(c: dict) -> bool:
+    return bool(GROUP.search(f"{c.get('name', '')} {c.get('id', '')}"))
+
+
+def is_animal(c: dict) -> bool:
+    d = f"{c.get('name', '')} {c.get('description', '')}".lower()
+    return bool(ANIMAL.search(f"{c.get('name', '')} {c.get('id', '')}")) and not re.search(r"human body|human face|man\b|woman", d)
 POSITIONS = {1: ["in the centre"], 2: ["on the left", "on the right"], 3: ["on the left", "in the centre", "on the right"],
              4: ["far left", "left of centre", "right of centre", "far right"]}
 
@@ -37,8 +55,11 @@ def cast_chars(story: dict, chunk: dict) -> list:
     return [by[i] for i in (chunk.get("cast") or []) if i in by]
 
 
-def allows_extras(chunk: dict) -> bool:
-    return bool(EXTRAS.search(f"{chunk.get('visual', '')} {chunk.get('video_prompt', '')}"))
+def allows_extras(chunk: dict, story: dict = None) -> bool:
+    """Background figures are legitimate: a public setting, a crowd in the text, or a group character in the cast."""
+    if EXTRAS.search(f"{chunk.get('visual', '')} {chunk.get('video_prompt', '')}"):
+        return True
+    return bool(story) and any(is_group(c) for c in cast_chars(story, chunk))
 
 
 def direction(story: dict, chunk: dict) -> str:

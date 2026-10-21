@@ -21,7 +21,7 @@ from services import asset_catalog as C
 from services import render_opts
 
 TOOL = "studio_storyforge_assets_v001/assets.py"
-BATCH = int(os.environ.get("ASSET_BATCH", "8"))
+BATCH = int(os.environ.get("ASSET_BATCH", "4"))  # ~4 min: a video that starts waits at most this long
 PRIORITY = 9
 STYLE_ORDER = ["painterly_cinematic", "anime_2d", "amar_chitra_katha", "watercolor_storybook", "miniature", "pattachitra"]
 ASR_PY = Path.home() / "studio/runtime/envs/asr-v001/bin/python"
@@ -291,6 +291,12 @@ async def tick() -> dict:
         return {"ingested": got, "submitted": None, "reason": "paused"}
     if await db.asset_batches.count_documents({"status": "submitted"}):
         return {"ingested": got, "submitted": None, "reason": "batch pending"}
+    # videos first: a StoryForge render has CPU phases (QC, director, editor) between its GPU jobs — never squeeze a
+    # library batch into those gaps (2026-10-21: 27 batches delayed two renders by hours)
+    active = await db.jobs.count_documents({"type": {"$in": ["produce", "auto_repair", "segment_fix", "edit_request",
+                                                              "character_portrait"]}, "status": {"$in": ["queued", "running"]}})
+    if active:
+        return {"ingested": got, "submitted": None, "reason": f"{active} video job(s) active — videos first"}
     idle, why = gpu_idle()
     if not idle:
         return {"ingested": got, "submitted": None, "reason": why}

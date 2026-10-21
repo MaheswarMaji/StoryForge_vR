@@ -543,7 +543,7 @@ async def grounded_motion_prompt(chunk: dict, frame: Path, style: str, no_reveal
 
 
 # ---------- character-consistency gate for scene stills ----------
-FRAME_QC_RETRIES = int(os.environ.get("FRAME_QC_RETRIES", "3"))
+FRAME_QC_RETRIES = int(os.environ.get("FRAME_QC_RETRIES", "1"))  # 2026-10-21: bounded (was 3)
 # "generic": the studio's standard regeneration text, which it handles deterministically (a fresh composition, no LLM).
 # "specific": our correction text, which the studio turns into an edit through its CPU director LLM — that step timed
 # out (240 s) on every attempt while other projects loaded the shared CPU (2026-10-19/20), so it is opt-in.
@@ -640,7 +640,7 @@ async def _regenerate_frame(ctx, i, chunk, frame: Path, feedback: str, attempt: 
                 gen_ctx[k] = v
 
 
-HEAD_REPAIRS = int(os.environ.get("FRAME_QC_HEAD_REPAIRS", "2"))
+HEAD_REPAIRS = int(os.environ.get("FRAME_QC_HEAD_REPAIRS", "1"))  # 2026-10-21: bounded (was 2)
 SCENE_RERENDERS = int(os.environ.get("FRAME_QC_SCENE_RERENDERS", "1"))
 
 
@@ -702,6 +702,10 @@ async def frame_gate(ctx, i, chunk, frame: Path, setp=None) -> dict:
         if qc["ok"]:
             break
         print(f"[pipeline] scene {i + 1} failed character QC ({'; '.join(qc['issues'])[:200]})", flush=True)
+        budget = max(6, len(ctx.get("chunks") or []))  # per video: ~1 repair per scene on average, then stop
+        if ctx.get("qc_repairs", 0) >= budget:
+            actions.append(f"repair budget for this video used ({budget}) — left to the final gate")
+            break
         step = None
         try:
             if heads < HEAD_REPAIRS and studio_repair.available():
@@ -746,6 +750,7 @@ async def frame_gate(ctx, i, chunk, frame: Path, setp=None) -> dict:
             break  # ladder exhausted
         actions.append(step)
         attempts += 1
+        ctx["qc_repairs"] = ctx.get("qc_repairs", 0) + 1
         print(f"[pipeline] scene {i + 1} remediation {attempts}: {step}", flush=True)
     return {"ok": qc["ok"], "issues": qc["issues"], "advisory": qc.get("advisory", []), "attempts": attempts,
             "actions": actions}
