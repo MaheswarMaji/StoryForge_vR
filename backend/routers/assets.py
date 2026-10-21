@@ -58,3 +58,42 @@ async def pause_assets(body: PauseBody, request: Request):
         raise HTTPException(403, "admin only")
     await db.settings.update_one({"key": "asset_gen"}, {"$set": {"paused": body.paused}}, upsert=True)
     return await assets.stats()
+
+
+# ---------- autopilot (daily production) ----------
+class AutopilotBody(BaseModel):
+    enabled: bool | None = None
+    daily_minutes: float | None = None
+    channels: list[str] | None = None
+    length_seconds: int | None = None
+    art_style: str | None = None
+    clip_coverage: str | None = None
+    max_backlog: int | None = None
+
+
+@router.get("/admin/autopilot")
+async def autopilot_status(request: Request):
+    from services import autopilot
+    user = await _user(request)
+    if not user.get("is_admin"):
+        raise HTTPException(403, "admin only")
+    return {"settings": await autopilot.settings(), "status": await autopilot.status()}
+
+
+@router.put("/admin/autopilot")
+async def autopilot_update(body: AutopilotBody, request: Request):
+    from services import autopilot, render_opts
+    user = await _user(request)
+    if not user.get("is_admin"):
+        raise HTTPException(403, "admin only")
+    patch = {k: v for k, v in body.model_dump().items() if v is not None}
+    if "daily_minutes" in patch:
+        patch["daily_minutes"] = max(0.0, min(60.0, float(patch["daily_minutes"])))
+    if "max_backlog" in patch:
+        patch["max_backlog"] = max(1, min(4, int(patch["max_backlog"])))
+    if "art_style" in patch and patch["art_style"] not in render_opts.ART_STYLES:
+        raise HTTPException(400, "unknown art style")
+    if "clip_coverage" in patch and patch["clip_coverage"] not in ("mix", "full"):
+        raise HTTPException(400, "clip_coverage must be mix or full")
+    await db.settings.update_one({"key": "autopilot"}, {"$set": patch}, upsert=True)
+    return await autopilot_status(request)

@@ -366,6 +366,8 @@ async def _render_segment(ctx, i, chunk, audio_urls, frame_urls, sem, setp, job_
             async def _qc_note(_p, text):
                 await set_story_async(aid, stage=text)
             ctx["frame_qc"][str(i)] = await frame_gate(ctx, i, chunk, frame, setp=_qc_note)
+            if ctx["frame_qc"][str(i)].get("ok", True):
+                await _dailies(ctx, i, chunk, frame, _qc_note)
         clip = MEDIA_ROOT / "clips" / aid / f"{i:02d}.mp4"
         if clip.exists():
             audio_urls.append((i, f"/api/media/audio/{aid}/{i:02d}.mp3"))
@@ -548,6 +550,50 @@ def _qc_feedback(story: dict, issues: list) -> str:
     return ("Regenerate this scene from scratch. The previous image had a character-identity error: " + " | ".join(issues)
             + f". Heads must follow the character bible exactly: {rule}. Every character appears at most once and keeps "
               "its own face, skin tone, costume and attributes; never give one character another character's features.")
+
+
+async def _dailies(ctx, i, chunk, frame: Path, note=None):
+    """Director's dailies (services/director): does the approved still show the storyboarded moment? At most one
+    directed re-render per scene and director.fix_budget() per video; the re-render must pass character QC, otherwise
+    the previous still (and its QC result) is restored — the director can only improve a scene, never break it."""
+    from services import director, studio_repair
+    if not director.enabled() or not chunk.get("storyboard"):
+        return
+    n_scenes = len(ctx.get("chunks") or []) or 1
+    used = ctx.setdefault("director_fixes", 0)
+    review = await director.review_still(ctx["story"], chunk, frame)
+    entry = {"review": review, "fixed": False}
+    if not review.get("ok", True) and used < director.fix_budget(n_scenes) and studio_repair.available():
+        ctx["director_fixes"] = used + 1
+        if note:
+            await note(None, f"Director: scene {i + 1} does not show the planned moment — one directed re-render")
+        story = ctx["story"]
+        cast = scene_direction.cast_chars(story, chunk)
+        portraits = [p for p in (studio_repair.portrait(story["_id"], c.get("id"), story) for c in cast) if p]
+        prompt = (f"{ctx['style']}. {shots.with_shot(chunk, chunk.get('video_prompt') or '')} "
+                  f"{scene_direction.direction(story, chunk)} Must fix: {'; '.join(review.get('problems') or [])}.")[:2900]
+        backup = frame.with_name(f"{frame.stem}.dailies_prev{frame.suffix}")
+        shutil.copyfile(frame, backup)
+        prev_qc = ctx["frame_qc"].get(str(i))
+        try:
+            seed = int(hashlib.sha256(f"{story['_id']}:{i}:dailies".encode()).hexdigest()[:8], 16)
+            img = await studio_repair.scene(story["_id"], i, portraits, prompt, seed)
+            shutil.copyfile(img, frame)
+            for side in frame.parent.glob(f"{frame.name}.*.json"):
+                side.unlink(missing_ok=True)
+            gate = await frame_gate(ctx, i, chunk, frame)
+            if gate.get("ok", True):
+                ctx["frame_qc"][str(i)] = gate
+                entry.update(fixed=True, after=await director.review_still(story, chunk, frame))
+            else:
+                shutil.copyfile(backup, frame)  # the re-render broke character QC: keep the approved still
+                ctx["frame_qc"][str(i)] = prev_qc
+                entry["reverted"] = "re-render failed character QC"
+        except Exception as e:
+            shutil.copyfile(backup, frame)
+            ctx["frame_qc"][str(i)] = prev_qc
+            entry["reverted"] = f"re-render failed: {str(e)[:120]}"
+    await db.stories.update_one({"_id": ctx["story_id"]}, {"$set": {f"media.dailies.{i}": entry}})
 
 
 async def _regenerate_frame(ctx, i, chunk, frame: Path, feedback: str, attempt: int):
@@ -807,6 +853,9 @@ async def animate_segment(story: dict, seg: dict, style: str, job_id: str = "", 
     # and a new studio fingerprint (take + 10*retake) instead of returning the cached take
     direction, retake = str(seg.get("direction") or "").strip()[:600], int(seg.get("retake") or 0)
     lines = narration_parts(chunk, seg["dur"]) if engine == "studio" and not motion_reference(story, chunk) else [""]
+    beats = chunk.get("motion_beats") or []
+    if beats and lines and lines != [""]:  # director's visible action for each part (spread the beats over the parts)
+        lines = [f"{ln} — visible action: {beats[min(len(beats) - 1, k * len(beats) // len(lines))]}" for k, ln in enumerate(lines)]
     prompt = (motion_prompt({**chunk, "video_prompt": direction}, style, no_reveal=no_reveal, story=story) if direction
               else await grounded_motion_prompt(chunk, seg["frame"], style, no_reveal=no_reveal, story=story,
                                                 line=lines[0],

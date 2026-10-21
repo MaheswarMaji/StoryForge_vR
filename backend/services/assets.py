@@ -57,6 +57,22 @@ def plan() -> list:
     return items
 
 
+EXTRA_VARIANTS = int(os.environ.get("ASSET_MAX_VARIANTS", "4"))
+
+
+def plan_extra() -> list:
+    """When the planned library is complete: more variants (up to ASSET_MAX_VARIANTS) of backgrounds and elements in
+    the two main styles, so idle GPU time keeps adding usable variety."""
+    items = []
+    for v in range(C.VARIANTS + 1, EXTRA_VARIANTS + 1):
+        for style in STYLE_ORDER[:2]:
+            for category, (kind, subjects) in C.CATALOG.items():
+                for slug, subject in subjects:
+                    items.append({"key": key(style, category, slug, v), "style": style, "category": category, "slug": slug,
+                                  "kind": kind, "subject": subject, "variant": v})
+    return items
+
+
 async def plan_all() -> list:
     """Demand first: subjects that videos asked for (newest need first) in the styles they were needed in, then the
     static catalog, then the demanded subjects in the remaining styles."""
@@ -101,7 +117,10 @@ async def missing(limit: int) -> list:
     pending = set()
     async for b in db.asset_batches.find({"status": "submitted"}):
         pending |= {i["key"] for i in b["items"]}
-    return [it for it in await plan_all() if it["key"] not in have | bad | pending][:limit]
+    todo = [it for it in await plan_all() if it["key"] not in have | bad | pending]
+    if not todo:
+        todo = [it for it in plan_extra() if it["key"] not in have | bad | pending]
+    return todo[:limit]
 
 
 # ---------- GPU idle gate ----------
@@ -120,7 +139,15 @@ def gpu_idle() -> tuple:
         mem, util = int(q[0]), int(q[1])
     except Exception as e:
         return False, f"nvidia-smi: {e}"
-    if mem > 1500 or util > 10:
+    total = 15356
+    try:
+        total = int(subprocess.run(["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+                                   capture_output=True, text=True, timeout=20).stdout.strip().split()[0])
+    except Exception:
+        pass
+    # owner 2026-10-21: "do not keep the GPU idle" — idle = no studio job + low load + room for the stills model;
+    # a leftover idle model holding a few GB no longer blocks the library
+    if util > 15 or total - mem < int(os.environ.get("ASSET_MIN_FREE_MIB", "9000")):
         return False, f"GPU in use ({mem} MiB, {util}%)"
     return True, "idle"
 

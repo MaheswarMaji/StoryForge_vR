@@ -1,0 +1,10 @@
+[Unit]
+Description=StoryForge autopilot tick (every 20 min)
+
+[Timer]
+OnBootSec=10min
+OnActiveSec=2min
+OnUnitActiveSec=20min
+
+[Install]
+WantedBy=timers.target

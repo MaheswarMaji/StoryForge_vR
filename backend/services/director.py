@@ -1,0 +1,255 @@
+"""Director agent (owner approval 2026-10-21): the director's job, in-build, before anything reaches the final version.
+
+  1. storyboard(story)  — after the script: ONE call turns the narration into a shot list (visible event, blocking,
+     per-character props, location/time, shot + camera, SFX, one visible action per narration sentence); then
+     deterministic shot-grammar rules adjust it. Never blocks: on any failure the writer's script is kept.
+  2. review_still(...)   — before animation: does the still show the storyboarded event with the right people?
+     At most ONE directed regeneration per scene and at most MAX_FIX_SHARE of a video's scenes; the new still must pass
+     character QC or the previous still is restored (nothing that works is lost).
+  Rough-cut pacing checks live in services/video_qc (advisory).
+
+Model: DIRECTOR_MODEL=gemini (default; cheap flash model, vision for dailies) with a daily call cap, falling back to
+the local models (text: Ollama main model on CPU; images: the local vision model) — or =local / =off.
+"""
+import base64
+import json
+import math
+import os
+import re
+from datetime import datetime
+from pathlib import Path
+
+import httpx
+
+from db import db
+from services import scene_direction, sfx, shots
+
+MODE = os.environ.get("DIRECTOR_MODEL", "gemini").strip().lower()
+DAILY_CAP = int(os.environ.get("DIRECTOR_DAILY_CALLS", "400"))
+MAX_FIX_SHARE = float(os.environ.get("DIRECTOR_MAX_FIX_SHARE", "0.4"))
+SYSTEM = ("You are an experienced film director and storyboard artist for short, gripping, devotional and folk-story "
+          "animated videos. You turn narration into precise, varied, visual shots. You respond with valid JSON only.")
+
+
+# ---------- model access (bounded, logged, with fallback) ----------
+async def _count_call() -> bool:
+    day = datetime.utcnow().strftime("%Y-%m-%d")
+    doc = await db.settings.find_one_and_update({"key": "director_usage"}, {"$inc": {f"calls.{day}": 1}},
+                                                upsert=True, return_document=True)
+    return int(((doc or {}).get("calls") or {}).get(day, 0)) <= DAILY_CAP
+
+
+async def _gemini(system: str, prompt: str, images: list = None) -> dict:
+    from services import gemini
+    if not gemini.gemini_key():
+        raise RuntimeError("no Gemini key")
+    parts = [{"text": prompt}]
+    for p in images or []:
+        parts.append({"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(_jpeg(p)).decode()}})
+    body = {"system_instruction": {"parts": [{"text": system}]}, "contents": [{"role": "user", "parts": parts}],
+            "generationConfig": {"temperature": 0.4, "responseMimeType": "application/json"}}
+    import asyncio
+    last = ""
+    async with httpx.AsyncClient(timeout=120) as c:
+        for round_ in range(2):  # one retry round: 503 "high demand" is usually gone within seconds
+            for model in gemini.TEXT_MODELS:
+                r = await c.post(f"{gemini.BASE}/models/{model}:generateContent?key={gemini.gemini_key()}", json=body)
+                if r.status_code == 200:
+                    txt = "".join(p.get("text", "") for p in r.json()["candidates"][0]["content"]["parts"])
+                    from services.llm import parse_json
+                    return parse_json(txt)
+                last = f"{model}: {r.status_code} {r.text[:120]}"
+                if r.status_code not in (429, 500, 503):
+                    raise RuntimeError(last)
+            await asyncio.sleep(15)
+    raise RuntimeError(last)
+
+
+def _jpeg(path) -> bytes:
+    from io import BytesIO
+    from PIL import Image
+    with Image.open(path) as im:
+        im = im.convert("RGB")
+        im.thumbnail((768, 768))
+        b = BytesIO()
+        im.save(b, "JPEG", quality=85)
+        return b.getvalue()
+
+
+async def ask(prompt: str, images: list = None, schema: dict = None) -> dict:
+    """Director call: Gemini when enabled and under the daily cap, else local. Raises when everything fails."""
+    if MODE == "gemini" and await _count_call():
+        try:
+            return await _gemini(SYSTEM, prompt, images)
+        except Exception as e:
+            print(f"[director] gemini unavailable ({str(e)[:120]}) — local model", flush=True)
+    if images:
+        from services import vision_qc
+        return await vision_qc._ask(images, SYSTEM, prompt, schema or {"type": "object"}, max_tokens=500)
+    from services.llm import ask_json
+    return await ask_json(SYSTEM, prompt, session="director")
+
+
+def enabled() -> bool:
+    return MODE != "off"
+
+
+# ---------- 1. storyboard ----------
+def _roster(story: dict) -> list:
+    return [{"id": c.get("id"), "name": c.get("name"), "look": scene_direction.signature(c, 180)}
+            for c in story.get("characters") or [] if isinstance(c, dict)]
+
+
+def _prompt(story: dict, chunks: list) -> str:
+    scenes = [{"index": i, "beat": c.get("beat"), "narration": c.get("voiceover"), "writer_visual": c.get("video_prompt") or c.get("visual"),
+               "cast": c.get("cast") or []} for i, c in enumerate(chunks)]
+    return f"""Story: {story.get('title_english') or story.get('title_hindi') or ''}
+CHARACTERS (use only these ids): {json.dumps(_roster(story), ensure_ascii=False)}
+SCENES (narration may be Hindi; one scene ≈ 6-12 s): {json.dumps(scenes, ensure_ascii=False)}
+
+Direct every scene as a film shot. Rules:
+- "event": the ONE visible action of this moment, as the narration tells it (who does what to whom, where). Never a
+  portrait, never characters standing in a row facing the camera.
+- "blocking": the characters VISIBLE in the shot (ids from CHARACTERS, max 4), each with "position" (left, centre,
+  right, foreground, background), "pose" and "gaze" (whom they look at). The antagonist must be visible in threat,
+  fight and defeat scenes. A character merely mentioned is not visible.
+- "props": what each visible character holds or does with the hands in this shot — taken from that character's own
+  look (a character with fixed objects, e.g. a multi-armed deity, keeps exactly those objects in the same hands); never
+  give one character another character's weapon or emblem; consistent with the previous scene.
+- "location" and "time_of_day" — keep continuity between consecutive scenes unless the story moves.
+- "shot": one of {", ".join(shots.SHOTS)}; "camera": one of {", ".join(shots.CAMERAS)}. Shot grammar: open with a
+  striking hook (close / low_angle / extreme_close), establish a new location with a wide or full shot, go close for
+  emotion, low_angle for power, high_angle for helplessness; never the same shot twice in a row; vary sizes.
+- "sfx": 0-2 of {", ".join(list(sfx.TAGS)[:60])} actually heard in the shot.
+- "beats": one short visible action per narration sentence, in order (what moves while that sentence is spoken).
+Return ONLY JSON: {{"scenes": [{{"index": 0, "event": "", "blocking": [{{"id": "", "position": "", "pose": "", "gaze": ""}}],
+"props": {{"<id>": ""}}, "location": "", "time_of_day": "", "shot": "", "camera": "", "sfx": [], "beats": []}}]}}"""
+
+
+EMBLEMS = ("trident", "axe", "noose", "modak", "discus", "chakra", "conch", "mace", "gada", "bow", "flute", "veena",
+           "lotus", "spear", "vel", "damaru", "sword", "thunderbolt", "vajra", "staff")
+
+
+def _clean_props(story: dict, props: dict) -> dict:
+    """Drop props that contradict a character's look: another character's emblem, or anything for a character whose
+    hands are fixed by the bible ("exactly four arms: upper right hand an axe …" — the scene direction states those)."""
+    looks = {c.get("id"): str(c.get("description") or "").lower() for c in story.get("characters") or []}
+    out = {}
+    for cid, v in (props or {}).items():
+        if cid not in looks or not str(v).strip():
+            continue
+        look, text = looks[cid], str(v).lower()
+        if "exactly" in look and "hand" in look:
+            continue  # fixed per-hand objects come from the bible via the scene direction
+        foreign = [w for w in EMBLEMS if w in text and w not in look and any(w in l for k, l in looks.items() if k != cid)]
+        if not foreign:
+            out[cid] = str(v)[:120]
+    return out
+
+
+def _merge(story: dict, chunks: list, board: list) -> int:
+    ids = {c.get("id") for c in story.get("characters") or []}
+    names = {c.get("id"): c.get("name") for c in story.get("characters") or []}
+    applied = 0
+    for e in board:
+        try:
+            i = int(e.get("index"))
+        except (TypeError, ValueError):
+            continue
+        if not 0 <= i < len(chunks) or not str(e.get("event") or "").strip():
+            continue
+        ch = chunks[i]
+        blocking = [b for b in e.get("blocking") or [] if isinstance(b, dict) and b.get("id") in ids][:4]
+        if blocking:
+            ch["cast"] = [b["id"] for b in blocking]
+        stage = "; ".join(f"{names.get(b['id'], b['id'])} {b.get('position', '')}, {b.get('pose', '')}"
+                          + (f", looking at {b['gaze']}" if b.get("gaze") else "") for b in blocking)
+        props = "; ".join(f"{names.get(k, k)}: {v}" for k, v in _clean_props(story, e.get("props") or {}).items())
+        where = ", ".join(x for x in (e.get("location"), e.get("time_of_day")) if x)
+        ch["video_prompt"] = " ".join(x for x in (
+            str(e["event"]).strip().rstrip(".") + ".", f"Staging: {stage}." if stage else "", f"Hands: {props}." if props else "",
+            f"Setting: {where}." if where else "") if x)[:1500]
+        if e.get("shot") in shots.SHOTS:
+            ch["shot"] = e["shot"]
+        if e.get("camera") in shots.CAMERAS:
+            ch["camera"] = e["camera"]
+        tags = [t for t in e.get("sfx") or [] if t in sfx.TAGS][:2]
+        if tags:
+            ch["sfx"] = tags
+        beats = [str(b).strip() for b in e.get("beats") or [] if str(b).strip()][:4]
+        if beats:
+            ch["motion_beats"] = beats
+        ch["storyboard"] = {k: e.get(k) for k in ("event", "blocking", "props", "location", "time_of_day")}
+        applied += 1
+    return applied
+
+
+def grammar(chunks: list) -> list:
+    """Deterministic shot grammar — adjusts in place, never loops. Returns the notes of what it changed."""
+    notes = []
+    if not chunks:
+        return notes
+    if chunks[0].get("shot") not in ("close", "low_angle", "extreme_close", "dutch"):
+        chunks[0]["shot"] = "close" if chunks[0].get("cast") else "wide"
+        notes.append("scene 1: hook framing")
+    prev_loc = None
+    for i, ch in enumerate(chunks):
+        loc = str((ch.get("storyboard") or {}).get("location") or "").strip().lower()
+        if i and loc and loc != prev_loc and ch.get("shot") not in ("wide", "full", "birds_eye", "high_angle"):
+            if not (i + 1 < len(chunks) and ch.get("group") is not None):
+                ch["shot"] = "wide"
+                notes.append(f"scene {i + 1}: new location → establishing wide")
+        prev_loc = loc or prev_loc
+        if (ch.get("beat") or "") in ("twist", "climax") and ch.get("shot") in ("wide", "birds_eye") and ch.get("cast"):
+            ch["shot"] = "low_angle" if ch.get("beat") == "climax" else "close"
+            notes.append(f"scene {i + 1}: {ch.get('beat')} → {ch['shot']}")
+        if i and ch.get("shot") and ch.get("shot") == chunks[i - 1].get("shot"):
+            alt = {"wide": "medium", "medium": "close", "close": "medium", "full": "medium", "low_angle": "medium"}
+            ch["shot"] = alt.get(ch["shot"], "medium")
+            notes.append(f"scene {i + 1}: same shot as previous → {ch['shot']}")
+    return notes
+
+
+async def storyboard(story: dict, chunks: list) -> dict:
+    """Storyboard the script in place. Returns a summary; never raises."""
+    if not enabled() or not chunks:
+        return {"applied": 0, "reason": "director off"}
+    for attempt in range(2):
+        try:
+            data = await ask(_prompt(story, chunks))
+            board = data.get("scenes") if isinstance(data, dict) else None
+            if board:
+                n = _merge(story, chunks, board)
+                notes = grammar(chunks)
+                return {"applied": n, "of": len(chunks), "grammar": notes, "model": MODE}
+        except Exception as e:
+            print(f"[director] storyboard attempt {attempt + 1} failed: {str(e)[:160]}", flush=True)
+    return {"applied": 0, "reason": "storyboard unavailable — writer's scenes kept"}
+
+
+# ---------- 2. dailies ----------
+REVIEW_SCHEMA = {"type": "object", "required": ["shows_event", "problems"], "properties": {
+    "shows_event": {"type": "boolean"}, "problems": {"type": "array", "items": {"type": "string"}}}}
+
+
+async def review_still(story: dict, chunk: dict, frame: Path) -> dict:
+    """{'ok': bool, 'problems': [...]} — does the still show the storyboarded moment with the right people?"""
+    sb = chunk.get("storyboard") or {}
+    if not sb.get("event") or not frame.exists():
+        return {"ok": True, "skipped": True}
+    names = {c.get("id"): c.get("name") for c in story.get("characters") or []}
+    who = ", ".join(f"{names.get(b.get('id'), b.get('id'))} ({b.get('position', '')})" for b in sb.get("blocking") or [])
+    prompt = (f"Storyboard for this shot: {sb['event']}\nVisible characters: {who or 'none'}\nSetting: {sb.get('location', '')}\n\n"
+              "Judge ONLY whether the picture shows this moment: the right characters are present (no extra people), "
+              "the main action is recognisable, and the setting fits. Ignore art style, colours, exact poses and small "
+              "details. Return {\"shows_event\": true|false, \"problems\": [concrete problems, empty when it fits]}.")
+    try:
+        out = await ask(prompt, images=[frame], schema=REVIEW_SCHEMA)
+    except Exception as e:
+        return {"ok": True, "skipped": True, "error": str(e)[:160]}
+    problems = [str(p) for p in out.get("problems") or [] if str(p).strip()][:4]
+    return {"ok": bool(out.get("shows_event", True)), "problems": problems}
+
+
+def fix_budget(n_scenes: int) -> int:
+    return max(1, math.floor(n_scenes * MAX_FIX_SHARE))

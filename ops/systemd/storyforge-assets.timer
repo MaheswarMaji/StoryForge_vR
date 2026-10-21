@@ -1,9 +1,9 @@
 [Unit]
-Description=StoryForge asset library tick (every 5 min)
+Description=StoryForge asset library tick (every minute: keep the GPU busy when nothing else needs it)
 
 [Timer]
 OnBootSec=5min
-OnUnitActiveSec=5min
+OnUnitActiveSec=1min
 Persistent=false
 
 [Install]

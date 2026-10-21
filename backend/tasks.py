@@ -676,6 +676,11 @@ async def run_script_job(job, setp):
                          "retry, or check the LLM output.")
     script["character_sheet"] = {**cs, "anchor": anchor}
 
+    # director's storyboard: visible event, blocking, props, shot grammar, motion beats (bounded; never blocks)
+    from services import director
+    board = await director.storyboard({**story, "characters": characters}, script.get("chunks") or [])
+    script["director"] = board
+    print(f"[script] director storyboard: {board}", flush=True)
     _apply_multishot(story, script, characters)
     update = {
         "script": script,

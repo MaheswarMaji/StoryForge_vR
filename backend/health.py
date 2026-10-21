@@ -393,6 +393,11 @@ async def digest():
     qrows = [s.get("media", {}).get("quality") async for s in db.stories.find(
         {"media.quality.checked_at": {"$gte": t0.isoformat(), "$lt": t1.isoformat()}}, {"media.quality": 1})]
     qn, qpass = len(qrows), sum(1 for r in qrows if r and r.get("ok"))
+    try:
+        from services import autopilot
+        ap = await autopilot.status(days_ago=1)
+    except Exception:
+        ap = {}
     qrep = await db.jobs.count_documents({"type": "auto_repair", "finished_at": {"$gte": n0, "$lt": n1}})
     snap = (await db.settings.find_one({"key": "health"})) or {}
     comps = snap.get("components", [])
@@ -404,6 +409,8 @@ async def digest():
               + (" (" + ", ".join(f"{k} ×{v}" for k, v in reasons.items()) + ")" if reasons else ""),
               f"  waiting: {review} in review · {held} need rework · published: {published}",
               f"  quality gate: {qpass}/{qn} passed" + (f" · auto-repairs {qrep}" if qrep else ""),
+              f"  autopilot: {ap.get('ready_min', 0)} of {ap.get('target_min', 0)} min ready to post"
+              f" ({ap.get('ready', 0)} videos, {ap.get('in_flight', 0)} in progress, {ap.get('rework', 0)} need rework)",
               f"  asset library: +{assets_new} (harvested {harvested}, new subjects requested {demanded}) → {assets_all} total",
               f"  standard characters with portraits: {std_done}/{len(std)} · sound effects: {sounds}",
               f"  tokens: {spent} reserved, {refunded} refunded · recharges {recharged} · new sign-ups {signups}"]

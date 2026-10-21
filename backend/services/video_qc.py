@@ -99,6 +99,15 @@ def analyse(story: dict) -> dict:
         q = {}
     checks.append(_check("script_quality", not q,
                          ", ".join(sorted(q)) or "clean", blocking=False))
+    # rough cut (advisory): a fast hook, no scene dragging, the editor's viral estimate
+    if clips:
+        lens = [max(_streams(p).values() or [0]) for p in clips]
+        slow = [i + 1 for i, d in enumerate(lens) if d > 15]
+        checks.append(_check("pacing", lens[0] <= 10 and not slow,
+                             f"hook {lens[0]:.1f}s" + (f"; scenes over 15 s: {slow}" if slow else "; no scene over 15 s"), blocking=False))
+    vs = ((story.get("script") or {}).get("viral_score") or {}).get("total")
+    if isinstance(vs, (int, float)):
+        checks.append(_check("viral_score", vs >= 60, f"{vs}/100 (editor estimate)", blocking=False))
     ed = (story.get("script") or {}).get("editor") or {}
     if "factual_ok" in ed:
         checks.append(_check("fact_check", ed.get("factual_ok") is not False,
