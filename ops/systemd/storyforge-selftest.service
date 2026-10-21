@@ -1,0 +1,10 @@
+[Unit]
+Description=StoryForge weekly self-test: full acceptance run through the live API (Telegram pass/fail report)
+
+[Service]
+Type=oneshot
+Nice=5
+WorkingDirectory=/home/siddhesh/apps/storyforge/backend
+Environment=PATH=/home/siddhesh/studio/runtime/miniforge/envs/storyforge/bin:/home/siddhesh/studio/bin:/usr/local/bin:/usr/bin
+ExecStart=/bin/bash -c 'exec /home/siddhesh/studio/runtime/miniforge/envs/storyforge/bin/python /home/siddhesh/apps/storyforge/ops/acceptance_openart_20261020.py >> /home/siddhesh/logs/selftest.log 2>&1'
+TimeoutStartSec=12h

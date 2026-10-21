@@ -174,6 +174,26 @@ async def check_assets(db):
     return comp("asset_library", GREEN, f"{done} assets" + (" · generation PAUSED" if paused else ""))
 
 
+async def check_video_quality(db):
+    """Final quality gate pass rate over the last 7 days (RLKB-style QC success rate)."""
+    since = _now() - timedelta(days=7)
+    rows = [s.get("media", {}).get("quality") async for s in db.stories.find(
+        {"media.quality.checked_at": {"$gte": since.isoformat()}}, {"media.quality": 1})]
+    rows = [r for r in rows if r]
+    if len(rows) < 3:
+        return comp("video_quality", GREEN, f"{len(rows)} gated video(s) in 7 days — too few to judge")
+    ok = sum(1 for r in rows if r.get("ok"))
+    rate = ok / len(rows)
+    worst = {}
+    for r in rows:
+        for b in r.get("blocking") or []:
+            worst[b] = worst.get(b, 0) + 1
+    top = ", ".join(f"{k} ×{v}" for k, v in sorted(worst.items(), key=lambda kv: -kv[1])[:3])
+    status = GREEN if rate >= 0.7 else AMBER if rate >= 0.4 else RED
+    return comp("video_quality", status, f"{ok}/{len(rows)} videos passed the quality gate ({rate:.0%})"
+                + (f"; failing most: {top}" if top else ""))
+
+
 async def check_models():
     from services import llm, studio_video, vision_qc
     url = llm.ollama_url()
@@ -207,7 +227,8 @@ def check_disk():
 # ---------- run ----------
 async def snapshot(db) -> dict:
     parts = await asyncio.gather(check_api(), check_site(), check_db(db), check_queue(db), check_renders(db),
-                                 check_review(db), check_models(), check_assets(db), return_exceptions=True)
+                                 check_review(db), check_models(), check_assets(db), check_video_quality(db),
+                                 return_exceptions=True)
     comps = []
     for p in parts:
         comps.append(p if isinstance(p, dict) else comp("checker", AMBER, f"check crashed: {str(p)[:160]}"))
@@ -294,7 +315,7 @@ async def _pipeline_events(db, last_ts):
     if os.environ.get("SF_ALERT_EVENTS", "1") == "0":
         return
     since = _aware(last_ts) or (_now() - timedelta(minutes=10))
-    async for j in db.jobs.find({"type": {"$in": ["produce", "segment_fix", "edit_request"]},
+    async for j in db.jobs.find({"type": {"$in": ["produce", "segment_fix", "edit_request", "auto_repair"]},
                                  "finished_at": {"$gt": since.replace(tzinfo=None)}}):
         s = await db.stories.find_one({"_id": j.get("ref_id")}, {"title_english": 1, "title_hindi": 1, "status": 1, "stage": 1})
         if not s:
@@ -303,9 +324,14 @@ async def _pipeline_events(db, last_ts):
         link = f"{PUBLIC_URL}/stories/{s['_id']}"
         if j["status"] == "failed":
             text = f"❌ StoryForge render failed: {title}\n{str(j.get('error') or s.get('stage') or '')[:400]}\n{link}"
-        elif j["status"] == "done" and j["type"] == "produce":
-            icon = "🎬" if s.get("status") == "in_review" else "⚠️"
-            text = f"{icon} StoryForge video ready ({s.get('status')}): {title}\n{s.get('stage') or ''}\n{link}"
+        elif j["status"] == "done" and j["type"] in ("produce", "auto_repair"):
+            stage = s.get("stage") or ""
+            if "automatic repair queued" in stage:
+                text = f"🔧 StoryForge quality gate failed — auto-repair queued: {title}\n{stage}\n{link}"
+            else:
+                icon = "🎬" if s.get("status") == "in_review" else "⚠️"
+                what = "repaired video" if j["type"] == "auto_repair" else "video"
+                text = f"{icon} StoryForge {what} ready ({s.get('status')}): {title}\n{stage}\n{link}"
         else:
             continue
         telegram(text)
@@ -364,6 +390,10 @@ async def digest():
     refunded = await total(["VIDEO_REFUND", "VIDEO_PARTIAL_REFUND"])
     recharged = await total(["RECHARGE"])
     signups = await db.users.count_documents({"created_at": {"$gte": t0, "$lt": t1}})
+    qrows = [s.get("media", {}).get("quality") async for s in db.stories.find(
+        {"media.quality.checked_at": {"$gte": t0.isoformat(), "$lt": t1.isoformat()}}, {"media.quality": 1})]
+    qn, qpass = len(qrows), sum(1 for r in qrows if r and r.get("ok"))
+    qrep = await db.jobs.count_documents({"type": "auto_repair", "finished_at": {"$gte": n0, "$lt": n1}})
     snap = (await db.settings.find_one({"key": "health"})) or {}
     comps = snap.get("components", [])
     n = {k: sum(c["status"] == k for c in comps) for k in (GREEN, AMBER, RED)}
@@ -373,6 +403,7 @@ async def digest():
               f"  stories created: {created} · videos rendered: {len(done)} · failed: {len(failed)}"
               + (" (" + ", ".join(f"{k} ×{v}" for k, v in reasons.items()) + ")" if reasons else ""),
               f"  waiting: {review} in review · {held} need rework · published: {published}",
+              f"  quality gate: {qpass}/{qn} passed" + (f" · auto-repairs {qrep}" if qrep else ""),
               f"  asset library: +{assets_new} (harvested {harvested}, new subjects requested {demanded}) → {assets_all} total",
               f"  standard characters with portraits: {std_done}/{len(std)} · sound effects: {sounds}",
               f"  tokens: {spent} reserved, {refunded} refunded · recharges {recharged} · new sign-ups {signups}"]

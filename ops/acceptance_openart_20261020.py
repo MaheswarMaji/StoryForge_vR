@@ -14,7 +14,7 @@ sys.path.insert(0, str(BACKEND)); os.chdir(BACKEND)
 import dotenv  # noqa: E402
 dotenv.load_dotenv(BACKEND / ".env")
 OPS = Path.home() / "apps/storyforge/ops"
-REPORT = OPS / "acceptance_openart_20261020.md"
+REPORT = OPS / "acceptance" / f"acceptance_{time.strftime('%Y%m%d')}.md"  # weekly self-test (timer storyforge-selftest)
 FP = str(Path.home() / "studio/bin/ffprobe")
 DRIVER = Path.home() / "studio/projects/episode_001/03_motion/S001/driver.mp4"   # read-only use
 API = "http://127.0.0.1:8001"
@@ -214,6 +214,7 @@ async def main():
         await db.user_sessions.delete_many({"session_token": token})
 
     n = {k: sum(1 for r in results if r[2] == k) for k in ("PASS", "FAIL", "SKIP")}
+    REPORT.parent.mkdir(parents=True, exist_ok=True)
     REPORT.write_text("\n".join([
         "# Acceptance test — OpenArt roadmap + review fixes (live API, end to end)", "",
         f"- Story `{sid}` · {n['PASS']} PASS · {n['FAIL']} FAIL · {n['SKIP']} SKIP · finished {time.strftime('%Y-%m-%d %H:%M')}", "",
@@ -224,7 +225,7 @@ async def main():
     icon = {"PASS": "✅", "FAIL": "❌", "SKIP": "➖"}
     health.telegram(f"🧪 StoryForge acceptance test: {n['PASS']} pass · {n['FAIL']} fail · {n['SKIP']} skip\n"
                     + "\n".join(f"{icon[c_]} {a}: {b}" for a, b, c_, _ in results)
-                    + f"\nReport: ops/acceptance_openart_20261020.md · story {health.PUBLIC_URL}/stories/{sid}")
+                    + f"\nReport: ops/acceptance/{REPORT.name} · story {health.PUBLIC_URL}/stories/{sid}")
 
 
 if __name__ == "__main__":

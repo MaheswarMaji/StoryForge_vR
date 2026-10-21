@@ -1,0 +1,118 @@
+"""Final video quality gate (owner request 2026-10-21: "create the checks in-build so the app runs independently and
+produces quality videos consistently").
+
+Runs at the end of every render on the FINISHED video and its scenes; objective checks only (streams, ffmpeg detectors,
+the per-scene QC records the pipeline wrote, the script gates). Blocking failures keep the video out of review
+(status needs_rework, with reasons); pipeline.auto_repair re-generates failing scenes once before that. The report is
+stored as story.media.quality and feeds the health component "video_quality" and the morning digest.
+"""
+import asyncio
+import json
+import re
+import subprocess
+from pathlib import Path
+
+from services.ocr import MEDIA_ROOT
+
+FP = "ffprobe"
+FF = "ffmpeg"
+
+
+def _streams(path: Path) -> dict:
+    out = subprocess.run([FP, "-v", "error", "-show_entries", "stream=codec_type,duration", "-of", "json", str(path)],
+                         capture_output=True, text=True).stdout
+    return {s["codec_type"]: float(s.get("duration") or 0) for s in json.loads(out or "{}").get("streams", [])}
+
+
+def _detect(path: Path, vf: str = "", af: str = "") -> str:
+    args = [FF, "-hide_banner", "-nostats", "-i", str(path)] + (["-vf", vf] if vf else ["-vn"]) + (["-af", af] if af else ["-an"]) + ["-f", "null", "-"]
+    return subprocess.run(args, capture_output=True, text=True, timeout=900).stderr
+
+
+def _spans(log: str, start_key: str, end_key: str) -> list:
+    starts = [float(x) for x in re.findall(rf"{start_key}:\s*([\d.]+)", log)]
+    ends = [float(x) for x in re.findall(rf"{end_key}:\s*([\d.]+)", log)]
+    return list(zip(starts, ends))
+
+
+def _check(name, ok, detail, blocking=True):
+    return {"name": name, "ok": bool(ok), "detail": str(detail)[:300], "blocking": blocking}
+
+
+def analyse(story: dict) -> dict:
+    """All checks for a rendered story (sync; call via asyncio.to_thread)."""
+    sid = story["_id"]
+    m = story.get("media") or {}
+    final = MEDIA_ROOT / "final" / f"{sid}.mp4"
+    chunks = (story.get("script") or {}).get("chunks") or []
+    mode = story.get("mode") or "slide"
+    checks = []
+    if not final.exists():
+        return {"ok": False, "checks": [_check("final_video", False, "no final video file")], "score": 0}
+    st = _streams(final)
+    dur = max(st.get("video", 0), st.get("audio", 0))
+    checks.append(_check("streams_aligned", abs(st.get("video", 0) - st.get("audio", 0)) < 0.6,
+                         f"video {st.get('video', 0):.1f}s / audio {st.get('audio', 0):.1f}s"))
+    # every scene clip: its picture covers its narration (the 2026-10-20 "freeze" bug)
+    clips = sorted((MEDIA_ROOT / "clips" / sid).glob("[0-9][0-9].mp4"))
+    short = [p.stem for p in clips if (lambda d: d.get("video", 0) < d.get("audio", 0) - 0.6)(_streams(p))]
+    checks.append(_check("scene_clips", len(clips) >= len(chunks) and not short,
+                         f"{len(clips)}/{len(chunks)} clips" + (f", picture shorter than narration in {short}" if short else "")))
+    # frozen picture: freezes longer than 3 s inside the narrated part (end card excluded)
+    body = max(0.0, dur - 4.0)
+    fr = [(a, b) for a, b in _spans(_detect(final, vf="freezedetect=n=0.003:d=3"), "freeze_start", "freeze_end") if a < body]
+    frozen = sum(min(b, body) - a for a, b in fr)
+    checks.append(_check("no_frozen_picture", frozen <= 0.15 * body and not any(b - a > 6 for a, b in fr),
+                         f"{len(fr)} freeze(s) ≥3 s, {frozen:.1f}s total of {body:.0f}s" if fr else "none"))
+    bl = [(a, b) for a, b in _spans(_detect(final, vf="blackdetect=d=0.5:pix_th=0.08"), "black_start", "black_end")
+          if 0.4 < a < body]
+    checks.append(_check("no_black_frames", not bl, f"{len(bl)} black span(s): {bl[:3]}" if bl else "none"))
+    sil = [(a, b) for a, b in _spans(_detect(final, af="silencedetect=n=-45dB:d=2.5"), "silence_start", "silence_end") if a < body]
+    checks.append(_check("no_long_silence", not sil, f"{len(sil)} silence(s) ≥2.5 s: {[(round(a, 1), round(b, 1)) for a, b in sil[:3]]}" if sil else "none"))
+    lufs = re.findall(r"I:\s*(-?[\d.]+) LUFS", _detect(final, af="ebur128"))
+    lv = float(lufs[-1]) if lufs else None
+    checks.append(_check("loudness", lv is not None and -20 <= lv <= -11, f"{lv} LUFS (target ≈ -14…-16)", blocking=False))
+    target = float(story.get("target_seconds") or 0)
+    checks.append(_check("duration", not target or 0.6 * target <= dur <= 1.5 * target, f"{dur:.0f}s for a {target:.0f}s target",
+                         blocking=False))
+    # per-scene QC the pipeline recorded
+    fq = m.get("frame_qc") or {}
+    bad = sorted(int(k) + 1 for k, v in fq.items() if not v.get("ok", True))
+    skipped = sorted(int(k) + 1 for k, v in fq.items() if v.get("skipped"))
+    if mode != "stock":
+        checks.append(_check("character_qc", not bad, f"failed scenes {bad}" if bad else f"{len(fq)} scenes passed"))
+        checks.append(_check("character_qc_ran", not skipped, f"QC skipped on scenes {skipped}" if skipped else "ran on every scene",
+                             blocking=False))
+    vq = m.get("voice_qc") or {}
+    vbad = sorted(int(k) + 1 for k, v in vq.items() if not v.get("ok", True))
+    checks.append(_check("narration_qc", not vbad, f"unintelligible narration in scenes {vbad}" if vbad
+                         else (f"{len(vq)} scenes intelligible" if vq else "not recorded")))
+    if mode == "clip":
+        rep = m.get("clip_report") or {}
+        fb = [int(k) + 1 for k, v in rep.items() if v.get("status") != "animated"]
+        checks.append(_check("clips_animated", len(fb) <= max(1, len(rep) // 4), f"{len(rep) - len(fb)}/{len(rep)} animated"
+                             + (f", stills in scenes {sorted(fb)}" if fb else ""), blocking=False))
+    try:
+        import tasks
+        q = tasks._script_quality_issues(story.get("script") or {}, int(target or 90))
+    except Exception:
+        q = {}
+    checks.append(_check("script_quality", not q,
+                         ", ".join(sorted(q)) or "clean", blocking=False))
+    ed = (story.get("script") or {}).get("editor") or {}
+    if "factual_ok" in ed:
+        checks.append(_check("fact_check", ed.get("factual_ok") is not False,
+                             "editor confirms the facts" if ed.get("factual_ok") is not False
+                             else f"editor still flags facts after {'two passes' if ed.get('second_pass') else 'one pass'}",
+                             blocking=False))
+    blocking = [c for c in checks if c["blocking"] and not c["ok"]]
+    score = round(100 * sum(c["ok"] for c in checks) / max(1, len(checks)))
+    short_i = [int(x) for x in short]
+    return {"ok": not blocking, "score": score, "checks": checks, "blocking": [c["name"] for c in blocking],
+            "failed_scenes": sorted(set(bad + vbad)),
+            # what an automatic repair would re-make (0-based scene indices)
+            "repair": {"visual": sorted({b - 1 for b in bad} | set(short_i)), "voice": sorted({b - 1 for b in vbad} - {b - 1 for b in bad})}}
+
+
+async def run(story: dict) -> dict:
+    return await asyncio.to_thread(analyse, story)

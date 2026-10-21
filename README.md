@@ -46,3 +46,20 @@ languages. Features worth adopting, ranked by value for StoryForge:
 Character consistency today: one character sheet per story, scene stills generated from a labelled cast board, vision
 QC (literal descriptions + targeted head counts) and a remediation ladder (targeted head repair → contrasting re-render
 with separate references → fresh composition). See `ops/` for audits and test reports.
+
+## Built-in quality system (runs on every video, no human review run needed)
+1. **Script gates** — native script (no Hinglish), real cast from the source, ≤1 lesson scene, distinct staged scene
+   events (repetitive-visuals check), no repeated lines (also after Smart Shot), cast follows the prompt; fact-check
+   with an enforced second correction pass.
+2. **Per-scene direction** in every image / motion / edit prompt — exact figures with positions and each character's
+   signature (head, skin, arms, per-hand objects, costume); multi-armed deities have fixed hand assignments.
+3. **Character QC** on every still and clip — head types, figure count vs the scene's cast, arm counts; repair ladder
+   (targeted head repair → contrasting re-render → fresh composition).
+4. **Narration QC** — Whisper must hear the script; re-voice with another engine if not.
+5. **Final video gate** (`services/video_qc.py`) — streams aligned, every clip's picture covers its narration, no frozen
+   picture / black frames / long silences, loudness, duration, all scene QC passed, clip fallback rate, script quality,
+   fact check. Fail → one **automatic repair** of the failing scenes, then the gate again; only what still fails goes
+   to *needs rework* with the exact reasons.
+6. **Monitoring** — health component `video_quality` (7-day gate pass rate; Telegram alert when it drops), render /
+   auto-repair / ready messages, morning digest, and a **weekly self-test** (timer `storyforge-selftest`, Sun 01:30:
+   full acceptance run through the live API, pass/fail table on Telegram, report in `ops/acceptance/`).

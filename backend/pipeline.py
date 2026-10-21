@@ -1098,6 +1098,11 @@ async def produce_video(story_id: str, setp, job_id=""):
     else:
         await setp(2, "Fact check & editor pass")
         chunks, editor = await _editor_pass(story_id, story, channel, set_story)
+        if editor.get("factual_ok") is False:  # enforce: a second correction pass on the corrected script
+            await setp(3, "Fact check found errors — second correction pass")
+            chunks, editor = await _editor_pass(story_id, story, channel, set_story)
+            story["script"].setdefault("editor", {})["second_pass"] = True
+            print(f"[pipeline] fact-check second pass for {story_id}: factual_ok={editor.get('factual_ok')}", flush=True)
     chunks = chunks[:24]
     chunks = await _native_narration(story_id, story, channel, chunks, setp)
 
@@ -1250,6 +1255,7 @@ async def produce_video(story_id: str, setp, job_id=""):
             await asset_needs.harvest(story_id)
         except Exception as e:
             print(f"[pipeline] asset harvest skipped: {str(e)[:160]}", flush=True)
+    await quality_gate(story_id, content_block=hard_fail)
 
 
 async def _segment_ctx(story, channel, chunks) -> dict:
@@ -1269,7 +1275,8 @@ async def _segment_ctx(story, channel, chunks) -> dict:
 REGEN_KINDS = {"script", "voice", "visual", "all", "motion", "edit"}
 
 
-async def regenerate_segment(story_id: str, index: int, setp, kind: str = "all", notes: str = "", payload: dict = None):
+async def regenerate_segment(story_id: str, index: int, setp, kind: str = "all", notes: str = "", payload: dict = None,
+                             gate: bool = True):
     """Re-make one scene. kinds: script | voice | visual | all, and the director's
       motion — keep the approved still, re-animate it (notes = optional motion direction; always a NEW take)
       edit   — image edit of the approved still (payload op: edit | background | relight | inpaint), then character QC and
@@ -1398,6 +1405,60 @@ async def regenerate_segment(story_id: str, index: int, setp, kind: str = "all",
         "media.duration_sec": round(media.ffprobe_duration(final), 1),
         "media.audio": [f"/api/media/audio/{aid}/{i:02d}.mp3" for i in range(len(chunks))],
         "media.frames": [f"/api/media/frames/{aid}/{i:02d}.png" for i in range(len(chunks))]})
+    if gate:  # a re-made scene must pass the same final gate (it used to go to review even when its QC failed)
+        await quality_gate(story_id, allow_repair=False)
+
+
+AUTO_REPAIR_MAX = int(os.environ.get("AUTO_REPAIR_MAX", "1"))
+
+
+async def quality_gate(story_id: str, content_block: bool = False, allow_repair: bool = True) -> dict:
+    """Final in-build quality gate (services/video_qc) on the finished video. Pass → in review. Fail → one automatic
+    repair of the failing scenes (AUTO_REPAIR_MAX), then the gate again; what still fails → needs_rework with reasons.
+    content_block: the QA agent already failed the script content (stays needs_rework whatever the video checks say)."""
+    from job_queue import enqueue
+    from services import video_qc
+    story = await _load_story(story_id)
+    try:
+        rep = await video_qc.run(story)
+    except Exception as e:
+        print(f"[pipeline] quality gate unavailable: {str(e)[:200]}", flush=True)
+        return {}
+    media_ = story.get("media") or {}
+    upd = {"media.quality": {**rep, "checked_at": utcnow().isoformat()}}
+    repairs = int(media_.get("auto_repairs") or 0)
+    if rep["ok"]:
+        if not content_block and story.get("status") in ("in_review", "needs_rework", "rendering"):
+            upd.update(status="in_review", stage=f"Awaiting review · quality {rep['score']}/100")
+    else:
+        why = "; ".join(f"{c['name']}: {c['detail']}" for c in rep["checks"] if c["blocking"] and not c["ok"])
+        todo = rep.get("repair") or {}
+        if allow_repair and repairs < AUTO_REPAIR_MAX and (todo.get("visual") or todo.get("voice")):
+            upd.update({"status": "needs_rework", "stage": f"Quality gate: {why[:200]} — automatic repair queued",
+                        "media.auto_repairs": repairs + 1})
+            await db.stories.update_one({"_id": story_id}, {"$set": upd})
+            await enqueue("auto_repair", story_id, f"Auto-repair: {story.get('title_english') or story_id}",
+                          payload={"repair": todo})
+            print(f"[pipeline] quality gate failed for {story_id} ({rep['blocking']}) — auto-repair queued: {todo}", flush=True)
+            return rep
+        upd.update(status="needs_rework", stage=f"Quality gate failed: {why[:300]}")
+    await db.stories.update_one({"_id": story_id}, {"$set": upd})
+    print(f"[pipeline] quality gate {story_id}: {'PASS' if rep['ok'] else 'FAIL'} {rep['score']}/100 {rep['blocking']}", flush=True)
+    return rep
+
+
+async def auto_repair(story_id: str, setp, repair: dict):
+    """Re-make the scenes the quality gate failed (fresh still + animation with the scene direction, or new narration),
+    then run the gate again without a further repair."""
+    visual, voice = list(repair.get("visual") or []), list(repair.get("voice") or [])
+    n = len(visual) + len(voice)
+    for k, (i, kind) in enumerate([(i, "visual") for i in visual] + [(i, "voice") for i in voice]):
+        await setp(5 + int(85 * k / max(1, n)), f"Auto-repair {k + 1}/{n}: scene {i + 1} ({kind})")
+        try:
+            await regenerate_segment(story_id, i, setp, kind=kind, notes="automatic repair after the quality gate", gate=False)
+        except Exception as e:
+            print(f"[pipeline] auto-repair of scene {i + 1} failed: {str(e)[:200]}", flush=True)
+    await quality_gate(story_id, allow_repair=False)
 
 
 async def apply_review_edits(story_id: str, notes: str, setp):

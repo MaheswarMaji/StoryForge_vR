@@ -215,8 +215,11 @@ def _script_quality_issues(script: dict, target_seconds: int) -> dict:
 
     expected = max(3, round(max(30, min(240, int(target_seconds or 90))) / 10))
     lo, hi = int(expected * 0.85), int(expected * 1.15)
-    if not (lo <= len(chunks) <= hi):
-        issues["chunk_count_out_of_range"] = (len(chunks), lo, hi)
+    # Smart Shot pieces of one scene share a "group": count scenes, not shots
+    n_scenes = len({("g", ch.get("group")) if isinstance(ch, dict) and ch.get("group") is not None else ("i", k)
+                    for k, ch in enumerate(chunks)})
+    if not (lo <= n_scenes <= hi):
+        issues["chunk_count_out_of_range"] = (n_scenes, lo, hi)
 
     present = {c.get("beat") for c in chunks if isinstance(c, dict)}
     required = {"hook", "story", "twist", "climax", "action", "lesson"}
@@ -447,6 +450,17 @@ def _apply_multishot(story: dict, script: dict, characters: list):
     elif len(new) != len(script["chunks"]):
         print(f"[script] multi-shot: {len(script['chunks'])} scenes -> {len(new)} shots", flush=True)
         script["chunks"] = new
+    # a shot cut from one scene can equal the next scene's line (writer repeated it): narrate each line once
+    seen, kept = set(), []
+    for ch in script.get("chunks") or []:
+        key = " ".join(str(ch.get("voiceover") or "").split()).strip(" ,।.").lower()
+        if key and key in seen:
+            continue
+        seen.add(key)
+        kept.append(ch)
+    if len(kept) != len(script.get("chunks") or []):
+        print(f"[script] dropped {len(script['chunks']) - len(kept)} repeated narration line(s) after multi-shot", flush=True)
+        script["chunks"] = kept
 
 
 async def _apply_character_library(story_id: str):
@@ -965,6 +979,11 @@ async def run_character_portrait_job(job, setp):
         raise
 
 
+async def run_auto_repair_job(job, setp):
+    from pipeline import auto_repair
+    await auto_repair(job["ref_id"], setp, (job.get("payload") or {}).get("repair") or {})
+
+
 def register_all():
     from job_queue import register
     register("ocr", run_ocr_job)
@@ -981,3 +1000,4 @@ def register_all():
     register("variants", run_variants_job)
     register("news", run_news_job)
     register("character_portrait", run_character_portrait_job)
+    register("auto_repair", run_auto_repair_job)
