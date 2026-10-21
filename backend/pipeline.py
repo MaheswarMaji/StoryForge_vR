@@ -446,11 +446,21 @@ def clip_plan(story: dict, chunks: list) -> list:
         return sorted(set(chosen) | set(driven))
     if (story.get("clip_coverage") or "mix") == "full":
         return list(range(n))
-    cap = max(1, int(os.environ.get("MIX_MAX_CLIPS", "4")))
+    # short videos: MIX_MAX_CLIPS (4) as before; long ones (3-4 min, ~21 scenes): about a third of the scenes
+    cap = max(1, int(os.environ.get("MIX_MAX_CLIPS", "4")), round(n * float(os.environ.get("MIX_CLIP_SHARE", "0.33"))))
     beat = lambda i: (chunks[i].get("beat") or "").lower()
     key_beats = sorted((i for i in range(1, n - 1) if beat(i) in CLIP_BEAT_RANK), key=lambda i: (CLIP_BEAT_RANK[beat(i)], i))
     picks = [0] + ([n - 1] if n > 1 else []) + key_beats   # hook and ending always, then climax > twist > action
-    return sorted(set(picks[:cap]) | set(driven))
+    chosen = list(dict.fromkeys(picks))[:cap]
+    if len(chosen) < cap:  # spread the rest evenly, so a long video never sits on stills for long
+        step = n / (cap - len(chosen) + 1)
+        for k in range(1, cap - len(chosen) + 1):
+            j = min(n - 1, round(k * step))
+            while j in chosen and j < n - 1:
+                j += 1
+            if j not in chosen:
+                chosen.append(j)
+    return sorted(set(chosen[:cap]) | set(driven))
 
 
 async def pending_clip_scenes(story: dict) -> list:

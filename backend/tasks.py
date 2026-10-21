@@ -206,8 +206,9 @@ def _script_quality_issues(script: dict, target_seconds: int) -> dict:
         if not text:
             continue
         key = text.lower()
-        if key in seen:
-            dups.append((seen[key], i, text[:80]))
+        near = next((j for k, j in seen.items() if __import__("difflib").SequenceMatcher(None, k, key).ratio() > 0.8), None)
+        if key in seen or near is not None:
+            dups.append((seen.get(key, near), i, text[:80]))
         else:
             seen[key] = i
     if dups:
@@ -243,8 +244,10 @@ def _script_quality_issues(script: dict, target_seconds: int) -> dict:
 
     # E2E Dhundhumar 2026-10-20: 4 of 10 chunks were lesson/CTA — the story itself got 6 scenes
     lessons = sum(1 for ch in chunks if isinstance(ch, dict) and (ch.get("beat") or "").lower() == "lesson")
-    if lessons > 1:
+    if lessons > 2:   # owner 2026-10-21: one to two lessons per video
         issues["too_many_lessons"] = lessons
+    elif lessons == 0 and len(chunks) >= 3:
+        issues["no_lesson"] = True
 
     return issues
 
@@ -460,7 +463,8 @@ def _apply_multishot(story: dict, script: dict, characters: list):
     seen, kept = set(), []
     for ch in script.get("chunks") or []:
         key = " ".join(str(ch.get("voiceover") or "").split()).strip(" ,।.").lower()
-        if key and key in seen:
+        import difflib
+        if key and (key in seen or any(difflib.SequenceMatcher(None, k, key).ratio() > 0.85 for k in seen)):
             continue
         seen.add(key)
         kept.append(ch)

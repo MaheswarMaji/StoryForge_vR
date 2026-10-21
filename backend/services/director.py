@@ -76,18 +76,18 @@ def _jpeg(path) -> bytes:
         return b.getvalue()
 
 
-async def ask(prompt: str, images: list = None, schema: dict = None) -> dict:
+async def ask(prompt: str, images: list = None, schema: dict = None, system: str = None, local_session: str = "director") -> dict:
     """Director call: Gemini when enabled and under the daily cap, else local. Raises when everything fails."""
     if MODE == "gemini" and await _count_call():
         try:
-            return await _gemini(SYSTEM, prompt, images)
+            return await _gemini(system or SYSTEM, prompt, images)
         except Exception as e:
             print(f"[director] gemini unavailable ({str(e)[:120]}) — local model", flush=True)
     if images:
         from services import vision_qc
         return await vision_qc._ask(images, SYSTEM, prompt, schema or {"type": "object"}, max_tokens=500)
     from services.llm import ask_json
-    return await ask_json(SYSTEM, prompt, session="director")
+    return await ask_json(system or SYSTEM, prompt, session=local_session)
 
 
 def enabled() -> bool:

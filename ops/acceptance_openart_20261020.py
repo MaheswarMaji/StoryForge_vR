@@ -92,7 +92,7 @@ async def main():
                "PASS" if "repetitive_visuals" not in q else "FAIL", [str(ch.get("video_prompt") or "")[:70] for ch in chunks[:3]])
         record("Fix: duplicates", "no repeated narration lines", "PASS" if "duplicate_voiceovers" not in q else "FAIL", q.get("duplicate_voiceovers"))
         lessons = sum((ch.get("beat") or "") == "lesson" for ch in chunks)
-        record("Fix: lesson padding", "at most one lesson scene", "PASS" if lessons <= 1 else "FAIL", f"{lessons} lesson scenes")
+        record("Fix: lessons", "one to two lesson scenes", "PASS" if 1 <= lessons <= 2 else "FAIL", f"{lessons} lesson scenes")
         libc = [(ch.get("name"), ch.get("library_id")) for ch in s.get("characters") or []]
         std = [n for n, lid in libc if str(lid or "").startswith("std_")]
         record("1 Character library", "story characters matched to standard characters", "PASS" if std else "FAIL", libc)

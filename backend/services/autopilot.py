@@ -21,7 +21,7 @@ IST = timezone(timedelta(hours=5, minutes=30))
 # caste/community slurs that must never appear in a planned topic or hook (Hindi + romanised)
 import re as _re
 SLURS = _re.compile(r"चमार|भंगी|चूहड़ा|डोम\b|कंजर|chamar|bhangi|chuhra|kanjar|untouchable|अछूत|नीच जात", _re.I)
-DEFAULTS = {"enabled": True, "daily_minutes": 10.0, "channels": ["vt-mythology_moral"], "length_seconds": 90,
+DEFAULTS = {"enabled": True, "daily_minutes": 10.0, "channels": ["vt-mythology_moral"], "length_seconds": 210,
             "mode": "clip", "clip_coverage": "mix", "art_style": "painterly_cinematic", "multishot": "key",
             "template": "puranic_legend", "max_backlog": 2}
 
@@ -96,7 +96,7 @@ async def _create_story(cfg: dict, topic: dict) -> str:
             r = await c.post("/api/stories/create", json={
                 "title": "", "source_text": prompt, "channel_key": topic["channel_key"], "length_seconds": cfg["length_seconds"],
                 "mode": cfg["mode"], "clip_coverage": cfg["clip_coverage"], "clip_engine": "studio", "template": cfg["template"],
-                "render": {"art_style": cfg["art_style"], "multishot": cfg["multishot"], "sfx": "auto",
+                "render": {"art_style": cfg["art_style"], "multishot": cfg["multishot"], "sfx": "auto", "motion": "parallax",
                            "transition": "dissolve", "finish": "cinematic"}})
             r.raise_for_status()
             sid = r.json()["story_id"]
@@ -115,6 +115,12 @@ async def tick() -> dict:
     queued = []
     rendering = await db.jobs.count_documents({"type": {"$in": ["produce", "auto_repair"]}, "status": {"$in": ["queued", "running"]}})
     async for s in db.stories.find({"autopilot": True, "status": "script_ready"}).sort("created_at", 1):
+        if (s.get("target_seconds") or 0) < cfg["length_seconds"] - 30 and not s.get("autopilot_rescripted"):
+            # written for an older, shorter length setting (owner 2026-10-21: 3-4 min) — rewrite once before rendering
+            await db.stories.update_one({"_id": s["_id"]}, {"$set": {"target_seconds": cfg["length_seconds"], "status": "draft",
+                                                                     "autopilot_rescripted": True, "script": {}}})
+            await enqueue("script", s["_id"], f"Autopilot re-script ({cfg['length_seconds']} s)")
+            continue
         if rendering >= cfg["max_backlog"]:
             break
         await db.stories.update_one({"_id": s["_id"]}, {"$set": {"status": "rendering", "stage": "Queued (autopilot)", "error": ""}})

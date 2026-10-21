@@ -303,7 +303,7 @@ _GEN_BOUNDS = {
     # retry re-running the full generation to the same ceiling, so the old budget was also
     # the slower option, not just the wrong one). Both bounds are env-tunable.
     "default":   {"num_ctx": int(os.environ.get("OLLAMA_DEFAULT_NUM_CTX", "16384")),
-                  "num_predict": int(os.environ.get("OLLAMA_DEFAULT_NUM_PREDICT", "6000")),
+                  "num_predict": int(os.environ.get("OLLAMA_DEFAULT_NUM_PREDICT", "10000")),
                   "temperature": 0.2},
     # reasoning budget is env-tunable: qwen2.5:14b benefits from a larger cap
     # than deepseek-r1's 3000 (which is mostly eaten by <think> tokens).

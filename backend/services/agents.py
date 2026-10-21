@@ -268,8 +268,10 @@ async def write_script(story: dict, channel: dict, target_seconds: int = 90,
             lines.append("- The video_prompts were near-identical character portraits. Rewrite EVERY video_prompt as the "
                          "specific event of its scene (action, other characters, setting, moment); no two alike.")
         if "too_many_lessons" in quality_nudge:
-            lines.append(f"- {quality_nudge['too_many_lessons']} chunks were lesson/CTA. Exactly ONE lesson chunk (the last); "
+            lines.append(f"- {quality_nudge['too_many_lessons']} chunks were lesson/CTA. Use 1-2 lesson chunks at the end; "
                          "spend the other chunks on the story's events, conflict and climax.")
+        if "no_lesson" in quality_nudge:
+            lines.append("- No lesson was delivered. End with 1-2 lesson chunks that state one or two clear lessons from the story.")
         if "wrong_script" in quality_nudge:
             lines.append(f"- Voiceovers were written in Latin letters. Write EVERY voiceover in {narration_language(lang)}.")
         if "chunk_count_out_of_range" in quality_nudge:
@@ -309,7 +311,8 @@ STORY JSON:
 
 REQUIREMENTS:
 - EXACTLY {n_chunks} chunks of ~10 seconds each (total ≈ {target_seconds}s; may run ±15%).
-- Across the chunks, cover ALL SIX beats in order: hook (first chunk), story, twist, climax, action, lesson. Only the LAST chunk is "lesson" — never more than one lesson/CTA chunk. Multiple chunks may share a beat (e.g. two 'story' chunks), but hook is only chunk 1 and lesson is the last chunk which must end with the CTA woven naturally.
+- Across the chunks, cover ALL SIX beats in order: hook (first chunk), story, twist, climax, action, lesson. The story beats get almost all chunks (a long video tells the WHOLE episode in rich detail: setting, characters' motives, rising conflict, turns, climax, aftermath). End with 1-2 "lesson" chunks (the last ones) delivering one or two DISTINCT, clear lessons drawn from the story; the final chunk ends with the CTA woven naturally. Hook is only chunk 1.
+- NEVER repeat a line, a sentence, or the same idea in other words: every chunk must say something new and move the story forward.
 - Each chunk:
     "beat" (hook|story|twist|climax|action|lesson),
     "voiceover" (max 28 words, spoken word for word; chunk 1 must be an irresistible question or shocking line),
@@ -326,7 +329,13 @@ REQUIREMENTS:
 
 Return ONLY valid JSON."""
 
-    data = await ask_json(SCRIPT_SYSTEM, prompt, session="script")
+    if target_seconds >= 150:
+        # long-form (3-4 min, ~21 scenes): the director's model writes faster and better Hindi than the local 14B on
+        # CPU, whose output cap would cut a 21-scene script mid-way; local stays the fallback (director.ask)
+        from services import director
+        data = await director.ask(prompt, system=SCRIPT_SYSTEM, local_session="script")
+    else:
+        data = await ask_json(SCRIPT_SYSTEM, prompt, session="script")
     data = normalize_script(data, story)
     cost = estimate_llm_cost(prompt, json.dumps(data, ensure_ascii=False))
     return data, cost
