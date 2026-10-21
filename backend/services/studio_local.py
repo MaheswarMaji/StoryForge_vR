@@ -307,8 +307,9 @@ def build_request(story, channel, project_id, prefs_refs=None, allow_unresolved=
         prompt=chunk.get("image_prompt") or chunk.get("visual")
         if not isinstance(prompt,str) or not prompt.strip() or len(prompt)>3000:
             raise ProviderFailure(f"Scene {i+1}: image_prompt/visual must contain 1..3000 characters.", code="INVALID_REQUEST")
-        from services import shots
-        scenes.append({"id":f"S{i+1:03d}","cast":cast,"image_prompt":shots.with_shot(chunk, prompt.strip())})
+        from services import scene_direction, shots
+        directed=f"{shots.with_shot(chunk, prompt.strip())} {scene_direction.direction(story, chunk)}".strip()
+        scenes.append({"id":f"S{i+1:03d}","cast":cast,"image_prompt":directed[:2990]})
     result={"project_id":project_id,"style":style,"characters":{k:d for k,_,d in chars},"scenes":scenes}
     refs=_safe_references(prefs_refs or {},set(result['characters']))
     if len(refs)!=len(prefs_refs or {}):

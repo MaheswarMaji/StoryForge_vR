@@ -9,7 +9,7 @@ from pathlib import Path
 
 from db import db
 from models import utcnow
-from services import agents, captions, media, render_opts, shots
+from services import agents, captions, media, render_opts, scene_direction, shots
 from services.catalog import CLIP_ENGINES
 from services.ocr import MEDIA_ROOT
 
@@ -290,6 +290,7 @@ async def _ai_frame(ctx, i, chunk, frame):
         f"STRICT CONTINUITY LOCK — copy every visible recurring character from the attached reference image and this bible exactly: {ctx['anchor']} "
         f"ART DIRECTION LOCK: {ctx['style']}. "
         f"SCENE FOR THIS SEGMENT: {shots.with_shot(chunk, chunk.get('video_prompt', chunk.get('visual', '')))}. "
+        f"{scene_direction.direction(ctx['story'], chunk)} "
         "Vertical 9:16 composition, cohesive Indian miniature-painting treatment where specified, delicate linework, rich pigment, gold-leaf accents, "
         "natural anatomy and hands, expressive faces, layered depth, cinematic lighting, highly detailed, no text, no watermark. "
         "Do not redesign faces, clothing, palette, architecture, or illustration medium.",
@@ -479,7 +480,7 @@ def clip_engine(story: dict) -> str:
 NO_REVEAL_CAMERA = {c: ("static" if c == "zoom_out" else "zoom_in") for c in shots.REVEALING}
 
 
-def motion_prompt(chunk: dict, style: str, no_reveal: bool = False) -> str:
+def motion_prompt(chunk: dict, style: str, no_reveal: bool = False, story: dict = None) -> str:
     """MOTION-only prompt: the approved still is frame 0, so characters are never re-described (that causes drift)."""
     action = str(chunk.get("video_prompt") or chunk.get("visual") or "").strip()[:600]
     camera = chunk.get("camera") or ""
@@ -491,18 +492,19 @@ def motion_prompt(chunk: dict, style: str, no_reveal: bool = False) -> str:
     return (f"Animate this exact scene: {action}. Clearly visible, natural movement at real-life speed - breathing, blinking, expressive gestures, "
             f"hair and cloth stirring, ambient light and particles - with {cam}. Keep every character's face, body, costume "
             f"and colours exactly as in the first frame; keep the setting, lighting and {style[:160]} art style unchanged. "
-            "No new characters, no morphing, no text, no watermark.")
+            + (scene_direction.invariants(story, chunk) + " " if story else "")
+            + "No new characters, no morphing, no text, no watermark.")
 
 
 async def grounded_motion_prompt(chunk: dict, frame: Path, style: str, no_reveal: bool = False, line: str = "",
-                                 part: str = "") -> str:
+                                 part: str = "", story: dict = None) -> str:
     """Motion prompt written by the local vision model FROM THE APPROVED FRAME (services/vision_qc.motion): only what
     the still contains, one clear fluid main action. Scene text often names off-frame characters and stronger clip
     models obey it (A/B 2026-10-19: the 14B invented "Ganesha with his mouse" in a Kartikeya-only frame).
     Cached beside the frame; falls back to the text-only prompt when the vision model is unavailable."""
     from services import vision_qc
 
-    base = motion_prompt(chunk, style, no_reveal=no_reveal)
+    base = motion_prompt(chunk, style, no_reveal=no_reveal, story=story)
     scene = str(chunk.get("video_prompt") or chunk.get("visual") or "").strip()[:800]
     cache = Path(f"{frame}.motion.json")
     key = hashlib.sha1(f"{vision_qc.VERSION}|{scene}|{line}|{part}|{frame.stat().st_mtime if frame.exists() else 0}".encode()).hexdigest()
@@ -753,7 +755,8 @@ async def _extend_motion(story, seg, raw: Path, lines: list, style, no_reveal, t
         await media.run_ffmpeg("ffmpeg", "-y", "-sseof", "-0.1", "-i", str(parts[-1]), "-frames:v", "1", "-update", "1", str(cont))
         if note:
             await note(f"Scene {i + 1}: motion part {k + 1}/{n} continues from the last frame")
-        prompt = await grounded_motion_prompt(chunk, cont, style, no_reveal=no_reveal, line=lines[k], part=f"part {k + 1} of {n}")
+        prompt = await grounded_motion_prompt(chunk, cont, style, no_reveal=no_reveal, line=lines[k], part=f"part {k + 1} of {n}",
+                                              story=story)
         out = raw.with_name(f"{raw.stem}-p{k + 1}.mp4")
         seed = int(hashlib.sha256(f"{aid}:{i}:{take}:p{k + 1}{salt}".encode()).hexdigest()[:8], 16)
         try:
@@ -804,8 +807,8 @@ async def animate_segment(story: dict, seg: dict, style: str, job_id: str = "", 
     # and a new studio fingerprint (take + 10*retake) instead of returning the cached take
     direction, retake = str(seg.get("direction") or "").strip()[:600], int(seg.get("retake") or 0)
     lines = narration_parts(chunk, seg["dur"]) if engine == "studio" and not motion_reference(story, chunk) else [""]
-    prompt = (motion_prompt({**chunk, "video_prompt": direction}, style, no_reveal=no_reveal) if direction
-              else await grounded_motion_prompt(chunk, seg["frame"], style, no_reveal=no_reveal,
+    prompt = (motion_prompt({**chunk, "video_prompt": direction}, style, no_reveal=no_reveal, story=story) if direction
+              else await grounded_motion_prompt(chunk, seg["frame"], style, no_reveal=no_reveal, story=story,
                                                 line=lines[0],
                                                 part=f"part 1 of {len(lines)}" if len(lines) > 1 else ""))
     salt = f":r{retake}" if retake else ""
@@ -1338,6 +1341,7 @@ async def regenerate_segment(story_id: str, index: int, setp, kind: str = "all",
             f"STRICT CONTINUITY LOCK — copy every visible character from the reference and this bible exactly: {(story.get('character_sheet') or {}).get('anchor', '')}. "
             f"ART DIRECTION LOCK: {render_opts.art_style(story, channel)}. "
             f"{shots.with_shot(chunk, chunk.get('video_prompt', chunk.get('visual', '')))}. "
+            f"{scene_direction.direction(story, chunk)} "
             "Clear subject and readable facial expressions, natural anatomy and hands, strong foreground/midground/background separation, "
             "coherent lighting, rich material detail, cinematic composition, no text, no watermark. Do not redesign identity, clothing, palette, or medium."
         )
@@ -1472,6 +1476,9 @@ async def _edit_frame(ctx, i, chunk, frame: Path, payload: dict, setp=None):
     cast = [c for c in story.get("characters") or [] if c.get("id") in (chunk.get("cast") or [])]
     portraits = [p for p in (studio_repair.portrait(story["_id"], c.get("id"), story) for c in cast) if p]
     instruction = EDIT_OPS[op].format(prompt=(f" ({text})" if op == "background_ref" and text else text))
+    lock = scene_direction.invariants(story, chunk)
+    if lock and op != "inpaint":  # relight once turned blue-skinned Shiva brown (review 2026-10-21)
+        instruction += " " + lock.replace("for the whole shot", "in the picture")
     if asset:  # background_ref: the plate after the still; inpaint: the element as the box's reference
         portraits = [Path(asset["path"])] if op == "background_ref" else [Path(asset["path"])] + portraits
     if setp:

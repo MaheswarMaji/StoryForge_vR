@@ -15,29 +15,34 @@ STANDARD = [
      "Parvati: human face, fair golden skin, gentle smile, red bindi, long black hair with flowers, red and gold silk sari, "
      "gold jewellery, holding a lotus"),
     ("ganesha", "Ganesha", ["Ganesh", "Ganapati", "Vinayaka", "Ganpati", "Gajanan"], "deity",
-     "Ganesha: ELEPHANT HEAD with a single tusk and curled trunk, pot-bellied human body, pink-orange skin, golden crown, "
-     "yellow dhoti, four arms holding a modak sweet, axe, noose and lotus, a small mouse companion"),
+     "Ganesha: ELEPHANT HEAD with a single (right) tusk and trunk curled to the left, pot-bellied human body, pink-orange "
+     "skin, golden crown, yellow dhoti, exactly four arms: upper right hand holds an axe, upper left hand a noose (pasha), "
+     "lower right hand raised palm-out in blessing, lower left hand a bowl of modak sweets; a small grey mouse at his feet"),
     ("kartikeya", "Kartikeya", ["Murugan", "Skanda", "Subramanya", "Kumara"], "deity",
      "Kartikeya: human face, youthful warrior god, golden skin, golden crown, red dhoti, holding a vel spear, riding or "
      "standing beside a peacock"),
     ("vishnu", "Vishnu", ["Narayana", "Hari", "Narayan"], "deity",
-     "Vishnu: human face, blue skin, tall golden crown, yellow silk dhoti, four arms holding a conch, a spinning discus "
-     "(Sudarshana chakra), a mace and a lotus, Kaustubha jewel, serene smile"),
+     "Vishnu: human face, blue skin, tall golden crown, yellow silk dhoti, exactly four arms: upper right hand a spinning "
+     "discus (Sudarshana chakra), upper left hand a white conch, lower right hand a golden mace, lower left hand a pink "
+     "lotus; Kaustubha jewel, serene smile"),
     ("lakshmi", "Lakshmi", ["Laxmi", "Shri", "Sri"], "deity",
-     "Lakshmi: human face, golden skin, red silk sari with gold border, gold crown and jewellery, four arms, gold coins "
-     "falling from one palm, standing on a pink lotus"),
+     "Lakshmi: human face, golden skin, red silk sari with gold border, gold crown and jewellery, exactly four arms: both "
+     "upper hands hold pink lotuses, lower right hand pours gold coins, lower left hand raised in blessing; standing on a pink lotus"),
     ("brahma", "Brahma", ["Brahmadeva", "Prajapati"], "deity",
      "Brahma: four bearded human faces looking in four directions, golden skin, white beard, crown, white and saffron "
-     "robes, four arms holding the Vedas, a water pot, prayer beads and a ladle, seated on a lotus"),
+     "robes, exactly four arms: upper right hand prayer beads, upper left hand the Vedas (palm-leaf book), lower right hand "
+     "a wooden ladle, lower left hand a water pot; seated on a lotus"),
     ("saraswati", "Saraswati", ["Sarasvati", "Sharada", "Vani"], "deity",
-     "Saraswati: human face, fair skin, white silk sari, pearl jewellery, four arms playing a veena and holding a book "
-     "and prayer beads, a white swan beside her"),
+     "Saraswati: human face, fair skin, white silk sari, pearl jewellery, exactly four arms: lower two hands play a veena, "
+     "upper right hand prayer beads, upper left hand a palm-leaf book; a white swan beside her"),
     ("durga", "Durga", ["Durga Maa", "Ambe", "Bhavani"], "deity",
-     "Durga: human face, golden skin, fierce calm eyes, red sari, golden crown, ten arms holding weapons (trident, "
-     "sword, discus, bow), riding a lion"),
+     "Durga: human face, golden skin, fierce calm eyes, red sari, golden crown, exactly ten arms fanned out holding (right "
+     "side, top to bottom) a discus, a sword, a trident, an arrow, a lotus and (left side) a conch, a bow, a shield, a mace, "
+     "one hand in blessing; riding a lion"),
     ("kali", "Kali", ["Mahakali", "Kalika"], "deity",
      "Kali: human face, dark blue-black skin, wild black hair, red tongue out, three eyes, garland of skulls, skirt of "
-     "arms, four arms holding a sword and a severed head"),
+     "arms, exactly four arms: upper left hand a curved sword, lower left hand a severed demon head, upper right hand "
+     "raised in blessing, lower right hand palm-down giving boons"),
     ("hanuman", "Hanuman", ["Bajrangbali", "Maruti", "Anjaneya", "Pavanputra"], "deity",
      "Hanuman: MONKEY FACE with a red-orange muzzle, muscular body, orange-red fur, golden crown and armlets, red dhoti, "
      "long tail, holding a golden mace"),

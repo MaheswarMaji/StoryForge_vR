@@ -1,0 +1,82 @@
+"""Per-scene character direction (owner review 2026-10-21: "character consistency is failing … additional character in
+some scenes … Ganesha's ayudhs in hand getting changed … include character details in each segment").
+
+The script writer's scene prompts are one thin line ("Ganesha playing with his parents"), so the image model improvised:
+an extra Parvati, Ganesha with two arms instead of four, objects moving between hands, everyone standing in a row.
+Every image, motion and edit prompt now carries an explicit direction built from the character bible:
+  * exactly N figures, named, each with a POSITION (left / centre / right …) — "no other people"
+  * each visible character's SIGNATURE: head type, skin, number of arms, what the hands hold, key costume colours
+Deterministic (no LLM), so it is identical for every scene of the story.
+"""
+import re
+
+EXTRAS = re.compile(r"\b(crowd|people|villagers|army|armies|soldiers|devotees|courtiers|sons|princes|warriors|guards|"
+                    r"children|attendants|sages|rishis|followers|citizens|audience|gods|devas|asuras|demons)\b", re.I)
+POSITIONS = {1: ["in the centre"], 2: ["on the left", "on the right"], 3: ["on the left", "in the centre", "on the right"],
+             4: ["far left", "left of centre", "right of centre", "far right"]}
+
+
+def signature(c: dict, limit: int = 260) -> str:
+    """The character's fixed visual identity, from the bible, without the leading name."""
+    d = str(c.get("description") or "").strip()
+    d = re.sub(rf"^{re.escape(str(c.get('name') or ''))}\s*[:\-–—]\s*", "", d, flags=re.I)
+    if len(d) > limit:  # cut at a clause boundary
+        cut = max(d.rfind(",", 0, limit), d.rfind(";", 0, limit))
+        d = d[:cut if cut > limit // 2 else limit]
+    return d.strip(" ,;.")
+
+
+def arms_of(c: dict) -> int:
+    m = re.search(r"\b(two|four|six|eight|ten|twenty|2|4|6|8|10|20)\s+(arms|hands)\b", str(c.get("description") or ""), re.I)
+    words = {"two": 2, "four": 4, "six": 6, "eight": 8, "ten": 10, "twenty": 20}
+    return int(words.get(m.group(1).lower(), m.group(1))) if m else 0
+
+
+def cast_chars(story: dict, chunk: dict) -> list:
+    by = {c.get("id"): c for c in story.get("characters") or [] if isinstance(c, dict)}
+    return [by[i] for i in (chunk.get("cast") or []) if i in by]
+
+
+def allows_extras(chunk: dict) -> bool:
+    return bool(EXTRAS.search(f"{chunk.get('visual', '')} {chunk.get('video_prompt', '')}"))
+
+
+def direction(story: dict, chunk: dict) -> str:
+    """'Exactly 3 characters: Ganesha on the left — elephant head …; Parvati in the centre — …. No other people.'"""
+    chars = cast_chars(story, chunk)
+    if not chars:
+        return "" if allows_extras(chunk) else "No people or characters in this picture — the place only."
+    pos = POSITIONS.get(len(chars)) or [f"position {k + 1} from the left" for k in range(len(chars))]
+    parts = [f"{c.get('name')} {pos[k]} — {signature(c)}" for k, c in enumerate(chars)]
+    head = (f"Exactly {len(chars)} character{'s' if len(chars) > 1 else ''} in the picture: " if not allows_extras(chunk)
+            else f"Main character{'s' if len(chars) > 1 else ''}: ")
+    tail = "" if allows_extras(chunk) else (" No other people, no duplicate of any character, nobody in the background."
+                                            if len(chars) > 1 else " No other people.")
+    return head + "; ".join(parts) + "." + tail
+
+
+def invariants(story: dict, chunk: dict) -> str:
+    """Short identity locks for motion / edit prompts (things that must never change during the shot)."""
+    chars = cast_chars(story, chunk)
+    if not chars:
+        return ""
+    locks = []
+    for c in chars:
+        sig = signature(c, 160)
+        arms = arms_of(c)
+        locks.append(f"{c.get('name')} ({sig}{'; always exactly ' + str(arms) + ' arms' if arms else ''})")
+    n = len(chars)
+    return (f"Exactly {n} figure{'s' if n > 1 else ''} for the whole shot — nobody enters, leaves or is duplicated. "
+            "Each keeps their head, skin colour, number of arms, costume and the SAME objects in the SAME hands: "
+            + "; ".join(locks) + ".")
+
+
+def mentioned(story: dict, text: str) -> list:
+    """Story characters named in a prompt (name, id or alias)."""
+    out = []
+    low = (text or "").lower()
+    for c in story.get("characters") or []:
+        names = {str(c.get("name") or ""), str(c.get("id") or "").replace("_", " ")} | set(c.get("aliases") or [])
+        if any(n and re.search(rf"\b{re.escape(n.lower())}\b", low) for n in names):
+            out.append(c.get("id"))
+    return out

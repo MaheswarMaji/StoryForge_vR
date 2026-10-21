@@ -26,7 +26,7 @@ import httpx
 
 MODEL = os.environ.get("VISION_QC_MODEL", "qwen3-vl:8b-instruct")
 TIMEOUT = float(os.environ.get("VISION_QC_TIMEOUT_SECONDS", "900"))
-VERSION = "v6"  # bump to invalidate cached verdicts when the prompts change
+VERSION = "v7"  # v7 (2026-10-21): per-scene figure count + arms rule. Bump to invalidate cached verdicts when the prompts change
 
 
 def enabled() -> bool:
@@ -141,14 +141,15 @@ def _key(*parts) -> str:
 
 
 # ---------- 1. describe (name-free) ----------
-_FIELDS = ["position", "head", "face", "skin", "hair", "costume", "holding_or_riding"]
+_FIELDS = ["position", "head", "face", "skin", "hair", "costume", "arms", "holding_or_riding"]
 DESCRIBE_SCHEMA = {"type": "object", "required": ["figures"], "properties": {"figures": {"type": "array", "items": {
     "type": "object", "required": _FIELDS, "properties": {k: {"type": "string"} for k in _FIELDS}}}}}
 DESCRIBE_SYSTEM = ("You describe images precisely and literally, like a police sketch artist. You never guess who a figure "
                    "is; you only describe what is drawn.")
 DESCRIBE_PROMPT = ("Describe EVERY human or human-bodied figure in this image, left to right, including partly visible ones. "
                    "For each: position; HEAD (exactly what kind of head: human head, elephant head with trunk, animal head, "
-                   "more than one head, etc.); face; skin colour; hair; costume; what it holds or rides. Be literal.")
+                   "more than one head, etc.); face; skin colour; hair; costume; ARMS (how many arms are drawn, as a number); "
+                   "what each hand holds, and what it rides. Be literal.")
 
 
 async def describe(image: Path) -> list:
@@ -205,7 +206,8 @@ async def frame_check(story: dict, chunk: dict, frame: Path) -> dict:
     out = await _ask([], JUDGE_SYSTEM, prompt, JUDGE_SCHEMA, max_tokens=700)
     advisory = [str(i).strip() for i in (out.get("issues") or []) if str(i).strip()]
     counts = await head_counts(frame, _count_kinds(story))
-    issues = list(dict.fromkeys(head_rule_issues(story, figs) + count_rule_issues(story, counts)))
+    issues = list(dict.fromkeys(head_rule_issues(story, figs) + count_rule_issues(story, counts)
+                                + scene_rule_issues(story, chunk, figs, counts)))
     result = {"ok": not issues, "issues": issues, "advisory": advisory[:4], "figures": figs, "counts": counts,
               "mapping": out.get("mapping") or []}
     side.write_text(json.dumps({"key": k, "result": result}, ensure_ascii=False))
@@ -230,8 +232,8 @@ def head_type(text: str) -> str:
 def character_head(c: dict) -> str:
     """Head type a bible character is described with ("elephant head", "curved trunk", ... else human)."""
     desc = str(c.get("description") or "").lower()
-    return next((k for k, ws in HEAD_TYPES.items() if any(f"{w} head" in desc or f"{w}-head" in desc or
-                                                         (w == "trunk" and w in desc) for w in ws)), "human")
+    return next((k for k, ws in HEAD_TYPES.items() if any(f"{w} head" in desc or f"{w}-head" in desc or f"{w} face" in desc
+                                                         or (w == "trunk" and w in desc) for w in ws)), "human")
 
 
 def bible_head_counts(story: dict) -> dict:
@@ -282,6 +284,38 @@ def count_rule_issues(story: dict, counts: dict) -> list:
     return [f"{n} figure(s) with a {k} head or {k} features, but the character bible has {allowed.get(k, 0)} "
             f"— a character got another character's head" for k, n in counts.items()
             if k != "total_figures" and n > allowed.get(k, 0)]
+
+
+def scene_rule_issues(story: dict, chunk: dict, figs: list, counts: dict) -> list:
+    """Per-SCENE rules (review 2026-10-21: an extra Parvati and an extra giant figure passed because the rules only
+    compared animal heads with the whole story's bible): figure total vs the scene's cast, head types vs the cast, and
+    the bible's number of arms for characters identifiable by a unique head type."""
+    from services import scene_direction
+    chars = scene_direction.cast_chars(story, chunk)
+    if not chars:
+        return []
+    out = []
+    n_desc = len(figs)
+    n_count = counts.get("total_figures") if isinstance(counts.get("total_figures"), int) else n_desc
+    if not scene_direction.allows_extras(chunk) and min(n_desc, n_count) > len(chars):
+        out.append(f"{min(n_desc, n_count)} figures, but this scene's cast is {len(chars)} "
+                   f"({', '.join(c.get('name') for c in chars)}) — an extra or duplicated character appeared")
+    want = {}
+    for c in chars:
+        want[character_head(c)] = want.get(character_head(c), 0) + 1
+    for kind in {head_type(f.get("head")) for f in figs} - {"human"}:
+        got = sum(1 for f in figs if head_type(f.get("head")) == kind)
+        if got > want.get(kind, 0):
+            out.append(f"{got} figure(s) with a {kind} head but this scene's cast has {want.get(kind, 0)}")
+    for c in chars:
+        need, kind = scene_direction.arms_of(c), character_head(c)
+        same = [f for f in figs if head_type(f.get("head")) == kind]
+        if need and kind != "human" and len(same) == 1:
+            import re as _re
+            m = _re.search(r"\d+", str(same[0].get("arms") or ""))
+            if m and int(m.group()) < need:
+                out.append(f"{c.get('name')} is drawn with {m.group()} arms; the character bible says {need}")
+    return out
 
 
 def _count_kinds(story: dict) -> list:

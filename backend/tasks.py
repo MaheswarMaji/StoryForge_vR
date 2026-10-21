@@ -594,6 +594,16 @@ async def run_script_job(job, setp):
         print(f"[script] WARNING: {actual} chunks outside expected {lo}..{hi}",
               flush=True)
 
+    # ── Cast follows the scene prompt (review 2026-10-21: a prompt about Kartikeya had cast Ganesha/Parvati/Shiva) ──
+    from services import scene_direction
+    probe = {"characters": characters}
+    for ch in script.get("chunks") or []:
+        if not isinstance(ch, dict):
+            continue
+        named = [i for i in scene_direction.mentioned(probe, f"{ch.get('video_prompt', '')} {ch.get('visual', '')}") if i]
+        if named and set(named) != set(ch.get("cast") or []):
+            ch["cast"] = named[:4]
+
     # ── Final gate: after reconciliation there must be no unknown IDs ───────
     remaining = _find_unknown_casts(script, characters)
     if remaining:
