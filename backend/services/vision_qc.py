@@ -178,12 +178,12 @@ async def frame_check(story: dict, chunk: dict, frame: Path) -> dict:
     figs_side = Path(f"{frame}.figs.json")
     try:
         cached = json.loads(figs_side.read_text())
-        figs = cached["figures"] if cached.get("key") == img_key else None
+        figs = cached["figures"] if cached.get("key") == img_key and cached.get("version") == VERSION else None
     except (OSError, ValueError, KeyError):
         figs = None
     if figs is None:
         figs = await describe(frame)
-        figs_side.write_text(json.dumps({"key": img_key, "figures": figs}, ensure_ascii=False))
+        figs_side.write_text(json.dumps({"key": img_key, "version": VERSION, "figures": figs}, ensure_ascii=False))
     cast = _cast_names(story, chunk)
     k = _key(img_key, json.dumps(figs, sort_keys=True), bible(story), cast)
     side = Path(f"{frame}.qc.json")
@@ -286,6 +286,18 @@ def count_rule_issues(story: dict, counts: dict) -> list:
             if k != "total_figures" and n > allowed.get(k, 0)]
 
 
+def _arm_count(text) -> int:
+    """'4', 'four', 'four arms (two raised)' -> 4; 0 when unknown."""
+    import re as _re
+    t = str(text or "").lower()
+    m = _re.search(r"\d+", t)
+    if m:
+        return int(m.group())
+    words = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "eight": 8, "ten": 10, "twenty": 20}
+    hit = next((w for w in words if _re.search(rf"\b{w}\b", t)), None)
+    return words[hit] if hit else 0
+
+
 def scene_rule_issues(story: dict, chunk: dict, figs: list, counts: dict) -> list:
     """Per-SCENE rules (review 2026-10-21: an extra Parvati and an extra giant figure passed because the rules only
     compared animal heads with the whole story's bible): figure total vs the scene's cast, head types vs the cast, and
@@ -311,10 +323,9 @@ def scene_rule_issues(story: dict, chunk: dict, figs: list, counts: dict) -> lis
         need, kind = scene_direction.arms_of(c), character_head(c)
         same = [f for f in figs if head_type(f.get("head")) == kind]
         if need and kind != "human" and len(same) == 1:
-            import re as _re
-            m = _re.search(r"\d+", str(same[0].get("arms") or ""))
-            if m and int(m.group()) < need:
-                out.append(f"{c.get('name')} is drawn with {m.group()} arms; the character bible says {need}")
+            got = _arm_count(same[0].get("arms"))
+            if got and got < need:
+                out.append(f"{c.get('name')} is drawn with {got} arms; the character bible says {need}")
     return out
 
 
