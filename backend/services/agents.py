@@ -5,6 +5,7 @@ from services.llm import (ask_json, ask_json_fast, ask_json_reasoning,
 from services import render_opts, sfx, shots
 from services.pipeline_guard import (normalize_metadata, normalize_qa,
                                      normalize_script)
+from services.limits import MAX_SCENES, MAX_SECONDS
 
 
 # Native script per narration language — a bare code ("hi") made the writer produce romanised Hinglish
@@ -219,11 +220,11 @@ async def write_script(story: dict, channel: dict, target_seconds: int = 90,
     llm._SCRIPT_SCHEMA enforces the array-of-strings shape at the sampler level.
     `reject_ids` names IDs that a previous attempt emitted but that were not in
     the roster; the model is told to avoid them this time."""
-    target_seconds = max(30, min(240, int(target_seconds or 90)))
+    target_seconds = max(30, min(MAX_SECONDS, int(target_seconds or 90)))
     # If the source text has explicit scene headers, one chunk per scene —
     # do not compress. Otherwise aim for the target duration.
     if preserve_scenes and preserve_scenes >= 3:
-        n_chunks = min(preserve_scenes, 40)
+        n_chunks = min(preserve_scenes, MAX_SCENES)
     else:
         n_chunks = max(3, round(target_seconds / 10))
     kids = channel.get("is_kids")
@@ -345,7 +346,7 @@ Return ONLY valid JSON."""
 
 async def segment_script(story: dict, channel: dict, target_seconds: int = 90,
                         preserve_scenes: int = 0):
-    target_seconds = max(30, min(240, int(target_seconds or 90)))
+    target_seconds = max(30, min(MAX_SECONDS, int(target_seconds or 90)))
     n_chunks = max(3, round(target_seconds / 10))
     lang = channel.get("language", "hi")
 

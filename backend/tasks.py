@@ -5,6 +5,7 @@ import os
 from db import db
 from models import Book, Story, utcnow
 from services import agents, ocr
+from services.limits import MAX_SCENES, MAX_SECONDS
 
 
 async def run_ocr_job(job, setp):
@@ -214,7 +215,7 @@ def _script_quality_issues(script: dict, target_seconds: int) -> dict:
     if dups:
         issues["duplicate_voiceovers"] = dups
 
-    expected = max(3, round(max(30, min(240, int(target_seconds or 90))) / 10))
+    expected = max(3, round(max(30, min(MAX_SECONDS, int(target_seconds or 90))) / 10))
     lo, hi = int(expected * 0.85), int(expected * 1.15)
     # Smart Shot pieces of one scene share a "group": count scenes, not shots
     n_scenes = len({("g", ch.get("group")) if isinstance(ch, dict) and ch.get("group") is not None else ("i", k)
@@ -454,7 +455,7 @@ def _apply_multishot(story: dict, script: dict, characters: list):
     if mode == "off" or not script.get("chunks"):
         return
     new, mapping = multishot.expand(script["chunks"], characters, mode)
-    if len(new) > 24:  # the studio batch takes at most 24 scenes; never drop narration to fit
+    if len(new) > MAX_SCENES:  # never drop narration to fit
         print(f"[script] multi-shot skipped: {len(new)} shots exceed 24", flush=True)
     elif len(new) != len(script["chunks"]):
         print(f"[script] multi-shot: {len(script['chunks'])} scenes -> {len(new)} shots", flush=True)
@@ -744,7 +745,7 @@ async def run_script_segment_job(job, setp):
         story, channel or {}, int(story.get("target_seconds") or 90),
         preserve_scenes=preserve)
 
-    chunks = [c for c in (data.get("chunks") or []) if isinstance(c, dict)][:24]
+    chunks = [c for c in (data.get("chunks") or []) if isinstance(c, dict)][:MAX_SCENES]
     for c in chunks:
         if isinstance(c.get("cast"), str):
             c["cast"] = [c["cast"]]

@@ -1,0 +1,8 @@
+[Unit]
+Description=StoryForge autopilot evening summary on Telegram
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/siddhesh/apps/storyforge/backend
+Environment=PATH=/home/siddhesh/studio/runtime/miniforge/envs/storyforge/bin:/home/siddhesh/studio/bin:/usr/local/bin:/usr/bin
+ExecStart=/bin/bash -c 'exec /home/siddhesh/studio/runtime/miniforge/envs/storyforge/bin/python tools/autopilot_tick.py summary >> /home/siddhesh/logs/storyforge-autopilot.log 2>&1'

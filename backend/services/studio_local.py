@@ -757,7 +757,16 @@ async def generate_image(prompt, out_path, config, segment=None):
     refs     = ((prefs_doc.get("studio") or {}).get("references")) or {}
     # character library portraits (story.library_refs) for characters still in the story; an explicit engine ref wins
     refs     = {**_library_refs(story), **refs}
-    project  = f"storyforge_{_safe_id(story_id)}"
+    # long stories (4-10 min, up to 60 scenes): the stills batch takes 24 scenes per request, so a story is rendered
+    # in parts of PART_SCENES — same characters and references in every part; part 1 keeps the original project
+    from services.limits import PART_SCENES
+    all_chunks = (story.get("script") or {}).get("chunks") or []
+    part = segment // PART_SCENES if isinstance(segment, int) and segment >= 0 else 0
+    local = segment - part * PART_SCENES if isinstance(segment, int) else None
+    if len(all_chunks) > PART_SCENES:
+        story = {**story, "script": {**(story.get("script") or {}),
+                                     "chunks": all_chunks[part * PART_SCENES:(part + 1) * PART_SCENES]}}
+    project  = f"storyforge_{_safe_id(story_id)}" + (f"_p{part + 1}" if part else "")
     base     = root / "projects" / project / "stills_v011"
     request  = await resolved_request(story, channel, project, refs, base)
 
@@ -777,9 +786,9 @@ async def generate_image(prompt, out_path, config, segment=None):
             )
         scene_id = request["scenes"][0]["id"]
     else:
-        if type(segment) is not int or segment < 0 or segment >= len(request["scenes"]):
+        if type(segment) is not int or segment < 0 or local >= len(request["scenes"]):
             raise ProviderFailure("Segment index outside the story.", code="NO_SCENES")
-        scene_id = f"S{segment + 1:03d}"
+        scene_id = f"S{local + 1:03d}"
 
     sig            = _signature(request)
     run_dir        = base / f"run_{sig}"

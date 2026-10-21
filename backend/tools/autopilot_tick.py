@@ -9,6 +9,9 @@ dotenv.load_dotenv(B / ".env")
 
 async def main():
     from services import autopilot
+    if len(sys.argv) > 1 and sys.argv[1] == "summary":
+        print(await autopilot.summary(), flush=True)
+        return
     print(json.dumps(await autopilot.tick(), default=str), flush=True)
 
 asyncio.run(main())

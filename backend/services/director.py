@@ -47,7 +47,7 @@ async def _gemini(system: str, prompt: str, images: list = None) -> dict:
     for p in images or []:
         parts.append({"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(_jpeg(p)).decode()}})
     body = {"system_instruction": {"parts": [{"text": system}]}, "contents": [{"role": "user", "parts": parts}],
-            "generationConfig": {"temperature": 0.4, "responseMimeType": "application/json"}}
+            "generationConfig": {"temperature": 0.4, "responseMimeType": "application/json", "maxOutputTokens": 60000}}
     import asyncio
     last = ""
     async with httpx.AsyncClient(timeout=120) as c:

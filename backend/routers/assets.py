@@ -63,6 +63,8 @@ async def pause_assets(body: PauseBody, request: Request):
 # ---------- autopilot (daily production) ----------
 class AutopilotBody(BaseModel):
     enabled: bool | None = None
+    videos_per_day: int | None = None
+    lengths: list[int] | None = None
     daily_minutes: float | None = None
     channels: list[str] | None = None
     length_seconds: int | None = None
@@ -89,6 +91,10 @@ async def autopilot_update(body: AutopilotBody, request: Request):
     patch = {k: v for k, v in body.model_dump().items() if v is not None}
     if "daily_minutes" in patch:
         patch["daily_minutes"] = max(0.0, min(60.0, float(patch["daily_minutes"])))
+    if "videos_per_day" in patch:
+        patch["videos_per_day"] = max(0, min(12, int(patch["videos_per_day"])))
+    if "lengths" in patch:
+        patch["lengths"] = [max(60, min(600, int(x))) for x in patch["lengths"]][:6] or [300]
     if "max_backlog" in patch:
         patch["max_backlog"] = max(1, min(4, int(patch["max_backlog"])))
     if "art_style" in patch and patch["art_style"] not in render_opts.ART_STYLES:

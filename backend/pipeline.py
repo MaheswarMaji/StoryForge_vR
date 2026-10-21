@@ -12,6 +12,7 @@ from models import utcnow
 from services import agents, captions, media, render_opts, scene_direction, shots
 from services.catalog import CLIP_ENGINES
 from services.ocr import MEDIA_ROOT
+from services.limits import MAX_SCENES, MAX_SECONDS
 
 
 def _add_cost(cost: dict, kind: str, amount: float):
@@ -447,7 +448,8 @@ def clip_plan(story: dict, chunks: list) -> list:
     if (story.get("clip_coverage") or "mix") == "full":
         return list(range(n))
     # short videos: MIX_MAX_CLIPS (4) as before; long ones (3-4 min, ~21 scenes): about a third of the scenes
-    cap = max(1, int(os.environ.get("MIX_MAX_CLIPS", "4")), round(n * float(os.environ.get("MIX_CLIP_SHARE", "0.33"))))
+    share = float(os.environ.get("MIX_CLIP_SHARE", "0.33")) if n <= 24 else float(os.environ.get("MIX_CLIP_SHARE_LONG", "0.25"))
+    cap = max(1, int(os.environ.get("MIX_MAX_CLIPS", "4")), round(n * share))  # 4-10 min videos: a quarter animated
     beat = lambda i: (chunks[i].get("beat") or "").lower()
     key_beats = sorted((i for i in range(1, n - 1) if beat(i) in CLIP_BEAT_RANK), key=lambda i: (CLIP_BEAT_RANK[beat(i)], i))
     picks = [0] + ([n - 1] if n > 1 else []) + key_beats   # hook and ending always, then climax > twist > action
@@ -465,7 +467,7 @@ def clip_plan(story: dict, chunks: list) -> list:
 
 async def pending_clip_scenes(story: dict) -> list:
     """Planned clip scenes that a render would actually animate (no cached segment clip, or settings changed)."""
-    chunks = ((story.get("script") or {}).get("chunks") or [])[:24]
+    chunks = ((story.get("script") or {}).get("chunks") or [])[:MAX_SCENES]
     plan = clip_plan(story, chunks)
     if not plan:
         return []
@@ -1142,7 +1144,7 @@ async def produce_video(story_id: str, setp, job_id=""):
     chunks = (story.get("script") or {}).get("chunks") or []
     if not chunks:
         raise RuntimeError("story has no script — generate the script first")
-    chunks = chunks[:24]
+    chunks = chunks[:MAX_SCENES]
 
     consistency_sheet = story.get("character_sheet") or {}
     if consistency_sheet.get("visuals_stale"):
@@ -1167,7 +1169,7 @@ async def produce_video(story_id: str, setp, job_id=""):
             chunks, editor = await _editor_pass(story_id, story, channel, set_story)
             story["script"].setdefault("editor", {})["second_pass"] = True
             print(f"[pipeline] fact-check second pass for {story_id}: factual_ok={editor.get('factual_ok')}", flush=True)
-    chunks = chunks[:24]
+    chunks = chunks[:MAX_SCENES]
     chunks = await _native_narration(story_id, story, channel, chunks, setp)
 
     # ── Pre-flight: guarantee chunks have cast keys and the roster exists ─
@@ -1224,7 +1226,7 @@ async def produce_video(story_id: str, setp, job_id=""):
            "mode": mode, "style": style, "anchor": anchor, "char_path": char_path, "opts": opts,
            "editor": editor, "clip_plan": set(plan), "deferred": [], "seg_span": 22 if plan else 50,
            "stock_picks": dict((story.get("media") or {}).get("stock") or {}), "stock_used": set(), "frame_qc": {},
-           "seg_budget": max(4.0, (max(30, min(240, int(story.get("target_seconds") or 90))) - 3.2)
+           "seg_budget": max(4.0, (max(30, min(MAX_SECONDS, int(story.get("target_seconds") or 90))) - 3.2)
                              / max(len(chunks), 1))}
     if mode == "stock":
         from services import stock

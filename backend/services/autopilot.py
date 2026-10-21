@@ -1,10 +1,12 @@
-"""Autopilot: daily production toward a target of ready-to-post minutes (owner goal 2026-10-21: "daily 10 min of good
-quality, ready to post, viral type videos, tested and QCed at every aspect").
+"""Autopilot: daily production (owner goals 2026-10-21: "daily … good quality, ready to post, viral type videos, tested
+and QCed at every aspect"; then "at least three quality videos suitable to go viral, 4-10 min duration per day … keep
+updating through Telegram").
 
 tick() (timer storyforge-autopilot, every 20 min):
   1. autopilot stories with a finished script → queued for render (while fewer than MAX_BACKLOG renders are in flight)
-  2. if today's (IST) ready + in-flight minutes are below the target and the backlog allows → one new story from the
-     topic queue (topics planned by the director model: viral angle, no repeats of recent titles)
+  2. if today's (IST) ready + in-flight videos are fewer than VIDEOS_PER_DAY and the backlog allows → one new story
+     from the topic queue (topics planned by the director model: viral angle, no repeats), length rotating through
+     LENGTHS (4-10 min); every step is reported on Telegram, plus an evening summary (summary()).
 Every video goes through the full built-in quality system (script gates, director, character/narration QC, final gate,
 auto-repair). "Ready to post" = status in_review with a passing quality gate; publishing stays a human approval.
 Load: at most MAX_BACKLOG renders in flight; clip coverage "mix" (key scenes animated) keeps one video at ~1-1.5 GPU-h.
@@ -21,9 +23,18 @@ IST = timezone(timedelta(hours=5, minutes=30))
 # caste/community slurs that must never appear in a planned topic or hook (Hindi + romanised)
 import re as _re
 SLURS = _re.compile(r"चमार|भंगी|चूहड़ा|डोम\b|कंजर|chamar|bhangi|chuhra|kanjar|untouchable|अछूत|नीच जात", _re.I)
-DEFAULTS = {"enabled": True, "daily_minutes": 10.0, "channels": ["vt-mythology_moral"], "length_seconds": 210,
+DEFAULTS = {"enabled": True, "videos_per_day": 3, "lengths": [300, 420, 240], "channels": ["vt-mythology_moral"],
+            "length_seconds": 300, "daily_minutes": 16.0,
             "mode": "clip", "clip_coverage": "mix", "art_style": "painterly_cinematic", "multishot": "key",
             "template": "puranic_legend", "max_backlog": 2}
+
+
+def _tg(text: str):
+    try:
+        import health
+        health.telegram(text)
+    except Exception:
+        pass
 
 
 async def settings() -> dict:
@@ -49,7 +60,9 @@ async def status(days_ago: int = 0) -> dict:
     ready_min = sum(((s.get("media") or {}).get("duration_sec") or 0) for s in ready) / 60
     planned_min = ready_min + sum((s.get("target_seconds") or cfg["length_seconds"]) for s in inflight) / 60
     rendering = await db.jobs.count_documents({"type": {"$in": ["produce", "auto_repair"]}, "status": {"$in": ["queued", "running"]}})
-    return {"enabled": cfg["enabled"], "target_min": cfg["daily_minutes"], "ready_min": round(ready_min, 1),
+    return {"enabled": cfg["enabled"], "target_videos": cfg["videos_per_day"],
+            "target_min": round(cfg["videos_per_day"] * sum(cfg["lengths"]) / len(cfg["lengths"]) / 60, 1),
+            "ready_min": round(ready_min, 1),
             "planned_min": round(planned_min, 1), "ready": len(ready), "in_flight": len(inflight), "rework": len(failed),
             "renders_in_queue": rendering, "topics_queued": await db.autopilot_topics.count_documents({"used": False})}
 
@@ -63,10 +76,11 @@ async def _plan_topics(cfg: dict, channel_key: str) -> int:
     ch = await db.channels.find_one({"key": channel_key}) or {}
     prompt = (f"Channel: {ch.get('name') or channel_key} ({ch.get('language', 'hi')}), audience: {ch.get('description', '')}.\n"
               f"Already made or planned (never repeat these stories): {json.dumps((recent + used)[:150], ensure_ascii=False)}\n\n"
-              "Propose 8 NEW story topics for 90-second vertical Shorts that can go viral: a lesser-known but authentic "
-              "episode from the Puranas, Ramayana, Mahabharata or Indian folk tradition, each with a surprising hook, a "
-              "clear conflict and a visual climax. For each: \"topic\" (the episode, with the main characters by name and "
-              "the key events in 2-3 sentences, faithful to the source) and \"hook\" (the opening question or shock line). "
+              "Propose 8 NEW story topics for 4-10 minute vertical videos that can go viral: a lesser-known but authentic, "
+              "eventful episode from the Puranas, Ramayana, Mahabharata or Indian folk tradition — rich enough for several "
+              "twists, a strong conflict, a visual climax and one or two clear lessons. For each: \"topic\" (the episode, "
+              "the main characters by name and the key events in 4-6 sentences, faithful to the source) and \"hook\" (the "
+              "opening question or shock line). "
               "Respectful to every community: never use caste names as insults, slurs or derogatory words for any group, "
               "and avoid topics that demean a caste, religion or community. "
               "Return ONLY JSON: {\"topics\": [{\"topic\": \"\", \"hook\": \"\"}]}")
@@ -82,7 +96,7 @@ async def _plan_topics(cfg: dict, channel_key: str) -> int:
     return n
 
 
-async def _create_story(cfg: dict, topic: dict) -> str:
+async def _create_story(cfg: dict, topic: dict, length: int = 0) -> str:
     import httpx
     from auth import admin_emails
     from services import templates
@@ -94,7 +108,7 @@ async def _create_story(cfg: dict, topic: dict) -> str:
         prompt = templates.fill(cfg["template"], f"{topic['topic']} Hook: {topic.get('hook', '')}")
         async with httpx.AsyncClient(base_url="http://127.0.0.1:8001", headers={"Authorization": f"Bearer {token}"}, timeout=120) as c:
             r = await c.post("/api/stories/create", json={
-                "title": "", "source_text": prompt, "channel_key": topic["channel_key"], "length_seconds": cfg["length_seconds"],
+                "title": "", "source_text": prompt, "channel_key": topic["channel_key"], "length_seconds": length or cfg["length_seconds"],
                 "mode": cfg["mode"], "clip_coverage": cfg["clip_coverage"], "clip_engine": "studio", "template": cfg["template"],
                 "render": {"art_style": cfg["art_style"], "multishot": cfg["multishot"], "sfx": "auto", "motion": "parallax",
                            "transition": "dissolve", "finish": "cinematic"}})
@@ -127,18 +141,46 @@ async def tick() -> dict:
         if await enqueue("produce", s["_id"], f"Autopilot: {s.get('title_english') or s['_id']}"):
             queued.append(s["_id"])
             rendering += 1
+            ch = (s.get("script") or {}).get("chunks") or []
+            lessons = sum(1 for c in ch if (c.get("beat") or "") == "lesson")
+            _tg(f"📝 Autopilot script ready → rendering: {s.get('title_hindi') or ''} / {s.get('title_english') or ''}\n"
+                f"{len(ch)} scenes · ~{round((s.get('target_seconds') or 0) / 60, 1)} min · {lessons} lesson(s) · "
+                f"director storyboard {((s.get('script') or {}).get('director') or {}).get('applied', 0)} scenes")
     st = await status()
     created = None
     scripting = await db.stories.count_documents({"autopilot": True, "status": {"$in": ["draft", "scripting", "script_ready"]}})
     t0, t1 = _today_bounds()
     made_today = await db.stories.count_documents({"autopilot": True, "created_at": {"$gte": t0, "$lt": t1}})
-    cap = 2 * max(1, round(cfg["daily_minutes"] * 60 / max(30, cfg["length_seconds"])))  # never more than 2x the plan
-    if st["planned_min"] < cfg["daily_minutes"] and rendering < cfg["max_backlog"] and scripting == 0 and made_today < cap:
+    cap = 2 * cfg["videos_per_day"]  # never more than 2x the plan, even when videos fail the gate
+    on_track = st["ready"] + st["in_flight"]
+    if on_track < cfg["videos_per_day"] and rendering < cfg["max_backlog"] and scripting == 0 and made_today < cap:
         ch = cfg["channels"][int(datetime.datetime.now(IST).hour) % len(cfg["channels"])]
         topic = await db.autopilot_topics.find_one({"used": False, "channel_key": ch}, sort=[("created_at", 1)])
         if not topic:
             await _plan_topics(cfg, ch)
             topic = await db.autopilot_topics.find_one({"used": False, "channel_key": ch}, sort=[("created_at", 1)])
         if topic:
-            created = await _create_story(cfg, topic)
+            length = int(cfg["lengths"][made_today % len(cfg["lengths"])])
+            created = await _create_story(cfg, topic, length)
+            _tg(f"🎬 Autopilot started video {made_today + 1} of {cfg['videos_per_day']} today (~{length // 60} min)\n"
+                f"{topic['topic'][:300]}\nHook: {topic.get('hook', '')[:200]}")
     return {"queued_for_render": queued, "created": created, **st}
+
+
+async def summary(days_ago: int = 0) -> str:
+    """Evening (or on-demand) Telegram summary of the day's autopilot production."""
+    st = await status(days_ago)
+    t0, t1 = _today_bounds(days_ago)
+    lines = []
+    async for s in db.stories.find({"autopilot": True, "created_at": {"$gte": t0, "$lt": t1}}).sort("created_at", 1):
+        q = (s.get("media") or {}).get("quality") or {}
+        icon = {"in_review": "✅", "approved": "✅", "published": "📢", "needs_rework": "⚠️"}.get(s.get("status"), "⏳")
+        dur = (s.get("media") or {}).get("duration_sec")
+        lines.append(f"{icon} {s.get('title_hindi') or s.get('title_english') or s['_id']} — {s.get('status')}"
+                     + (f" · {dur / 60:.1f} min" if dur else f" · target {round((s.get('target_seconds') or 0) / 60, 1)} min")
+                     + (f" · quality {q.get('score')}/100" if q else "")
+                     + (f" · {str(s.get('stage') or '')[:80]}" if s.get("status") == "needs_rework" else ""))
+    text = (f"🌙 Autopilot summary: {st['ready']} of {st['target_videos']} videos ready to post "
+            f"({st['ready_min']} min), {st['in_flight']} in progress, {st['rework']} need rework\n" + "\n".join(lines or ["(no videos started)"]))
+    _tg(text)
+    return text

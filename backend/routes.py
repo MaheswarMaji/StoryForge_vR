@@ -14,6 +14,7 @@ from job_queue import HEARTBEAT, QUEUE_PAUSED, enqueue
 from models import Book, Story, Channel, utcnow
 from services import catalog
 from services.ocr import MEDIA_ROOT
+from services.limits import MAX_SCENES, MAX_SECONDS
 
 router = APIRouter(prefix="/api")
 
@@ -479,8 +480,8 @@ async def split_scene(story_id: str, index: int, request: Request):
     new, mapping = multishot.expand(chunks, s.get("characters") or [], only={index})
     if len(new) == len(chunks):
         raise HTTPException(400, "this scene's narration is too short to cut into shots (needs two sentences of 5+ words)")
-    if len(new) > 24:
-        raise HTTPException(400, "a story can have at most 24 scenes")
+    if len(new) > MAX_SCENES:
+        raise HTTPException(400, f"a story can have at most {MAX_SCENES} scenes")
     multishot.renumber_media(story_id, mapping)
     remap = lambda xs: sorted({n for i in xs if i in mapping for n in mapping[i]})
     upd = {"script.chunks": new, "updated_at": utcnow(), "media.frame_qc": {}, "media.clip_report": {}}
@@ -602,7 +603,7 @@ async def create_story(body: CreateBody, request: Request):
         skip_create = False
     if not body.source_text.strip():
         raise HTTPException(400, "paste a script or prompt first")
-    target = max(30, min(240, int(body.length_seconds or 90)))
+    target = max(30, min(MAX_SECONDS, int(body.length_seconds or 90)))
     mode = catalog.mode(body.mode)
     key = f"vt-{body.video_type}"
     if skip_create:
@@ -772,9 +773,9 @@ async def story_config(story_id: str, body: ConfigBody, request: Request):
                 shutil.rmtree(MEDIA_ROOT / "clips" / story_id, ignore_errors=True)
     if body.clip_scenes is not None:
         n = len((s.get("script") or {}).get("chunks") or [])
-        patch["clip_scenes"] = sorted({int(i) for i in body.clip_scenes if 0 <= int(i) < n})[:24]
+        patch["clip_scenes"] = sorted({int(i) for i in body.clip_scenes if 0 <= int(i) < n})[:MAX_SCENES]
     if body.target_seconds is not None:
-        patch["target_seconds"] = max(30, min(240, int(body.target_seconds)))
+        patch["target_seconds"] = max(30, min(MAX_SECONDS, int(body.target_seconds)))
     if patch:
         patch["updated_at"] = utcnow()
         await db.stories.update_one({"_id": story_id}, {"$set": patch})
