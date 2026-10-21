@@ -692,7 +692,10 @@ async def run_script_job(job, setp):
     script["director"] = board
     print(f"[script] director storyboard: {board}", flush=True)
     _apply_multishot(story, script, characters)
+    titles = {k: str(script.get(k) or "")[:200] for k in ("title_hindi", "title_english")
+              if script.get(k) and not story.get(k)}  # untitled (autopilot / prompt) stories take the script's title
     update = {
+        **titles,
         "script": script,
         "status": "script_ready",
         "stage": "Script ready",
