@@ -235,6 +235,12 @@ def _script_quality_issues(script: dict, target_seconds: int) -> dict:
     if len(vps) > 2 and similar >= max(2, (len(vps) - 1) // 2):
         issues["repetitive_visuals"] = similar
 
+    # no caste slurs / derogatory community terms in narration or captions (owner channel safety, 2026-10-21)
+    from services.autopilot import SLURS
+    bad = [k for k, ch in enumerate(chunks) if isinstance(ch, dict) and SLURS.search(str(ch.get("voiceover") or ""))]
+    if bad:
+        issues["offensive_terms"] = bad
+
     # E2E Dhundhumar 2026-10-20: 4 of 10 chunks were lesson/CTA — the story itself got 6 scenes
     lessons = sum(1 for ch in chunks if isinstance(ch, dict) and (ch.get("beat") or "").lower() == "lesson")
     if lessons > 1:

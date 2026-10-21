@@ -97,6 +97,8 @@ def analyse(story: dict) -> dict:
         q = tasks._script_quality_issues(story.get("script") or {}, int(target or 90))
     except Exception:
         q = {}
+    if "offensive_terms" in q:
+        checks.append(_check("respectful_language", False, f"slur/derogatory term in scenes {[i + 1 for i in q['offensive_terms']]}"))
     checks.append(_check("script_quality", not q,
                          ", ".join(sorted(q)) or "clean", blocking=False))
     # rough cut (advisory): a fast hook, no scene dragging, the editor's viral estimate

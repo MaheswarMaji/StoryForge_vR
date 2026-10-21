@@ -261,6 +261,9 @@ async def write_script(story: dict, channel: dict, target_seconds: int = 90,
                 "Each chunk advances the story; if you cannot think of new text for "
                 "a chunk, DELETE that chunk rather than duplicate."
             )
+        if "offensive_terms" in quality_nudge:
+            lines.append("- The narration used a caste slur or derogatory community word. Rewrite those lines respectfully; "
+                         "never use caste names as insults.")
         if "repetitive_visuals" in quality_nudge:
             lines.append("- The video_prompts were near-identical character portraits. Rewrite EVERY video_prompt as the "
                          "specific event of its scene (action, other characters, setting, moment); no two alike.")
