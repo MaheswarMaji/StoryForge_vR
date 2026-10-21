@@ -18,6 +18,9 @@ from db import db
 from models import utcnow
 
 IST = timezone(timedelta(hours=5, minutes=30))
+# caste/community slurs that must never appear in a planned topic or hook (Hindi + romanised)
+import re as _re
+SLURS = _re.compile(r"चमार|भंगी|चूहड़ा|डोम\b|कंजर|chamar|bhangi|chuhra|kanjar|untouchable|अछूत|नीच जात", _re.I)
 DEFAULTS = {"enabled": True, "daily_minutes": 10.0, "channels": ["vt-mythology_moral"], "length_seconds": 90,
             "mode": "clip", "clip_coverage": "mix", "art_style": "painterly_cinematic", "multishot": "key",
             "template": "puranic_legend", "max_backlog": 2}
@@ -64,13 +67,15 @@ async def _plan_topics(cfg: dict, channel_key: str) -> int:
               "episode from the Puranas, Ramayana, Mahabharata or Indian folk tradition, each with a surprising hook, a "
               "clear conflict and a visual climax. For each: \"topic\" (the episode, with the main characters by name and "
               "the key events in 2-3 sentences, faithful to the source) and \"hook\" (the opening question or shock line). "
+              "Respectful to every community: never use caste names as insults, slurs or derogatory words for any group, "
+              "and avoid topics that demean a caste, religion or community. "
               "Return ONLY JSON: {\"topics\": [{\"topic\": \"\", \"hook\": \"\"}]}")
     data = await director.ask(prompt)
     n = 0
     for t in (data.get("topics") or [])[:8]:
         topic = str(t.get("topic") or "").strip()
-        if len(topic) < 30:
-            continue
+        if len(topic) < 30 or SLURS.search(f"{topic} {t.get('hook', '')}"):
+            continue  # too thin, or contains a slur — never planned
         await db.autopilot_topics.insert_one({"_id": uuid.uuid4().hex[:16], "channel_key": channel_key, "topic": topic,
                                               "hook": str(t.get("hook") or "")[:300], "used": False, "created_at": utcnow()})
         n += 1
