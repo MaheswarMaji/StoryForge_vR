@@ -729,11 +729,13 @@ async def frame_gate(ctx, i, chunk, frame: Path, setp=None) -> dict:
                 if loc:
                     step = f"removed the extra figure ({loc['which']}) — rest of the still kept"
                     await say("character QC — removing the extra figure only")
-                    setting = (chunk.get("storyboard") or {}).get("location") or chunk.get("visual") or ""
+                    # continue what is already around the hole — naming the story setting ("battlefield") made the
+                    # fill invent fires and fallen soldiers with a visible seam (scene 3, 2026-10-22)
                     img = await studio_repair.edit(aid, i, frame, (
-                        f"{ctx['style']}. Inside the masked area paint only the background and scenery that continue "
-                        f"around it ({str(setting)[:200]}); no person, no figure, no body parts, no face. Match the "
-                        "lighting, colours and brushwork exactly."), seed=3000 + i, box=loc["box"])
+                        f"{ctx['style']}. Fill the masked area with a seamless continuation of the background that "
+                        "surrounds it: the same ground, rocks, walls, plants, mountains and sky, the same lighting, colours "
+                        "and brushwork, so the patch is invisible. Add nothing new: no person, no figure, no body parts, "
+                        "no face, no fire, no smoke, no weapons, no objects."), seed=3000 + i, box=loc["box"])
                     await _apply_repair(ctx, i, frame, img)
             if step is None and heads < HEAD_REPAIRS and studio_repair.available():
                 heads += 1
