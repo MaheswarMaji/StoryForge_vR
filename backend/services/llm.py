@@ -318,7 +318,7 @@ CREATIVE_SESSIONS = {"script", "plan-cast", "director", "native-script", "asset-
 # (layers, GB of weights per layer, MB of KV cache per layer per 1k context tokens)
 _MODEL_LAYERS = {"qwen2.5:32b": (64, 0.31, 4), "qwen2.5:14b": (48, 0.19, 4), "qwen2.5:72b": (80, 0.59, 4),
                  "deepseek-r1:32b": (64, 0.31, 4), "llama3.1:8b": (32, 0.15, 4), "gemma3:27b": (62, 0.28, 8),
-                 "aya-expanse:32b": (40, 0.50, 4)}
+                 "aya-expanse:32b": (40, 0.50, 4), "gemma4:31b": (60, 0.33, 8), "gemma4:26b": (30, 0.60, 8)}
 
 
 async def _free_gpu_layers(model: str, num_ctx: int = 4096) -> int:
@@ -373,10 +373,62 @@ def _ollama_concurrency() -> int:
 _OLLAMA_SEM = None
 
 
-def _ollama_semaphore() -> asyncio.Semaphore:
+# Who goes first when the Ollama slot frees up (owner 2026-10-22: a render waited 82 min for two new scripts):
+# a video being finished, then fixes, then new scripts, then background work. FIFO within a priority.
+JOB_PRIORITY = {"produce": 0, "auto_repair": 0,
+                "segment": 1, "segment_fix": 1, "edit_request": 1, "improve": 1, "background": 1, "element": 1,
+                "character_portrait": 1, "translate": 1, "variants": 1,
+                "script": 2, "script_segment": 2,
+                "news": 3, "engagement": 3, "ocr": 3, "publish": 3}
+
+
+def _call_priority() -> int:
+    from services.generation import generation_context
+    jt = (generation_context.get() or {}).get("job_type")
+    return JOB_PRIORITY.get(jt, 3) if jt else 1  # no job: an interactive request
+
+
+class _PrioritySlot:
+    """Counting slot like asyncio.Semaphore, but a freed slot goes to the highest-priority waiter."""
+
+    def __init__(self, n: int):
+        self._free, self._waiters, self._seq = n, [], 0
+
+    def locked(self) -> bool:
+        return self._free <= 0
+
+    async def acquire(self, priority: int):
+        import heapq
+        if self._free > 0 and not self._waiters:
+            self._free -= 1
+            return
+        fut = asyncio.get_running_loop().create_future()
+        self._seq += 1
+        entry = [priority, self._seq, fut]
+        heapq.heappush(self._waiters, entry)
+        try:
+            await fut
+        except BaseException:
+            if fut.done() and not fut.cancelled():
+                self.release()  # granted while being cancelled: pass the slot on
+            else:
+                entry[2] = None  # tombstone
+            raise
+
+    def release(self):
+        import heapq
+        while self._waiters:
+            _, _, fut = heapq.heappop(self._waiters)
+            if fut is not None and not fut.done():
+                fut.set_result(True)
+                return
+        self._free += 1
+
+
+def _ollama_semaphore() -> _PrioritySlot:
     global _OLLAMA_SEM
     if _OLLAMA_SEM is None:
-        _OLLAMA_SEM = asyncio.Semaphore(_ollama_concurrency())
+        _OLLAMA_SEM = _PrioritySlot(_ollama_concurrency())
     return _OLLAMA_SEM
 
 
@@ -426,6 +478,8 @@ async def _ollama_json(system: str, prompt: str, model: str = "",
         "stream":      False,
         "format":      format_value,
         "keep_alive":  0 if gpu_layers or creative else "10m",
+        # gemma4/qwen3.x "thinking" would spend minutes of hidden tokens before the JSON; the gates judge the output
+        **({"think": False} if _model.split(":")[0] in ("gemma4", "qwen3.5", "qwen3.6", "qwen3") else {}),
         "options":     {"num_gpu": gpu_layers, "num_thread": _ollama_num_thread(), **bounds},
         "messages": [
             {"role": "system", "content": system},
@@ -435,10 +489,12 @@ async def _ollama_json(system: str, prompt: str, model: str = "",
     prompt_len = len(system) + len(prompt)
     t0 = time.monotonic()
     sem = _ollama_semaphore()
+    prio = _call_priority()
     if sem.locked():
         print(f"[llm] .. ollama {_model} kind={kind} waiting on CPU slot "
-              f"(concurrency={_ollama_concurrency()})", flush=True)
-    async with sem:
+              f"(concurrency={_ollama_concurrency()}, priority {prio})", flush=True)
+    await sem.acquire(prio)
+    try:
         wait_elapsed = time.monotonic() - t0
         schema_note = " schema" if format_value != "json" else ""
         print(f"[llm] -> ollama {_model} start kind={kind}{schema_note} "
@@ -499,6 +555,8 @@ async def _ollama_json(system: str, prompt: str, model: str = "",
         result = parse_json(content)
         await _cache_put(_model, system, prompt, kind, result)
         return result
+    finally:
+        sem.release()
 
 
 # ──────────────────────────── Cloud helpers (fallback) ───────────────────────

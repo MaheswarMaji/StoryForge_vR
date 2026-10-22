@@ -94,7 +94,8 @@ async def _execute_job(job, idx):
     from services import keys as _keys
 
     # ── Set generation context (story_id, job_id) ─────────────────────────
-    context_token = generation_context.set({'story_id': job.get('ref_id', ''), 'job_id': job_id})
+    context_token = generation_context.set({'story_id': job.get('ref_id', ''), 'job_id': job_id,
+                                            'job_type': job.get('type', '')})  # LLM slot priority (services/llm.py)
 
     # ── Load per-owner keys into async context ────────────────────────────
     owner_id = ""
