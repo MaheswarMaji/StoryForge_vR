@@ -261,7 +261,26 @@ async def _ingest_character(it: dict, img: Path) -> bool:
         return False
     await db.characters.update_one({"_id": c["_id"]}, {"$set": {f"portraits.{it['style']}": str(dest),
                                                                 f"cutouts.{it['style']}": str(cut), "updated_at": utcnow()}})
+    await _likeness_audit(c, it["style"], dest)
     return True
+
+
+async def _likeness_audit(c: dict, style: str, portrait: Path):
+    """A new library portrait must not look like another character of the same owner and style (the standard
+    teen boy and father were the same man in a cream kurta — 2026-10-22). Records look-alikes on the entry and in the
+    log; the owner fixes the description (the look-alike is regenerated after its portrait is cleared)."""
+    try:
+        from services import likeness
+        others = {d["_id"]: (d.get("portraits") or {}).get(style)
+                  async for d in db.characters.find({"owner_id": c["owner_id"], "_id": {"$ne": c["_id"]},
+                                                     f"portraits.{style}": {"$exists": True}}, {"portraits": 1})}
+        pairs = await _to_thread(likeness.confusable, {c["_id"]: str(portrait), **{k: v for k, v in others.items() if v}})
+        hits = [(b if a == c["_id"] else a, s) for a, b, s in pairs if c["_id"] in (a, b)]
+        await db.characters.update_one({"_id": c["_id"]}, {"$set": {f"lookalikes.{style}": hits}})
+        if hits:
+            print(f"[assets] look-alike portrait {c['_id']} ({style}): {hits}", flush=True)
+    except Exception as e:
+        print(f"[assets] likeness audit failed for {c.get('_id')}: {str(e)[:120]}", flush=True)
 
 
 async def _to_thread(fn, *a):

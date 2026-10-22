@@ -49,9 +49,11 @@ STANDARD = [
     ("rama", "Rama", ["Ram", "Shri Ram", "Raghava", "Ramachandra"], "deity",
      "Rama: human face, blue-green skin, calm noble face, golden crown, yellow dhoti, bow (Kodanda) and quiver of arrows"),
     ("sita", "Sita", ["Janaki", "Vaidehi", "Maithili"], "deity",
-     "Sita: human face, fair skin, gentle eyes, red bindi, saffron and red silk sari, gold jewellery, long black braid"),
+     "Sita: human face, fair skin, gentle eyes, small red bindi, pale yellow silk sari with a saffron border, delicate "
+     "gold jewellery, long black braid woven with white jasmine"),
     ("lakshmana", "Lakshmana", ["Laxman", "Lakshman"], "epic",
-     "Lakshmana: human face, fair golden skin, young warrior prince, golden crown, saffron dhoti, bow and arrows"),
+     "Lakshmana: human face, fair golden skin, young warrior prince with a thin moustache, small golden crown, saffron "
+     "dhoti with a green sash, quiver of arrows on the back, bow in the left hand"),
     ("krishna", "Krishna", ["Shri Krishna", "Kanha", "Govinda", "Gopala", "Keshava", "Murari"], "deity",
      "Krishna: human face, blue skin, peacock feather in the crown, yellow silk dhoti, flower garland, playing a bamboo "
      "flute, playful smile"),
@@ -70,39 +72,50 @@ STANDARD = [
      "Ravana: TEN crowned human heads in a row, dark skin, thick moustaches, fierce eyes, golden armour, red and black "
      "royal robes, twenty arms holding weapons"),
     ("arjuna", "Arjuna", ["Arjun", "Partha", "Dhananjaya"], "epic",
-     "Arjuna: human face, fair skin, young warrior prince, golden crown, blue armour over a white dhoti, holding the "
-     "Gandiva bow"),
+     "Arjuna: human face, wheat-brown skin, young clean-shaven warrior prince with dark curly shoulder-length hair, "
+     "golden crown, deep-blue armour over a white dhoti with a red waist sash, holding the Gandiva bow"),
     ("bhishma", "Bhishma", ["Devavrata", "Pitamaha"], "epic",
      "Bhishma: human face, elderly warrior with a long white beard and white hair, silver armour, white robes, bow"),
     ("yashoda", "Yashoda", ["Yashoda Maiya"], "epic",
-     "Yashoda: human face, warm motherly village woman, yellow and green sari, gold jewellery, kind smile"),
+     "Yashoda: human face, plump round-faced motherly cowherd woman, yellow sari with a parrot-green border drawn over "
+     "her hair, silver anklets, holding a small clay butter pot, kind smile"),
     # ---- archetypes ----
     ("young_child", "Young Child", ["child", "kid", "little one", "baccha", "bachcha"], "archetype",
-     "a cheerful Indian child about 6 years old, round face, big curious eyes, short black hair, simple cotton kurta"),
+     "a chubby cheerful Indian child about 5 years old, round face, big curious eyes, a small tuft of hair tied on top "
+     "of the head, bright yellow cotton kurta with a red border, black thread bracelet"),
     ("young_girl", "Young Girl", ["girl", "little girl", "village girl", "ladki", "beti", "daughter"], "archetype",
-     "an Indian girl about 10 years old, two braided black plaits with ribbons, bright eyes, cotton frock with a dupatta"),
+     "an Indian girl about 8 years old, two short black plaits tied with red ribbons, a missing front tooth, orange "
+     "frock with white polka dots"),
     ("young_boy", "Young Boy", ["boy", "little boy", "village boy", "ladka", "beta", "son"], "archetype",
-     "an Indian boy about 10 years old, short black hair, cheerful face, white kurta and shorts, barefoot"),
+     "a lanky Indian boy about 10 years old, short spiky black hair, gap-toothed grin, leaf-green half-sleeve kurta over "
+     "knee-length brown shorts, barefoot, a catapult tucked in the waistband"),
     ("teen_girl", "Teenage Girl", ["teenager girl", "young woman", "maiden", "kanya"], "archetype",
-     "an Indian teenage girl, long black hair in a braid, bright eyes, salwar kameez with a dupatta"),
+     "an Indian girl about 17 years old, tall and slim, one long black braid, violet salwar kameez with a magenta "
+     "dupatta, a cloth school bag"),
     ("teen_boy", "Teenage Boy", ["teenager", "young man", "youth", "yuvak"], "archetype",
-     "an Indian teenage boy, short wavy hair, slim build, simple kurta-pyjama"),
+     "a lean Indian boy about 16 years old, wavy black hair falling over the ears, faint first moustache, sky-blue kurta "
+     "with rolled-up sleeves over white pyjama, a cloth satchel across the chest"),
     ("mother", "Mother", ["mom", "maa", "mata", "amma", "village mother"], "archetype",
-     "an Indian mother in her thirties, kind face, red bindi, black hair in a bun, simple cotton sari"),
+     "a slim Indian mother about 32 years old, kind face, red bindi, black hair in a low bun with a jasmine string, "
+     "indigo-blue cotton sari with a white border, green glass bangles"),
     ("father", "Father", ["dad", "papa", "pita", "baba", "village father"], "archetype",
-     "an Indian father in his late thirties, short black hair, neat moustache, kurta and dhoti"),
+     "a broad-shouldered Indian father about 40 years old, thick black moustache, short hair greying at the temples, "
+     "deep maroon kurta, white dhoti, a brown woollen shawl over one shoulder"),
     ("grandfather", "Grandfather", ["old man", "aged man", "elderly man", "dada", "nana", "grandpa", "old person"], "archetype",
      "an elderly Indian man, white hair and white beard, wrinkled kind face, round spectacles, white kurta and dhoti, walking stick"),
     ("grandmother", "Grandmother", ["old woman", "aged woman", "elderly woman", "dadi", "nani", "grandma", "thakurma"], "archetype",
-     "an elderly Indian woman, silver hair in a bun, wrinkled smiling face, white sari with a thin border"),
+     "a small stooped Indian woman about 75 years old, silver hair in a bun, deeply wrinkled smiling face, thick "
+     "round glasses, plain white sari with a thin maroon border, a tulsi-bead mala in her hand"),
     ("villager_man", "Village Man", ["villager", "farmer", "kisan", "peasant", "village person"], "archetype",
      "an Indian village farmer, sun-tanned skin, moustache, white turban, white dhoti and vest, a cloth over the shoulder"),
     ("villager_woman", "Village Woman", ["village woman", "farmer's wife", "gaon ki aurat"], "archetype",
-     "an Indian village woman, sun-tanned skin, nose ring, colourful cotton sari with the end over her head"),
+     "a sturdy sun-tanned Indian village woman about 45 years old, large nose ring, orange-and-black checked cotton "
+     "sari pulled over the head, a brass water pot on the hip"),
     ("king", "King", ["raja", "maharaja", "emperor", "samrat"], "archetype",
      "an ancient Indian king, dark moustache, jewelled golden crown, red and gold silk robes, pearl necklaces, sword at the waist"),
     ("queen", "Queen", ["rani", "maharani", "empress"], "archetype",
-     "an ancient Indian queen, golden crown, red silk sari with gold work, heavy gold jewellery, graceful posture"),
+     "an ancient Indian queen in her forties, tall jewelled crown with a peacock crest, deep emerald-green silk sari "
+     "with a broad gold border, heavy emerald necklace, stern regal gaze"),
     ("prince", "Prince", ["rajkumar", "yuvraj"], "archetype",
      "a young ancient Indian prince, small golden crown, saffron silk dhoti, pearl necklace, bow on the shoulder"),
     ("princess", "Princess", ["rajkumari"], "archetype",
@@ -118,7 +131,8 @@ STANDARD = [
     ("demon", "Demon", ["asura", "rakshasa", "daitya", "danava", "monster"], "archetype",
      "a fearsome asura demon, dark skin, curved horns, fangs, wild hair, gold armlets, red eyes, massive build"),
     ("teacher", "Teacher", ["guruji", "master", "schoolteacher", "shikshak"], "archetype",
-     "a modern Indian school teacher, spectacles, neat sari, holding books"),
+     "a modern Indian school teacher about 35 years old, rectangular spectacles, neat side braid, lavender cotton sari "
+     "with a grey border under a grey cardigan, holding books and a piece of chalk"),
     ("modern_man", "Modern Man", ["office worker", "man", "citizen"], "archetype",
      "a modern Indian man in his thirties, short hair, light shirt and trousers"),
     ("modern_woman", "Modern Woman", ["woman", "working woman"], "archetype",

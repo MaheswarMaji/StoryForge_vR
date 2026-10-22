@@ -3,7 +3,8 @@ playing all roles … build all characters distinctly at the very beginning — 
 
 For each story character without a portrait in the story's art style: one reference portrait (full figure, front, plain
 background) rendered in ONE studio session for the whole cast (services/assets.render_now). Then a single vision
-review of all portraits side by side: look-alikes get ONE re-render with a contrast instruction. The portraits become
+look-alike check of all portraits (services/likeness.py, local): look-alikes get ONE re-render with a contrast
+instruction, kept only when measurably more distinct. The portraits become
 story.library_refs → the stills batch's character references and the repair portraits, and are saved to the
 character library entry (owner's / standard) for future videos. Bounded: at most one re-render round.
 """
@@ -25,7 +26,7 @@ def _style(story: dict) -> str:
 
 
 async def build(story: dict, note=None) -> dict:
-    from services import assets, character_library, director
+    from services import assets
     sid, key = story["_id"], _style(story)
     style_text = render_opts.art_style(story, {})
     refs = dict(story.get("library_refs") or {})
@@ -43,48 +44,55 @@ async def build(story: dict, note=None) -> dict:
             if it["id"] in out:
                 refs[c["id"]] = await _keep(story, c, out[it["id"]], key)
                 report["built"].append(c.get("name"))
-    # one side-by-side distinctness review of the whole cast (Gemini vision; skipped when unavailable)
+    # look-alike check of the whole cast, local and deterministic (services/likeness.py — DINOv2; the vision LLMs
+    # missed even an identical pair). Each confusable pair: the less central character (later in the cast) gets ONE
+    # contrast re-render, kept for this story only (a library portrait is never overwritten by a contrast variant).
     chars = [c for c in story.get("characters") or [] if refs.get(c.get("id"))]
-    if len(chars) >= 2 and director.enabled():
+    if len(chars) >= 2:
         try:
-            listing = "; ".join(f"image {k + 1} = {c.get('name')}" for k, c in enumerate(chars))
-            out = await director.ask(
-                f"These are the reference portraits of the cast of one video ({listing}). Each character must be "
-                "instantly distinguishable from every other (face, age, hair, beard, build, costume colours). List the "
-                "pairs that a viewer could confuse. Return {\"confusable\": [[i, j, \"why\"]]} with 1-based image numbers; "
-                "empty when all are distinct.", images=[Path(refs[c["id"]]) for c in chars], require_cloud=True)
+            from services import likeness
+            import asyncio
+            order = {c["id"]: k for k, c in enumerate(chars)}
+            pairs = await asyncio.to_thread(likeness.confusable, {c["id"]: refs[c["id"]] for c in chars})
+            report["likeness"] = [list(p) for p in pairs]
             redo = {}
-            for row in out.get("confusable") or []:
-                try:
-                    j = int(row[1]) - 1
-                    redo.setdefault(j, str(row[2])[:200] if len(row) > 2 else "")
-                except (TypeError, ValueError, IndexError):
-                    continue
+            for a, b, sim in pairs:
+                j = b if order[b] > order[a] else a
+                if j not in redo:
+                    redo[j] = (a if j == b else b, sim)
             if redo:
+                by = {c["id"]: c for c in chars}
+                if note:
+                    await note(f"Look-alike portraits {[(by[j].get('name'), by[o].get('name')) for j, (o, _) in redo.items()]} — re-rendering for contrast")
                 items = []
-                for j, why in redo.items():
-                    c = chars[j]
-                    others = ", ".join(o.get("name") for o in chars if o is not c)
-                    items.append({"id": re.sub(r"[^a-z0-9_]+", "_", c["id"].lower())[:40] + "_c", "width": 768, "height": 1344,
+                for j, (other, sim) in redo.items():
+                    c, o = by[j], by[other]
+                    items.append({"id": re.sub(r"[^a-z0-9_]+", "_", j.lower())[:40] + "_c", "width": 768, "height": 1344,
                                   "prompt": PORTRAIT.format(style=style_text, name=c.get("name"), desc=str(c.get("description") or "")[:800])
-                                  + f" Make {c.get('name')} look clearly different from {others} ({why}).",
-                                  "seed": int(hashlib.sha256(f"{sid}:{c['id']}:contrast".encode()).hexdigest()[:8], 16)})
+                                  + f" {c.get('name')} must look clearly different from {o.get('name')} ({str(o.get('description') or '')[:160]}):"
+                                    " a different face, age, hairstyle, build and a costume colour that "
+                                  + f"{o.get('name')} does not wear.",
+                                  "seed": int(hashlib.sha256(f"{sid}:{j}:contrast".encode()).hexdigest()[:8], 16)})
                 out2 = await assets.render_now(sid, items)
-                for (j, _), it in zip(redo.items(), items):
-                    if it["id"] in out2:
-                        refs[chars[j]["id"]] = await _keep(story, chars[j], out2[it["id"]], key)
-                        report["contrast"].append(chars[j].get("name"))
+                for (j, (other, sim)), it in zip(redo.items(), items):
+                    if it["id"] not in out2:
+                        continue
+                    new_sim = float(await asyncio.to_thread(lambda: likeness.embed(out2[it["id"]]) @ likeness.embed(refs[other])))
+                    if new_sim < sim:  # keep the contrast portrait only when it really is more distinct
+                        refs[j] = await _keep(story, by[j], out2[it["id"]], key, story_only=True)
+                    report["contrast"].append({"name": by[j].get("name"), "vs": by[other].get("name"),
+                                               "before": sim, "after": round(new_sim, 3), "kept": new_sim < sim})
         except Exception as e:
-            report["review"] = f"skipped: {str(e)[:120]}"
+            report["likeness_error"] = str(e)[:160]
     await db.stories.update_one({"_id": sid}, {"$set": {"library_refs": refs, "media.cast_build": report}})
     story["library_refs"] = refs
     return report
 
 
-async def _keep(story: dict, c: dict, img: Path, style_key: str) -> str:
+async def _keep(story: dict, c: dict, img: Path, style_key: str, story_only: bool = False) -> str:
     """Save the portrait: the character's library entry (per style) when it has one, else under the story."""
     from services import character_library
-    lib = await db.characters.find_one({"_id": c.get("library_id")}) if c.get("library_id") else None
+    lib = await db.characters.find_one({"_id": c.get("library_id")}) if c.get("library_id") and not story_only else None
     if lib:
         dest = character_library._dir(lib["owner_id"]) / f"{lib['_id']}_{style_key or 'channel'}.png"
         shutil.copyfile(img, dest)
