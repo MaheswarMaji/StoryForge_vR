@@ -59,10 +59,17 @@ async def _gpu_free() -> bool:
             await asyncio.sleep(2)
         # our own model still resident from the previous call (unload is asynchronous): reuse it
         from services import llm
-        ps = httpx.get(f"{llm.ollama_url()}/api/ps", timeout=10).json().get("models", [])
+        ps = httpx.get(f"{vision_url()}/api/ps", timeout=10).json().get("models", [])
         return any(m.get("name") == MODEL and (m.get("size_vram") or 0) > 0 for m in ps)
     except Exception:
         return False
+
+
+def vision_url() -> str:
+    """StoryForge's own GPU Ollama (storyforge-ollama-gpu.service, :11442) — vision QC queued for minutes behind CPU
+    text generation on the shared :11434 and timed out as "QC unavailable" (7 scenes, 2026-10-22)."""
+    from services import llm
+    return (os.environ.get("VISION_OLLAMA_URL") or llm.ollama_url()).rstrip("/")
 
 
 def _jpeg(path: Path, size: int = 896) -> str:
@@ -106,7 +113,7 @@ async def release_gpu():
     from services import llm
     try:
         async with httpx.AsyncClient(timeout=60) as c:
-            await c.post(f"{llm.ollama_url()}/api/generate", json={"model": MODEL, "keep_alive": 0})
+            await c.post(f"{vision_url()}/api/generate", json={"model": MODEL, "keep_alive": 0})
     except Exception:
         pass
 
@@ -117,7 +124,7 @@ async def _call(images: list, system: str, prompt: str, schema: dict, max_tokens
         # Ollama reuses an already-loaded copy whatever num_gpu says: evict a CPU-resident copy first
         try:
             async with httpx.AsyncClient(timeout=15) as c:
-                ps = (await c.get(f"{llm.ollama_url()}/api/ps")).json().get("models", [])
+                ps = (await c.get(f"{vision_url()}/api/ps")).json().get("models", [])
             if any(m.get("name") == MODEL and not m.get("size_vram") for m in ps):
                 await release_gpu()
         except Exception:
@@ -131,7 +138,7 @@ async def _call(images: list, system: str, prompt: str, schema: dict, max_tokens
             "messages": [{"role": "system", "content": system},
                          {"role": "user", "content": prompt, **({"images": [_jpeg(Path(p)) for p in images]} if images else {})}]}
     async with httpx.AsyncClient(timeout=TIMEOUT) as c:
-        r = await c.post(f"{llm.ollama_url()}/api/chat", json=body)
+        r = await c.post(f"{vision_url()}/api/chat", json=body)
         r.raise_for_status()
         return json.loads(r.json()["message"]["content"])
 
