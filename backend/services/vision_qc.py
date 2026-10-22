@@ -15,6 +15,7 @@ studio queue job running and >= 7.5 GB VRAM free, and the model is unloaded righ
 VISION_QC_GPU=false forces the CPU.
 The verdicts are advisory evidence for a gate with bounded regenerations; a human reviewer can accept a flagged frame.
 """
+import asyncio
 import base64
 import hashlib
 import io
@@ -85,10 +86,18 @@ async def _ask(images: list, system: str, prompt: str, schema: dict, max_tokens:
 
 async def _ask_once(images: list, system: str, prompt: str, schema: dict, max_tokens: int) -> dict:
     from services import studio_local
-    if not studio_local._GLOBAL.locked():
-        async with studio_local._GLOBAL:  # no StoryForge studio job (and its CPU-placement check) can start meanwhile
-            if await _gpu_free():
-                return await _call(images, system, prompt, schema, max_tokens, gpu=True)
+    # wait a little for the GPU instead of dropping to the CPU at once: an 8B vision call takes seconds on the A2 and
+    # minutes on the CPU; when the lock was momentarily held by a text call, render QC and scripts both ended up on
+    # the CPU beside an idle GPU (2026-10-22). A long holder (a clip, a stills batch) still sends QC to the CPU.
+    try:
+        await asyncio.wait_for(studio_local._GLOBAL.acquire(), timeout=float(os.environ.get("VISION_QC_GPU_WAIT_S", "120")))
+    except asyncio.TimeoutError:
+        return await _call(images, system, prompt, schema, max_tokens, gpu=False)
+    try:  # no StoryForge studio job (and its CPU-placement check) can start meanwhile
+        if await _gpu_free():
+            return await _call(images, system, prompt, schema, max_tokens, gpu=True)
+    finally:
+        studio_local._GLOBAL.release()
     return await _call(images, system, prompt, schema, max_tokens, gpu=False)
 
 

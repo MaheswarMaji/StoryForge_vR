@@ -331,6 +331,10 @@ async def _free_gpu_layers(model: str, num_ctx: int = 4096) -> int:
         from services import studio_local, studio_video
         if studio_local._GLOBAL.locked():
             return 0
+        if _call_priority() >= 2:  # new scripts / background: leave the GPU to a video being rendered
+            from db import db
+            if await db.jobs.count_documents({"type": {"$in": ["produce", "auto_repair"]}, "status": "running"}, limit=1):
+                return 0
         from services.studio_video import _read
         p = studio_video._paths()
         if any((_read(f) or {}).get("status") in ("queued", "running", "retry_pending") for f in p["jobs"].glob("*.json")):
