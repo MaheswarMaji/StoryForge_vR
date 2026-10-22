@@ -722,7 +722,7 @@ async def frame_gate(ctx, i, chunk, frame: Path, setp=None) -> dict:
             break
         step = None
         try:
-            if (not removals and studio_repair.available()
+            if (removals < 2 and studio_repair.available()  # one per extra figure, up to two
                     and any("extra or duplicated character" in str(x) for x in qc["issues"])):
                 removals += 1
                 loc = await vision_qc.locate_extra(story, chunk, frame)
