@@ -114,7 +114,9 @@ async def ask(prompt: str, images: list = None, schema: dict = None, system: str
         try:
             return await _paced_gemini(system or SYSTEM, prompt, images)
         except Exception as e:
-            print(f"[director] gemini unavailable ({str(e)[:120]})" + (" — deferring" if require_cloud else " — local model"), flush=True)
+            defer = require_cloud and not _local_creative_ok(images)
+            print(f"[director] gemini unavailable ({type(e).__name__}: {str(e)[:120]})"
+                  + (" — deferring" if defer else " — local model"), flush=True)
             if require_cloud and not _local_creative_ok(images):
                 raise CloudUnavailable(str(e)[:200])
     elif require_cloud and not _local_creative_ok(images):
