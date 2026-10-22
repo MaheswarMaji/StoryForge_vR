@@ -69,7 +69,7 @@ NARRATION (scene by scene):
 Return ONLY JSON: {{"emotion": {{"score": 0, "quote": ""}}, "stakes": {{...}}, "twist": {{...}}, "climax": {{...}},
 "novelty": {{...}}, "relatable": {{...}}, "rehook_scenes": [scene numbers]}}"""
     out = await director.ask(prompt, system="You are a strict, evidence-based content critic. JSON only.", schema=SCHEMA,
-                             local_session="editor")
+                             local_session="virality-critic")
     res = {}
     flat = {str(k).lower(): v for k, v in (out.items() if isinstance(out, dict) else [])}
     if isinstance(out.get("scores"), dict):

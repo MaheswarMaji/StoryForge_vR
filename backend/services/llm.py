@@ -314,7 +314,7 @@ _GEN_BOUNDS = {
 }
 
 
-CREATIVE_SESSIONS = {"script", "plan-cast", "director", "native-script", "asset-needs", "editor", "improve"}  # editor: its edits overwrite the Hindi narration — qwen2.5:14b mistranslated (शपथ for curse)
+CREATIVE_SESSIONS = {"script", "plan-cast", "director", "native-script", "asset-needs", "editor", "improve", "rewrite", "story-flow", "virality-critic"}  # editor: its edits overwrite the Hindi narration — qwen2.5:14b mistranslated (शपथ for curse)
 # (layers, GB of weights per layer, MB of KV cache per layer per 1k context tokens)
 _MODEL_LAYERS = {"qwen2.5:32b": (64, 0.31, 4), "qwen2.5:14b": (48, 0.19, 4), "qwen2.5:72b": (80, 0.59, 4),
                  "deepseek-r1:32b": (64, 0.31, 4), "llama3.1:8b": (32, 0.15, 4), "gemma3:27b": (62, 0.28, 8),

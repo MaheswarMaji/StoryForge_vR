@@ -748,7 +748,7 @@ Rules: each voiceover 15-30 words of natural spoken Hindi in Devanagari; every s
 moves the story forward; never repeat or paraphrase a line from the scenes before or after; no moralising, no lessons,
 no "this story teaches us", no calls to follow — the scenes after already contain the lesson and the call to action.
 Return ONLY JSON: {{"scenes": [{{"voiceover": "", "visual": "English description of the image", "cast": ["character ids visible"], "beat": "story|twist|climax|action"}}]}}"""
-    data = await director.ask(prompt, system=REWRITE_SYSTEM, local_session="script", require_cloud=True)
+    data = await director.ask(prompt, system=REWRITE_SYSTEM, local_session="rewrite", require_cloud=True)
     if isinstance(data, list):
         data = {"scenes": data}
     raw = data.get("scenes") or next((v for v in data.values() if isinstance(v, list) and v and isinstance(v[0], dict)), [])
@@ -789,7 +789,7 @@ async def story_flow_check(story: dict) -> dict:
 List the 6-10 key events of this story in the order they happen, each as a short English phrase (max 8 words).
 Return ONLY JSON: {{"events": ["...", "..."]}}""", system="You extract story structure precisely. JSON only.",
                             schema={"type": "object", "required": ["events"], "properties": {"events": {"type": "array", "items": {"type": "string"}}}},
-                            local_session="editor")
+                            local_session="story-flow")
     events = [str(e).strip() for e in ev.get("events") or [] if str(e).strip()][:12]
     if len(events) < 3:
         return {"ok": True, "problems": [], "skipped": "could not extract the source's events"}
@@ -805,7 +805,7 @@ For EVERY scene give the number of the key event it narrates, or 0 if it narrate
 general commentary, a lesson or a call to follow). Return ONLY JSON: {{"tags": [one integer per scene, {len(chunks)} in total]}}""",
                             system="You label scenes precisely. JSON only.",
                             schema={"type": "object", "required": ["tags"], "properties": {"tags": {"type": "array", "items": {"type": "integer"}}}},
-                            local_session="editor")
+                            local_session="story-flow")
     tags = [int(t) if str(t).lstrip("-").isdigit() else 0 for t in tg.get("tags") or []]
     if len(tags) != len(chunks):
         return {"ok": True, "problems": [], "skipped": f"labels for {len(tags)} of {len(chunks)} scenes", "events": events}

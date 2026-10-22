@@ -102,6 +102,10 @@ def analyse(story: dict) -> dict:
         q = {}
     if "offensive_terms" in q:
         checks.append(_check("respectful_language", False, f"slur/derogatory term in scenes {[i + 1 for i in q['offensive_terms']]}"))
+    if "sermon_padding" in q:
+        checks.append(_check("no_sermon_padding", False, f"{len(q['sermon_padding'])} preaching scenes instead of story"))
+    if "fragments" in q:
+        checks.append(_check("no_fragments", False, f"unfinished sentences in scenes {[i + 1 for i in q['fragments']][:8]}"))
     if "duplicate_voiceovers" in q:  # repeated narration is never ready to post (Muchukunda told its ending twice)
         checks.append(_check("no_repeated_narration", False,
                              f"scenes {[ (a + 1, b + 1) for a, b, *_ in q['duplicate_voiceovers']][:8]} repeat the same line"))

@@ -1787,6 +1787,57 @@ def _editor_approved(story) -> bool:
             and not ed.get("unavailable") and vs >= VIRAL_MIN)
 
 
+async def _auto_fix_script(story_id, story, set_story, setp):
+    """Rewrite ONLY the defective scenes before anything is drawn (owner 2026-10-23): a preaching tail (sermon padding),
+    the later copy of a repeated line, unfinished sentences. One bounded pass; the rest of the story is the context.
+    Runs inside the render job, so nothing else writes the script meanwhile (a separate rewrite was overwritten by a
+    render's editor pass)."""
+    import difflib
+    import tasks
+    from services import agents, director
+    chunks = story["script"]["chunks"]
+    q = tasks._script_quality_issues(story["script"], int(story.get("target_seconds") or 90))
+    spans = []
+    if q.get("sermon_padding"):
+        keep_tail = 2  # the lesson line and the call to follow stay
+        idx = [i for i in q["sermon_padding"] if i < len(chunks) - keep_tail]
+        if idx:
+            spans.append((min(idx), len(chunks) - keep_tail - 1, "Replace the preaching with more STORY: authentic later "
+                          "episodes or consequences of this legend, shown as events, building to the final lesson."))
+    for a, b, _ in q.get("duplicate_voiceovers") or []:
+        spans.append((b, b, f"Scene {b + 1} repeated scene {a + 1}; tell the next event of the story instead."))
+    for i in q.get("fragments") or []:
+        spans.append((i, i, f"Scene {i + 1} was an unfinished sentence; tell that moment in one or two complete sentences."))
+    if not spans:
+        return
+    merged = []
+    for lo, hi, why in sorted(spans):
+        if merged and lo <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], hi), merged[-1][2] + " " + why)
+        else:
+            merged.append((lo, hi, why))
+    for lo, hi, why in merged[:4]:
+        await setp(3, f"Fixing scenes {lo + 1}-{hi + 1} before drawing ({why[:60]})")
+        try:
+            new = await agents.rewrite_scenes(story, lo, hi, why)
+            others = [c.get("voiceover", "") for i, c in enumerate(chunks) if not lo <= i <= hi]
+            if any(difflib.SequenceMatcher(None, n["voiceover"], o).ratio() > 0.7 for n in new for o in others) \
+                    or any(tasks.SERMON.search(n["voiceover"]) for n in new):
+                print(f"[pipeline] auto-fix of scenes {lo + 1}-{hi + 1} rejected (repeats or preaches)", flush=True)
+                continue
+            await director.storyboard(story, new)
+            scene_direction.reconcile_cast(story, new)
+            for k, n in enumerate(new):
+                old = chunks[lo + k]
+                chunks[lo + k] = {**{x: old.get(x) for x in ("emotion", "camera") if old.get(x)}, **n}
+            _invalidate_caches(story_id, set(range(lo, hi + 1)))
+            print(f"[pipeline] auto-fixed scenes {lo + 1}-{hi + 1} of {story_id}", flush=True)
+        except Exception as e:
+            print(f"[pipeline] auto-fix of scenes {lo + 1}-{hi + 1} failed: {str(e)[:160]}", flush=True)
+    story["script"]["chunks"] = chunks
+    await set_story(script=story["script"])
+
+
 class StoryRejected(RuntimeError):
     """The storyline is broken beyond a targeted fix: the story goes back for a fresh script, nothing is rendered."""
 
@@ -1797,6 +1848,8 @@ async def _story_gate(story_id, story, set_story, setp, fix: bool = True):
     and a re-check; still broken → StoryRejected (the autopilot writes a fresh script once). Stores script.flow and
     script.viral_score (virality v2)."""
     from services import agents, director, virality
+    if fix:
+        await _auto_fix_script(story_id, story, set_story, setp)
     await setp(3, "Storyline check")
     if os.environ.get("STORY_FLOW_GATE", "1") == "0":
         flow = {"ok": True, "problems": [], "skipped": "STORY_FLOW_GATE=0"}
