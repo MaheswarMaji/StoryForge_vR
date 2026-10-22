@@ -73,8 +73,8 @@ def analyse(story: dict) -> dict:
     lv = float(lufs[-1]) if lufs else None
     checks.append(_check("loudness", lv is not None and -20 <= lv <= -11, f"{lv} LUFS (target ≈ -14…-16)", blocking=False))
     target = float(story.get("target_seconds") or 0)
-    checks.append(_check("duration", not target or 0.6 * target <= dur <= 1.5 * target, f"{dur:.0f}s for a {target:.0f}s target",
-                         blocking=False))
+    checks.append(_check("duration", not target or 0.6 * target <= dur <= 1.5 * target, f"{dur:.0f}s for a {target:.0f}s target"))
+    # blocking since 2026-10-22: Nahusha passed at 92 s for a 420 s target
     # per-scene QC the pipeline recorded
     fq = m.get("frame_qc") or {}
     bad = sorted(int(k) + 1 for k, v in fq.items() if not v.get("ok", True))
@@ -113,8 +113,8 @@ def analyse(story: dict) -> dict:
     if "factual_ok" in ed:
         checks.append(_check("fact_check", ed.get("factual_ok") is not False,
                              "editor confirms the facts" if ed.get("factual_ok") is not False
-                             else f"editor still flags facts after {'two passes' if ed.get('second_pass') else 'one pass'}",
-                             blocking=False))
+                             else f"editor still flags facts after {'two passes' if ed.get('second_pass') else 'one pass'}"))
+        # blocking since 2026-10-22: a mythology video with a known factual error is not ready to post
     blocking = [c for c in checks if c["blocking"] and not c["ok"]]
     score = round(100 * sum(c["ok"] for c in checks) / max(1, len(checks)))
     short_i = [int(x) for x in short]
