@@ -74,18 +74,52 @@ def direction(story: dict, chunk: dict) -> str:
     # (the multi-shot split even keeps the parent's blocking — "standing" — under shot text that says "bowing").
     staged = "staging:" in str(chunk.get("video_prompt") or "").lower()
     pos = POSITIONS.get(len(chars)) or [f"position {k + 1} from the left" for k in range(len(chars))]
-    parts = [f"{c.get('name')}{'' if staged else ' ' + pos[k]} (drawn once) — {signature(c)}" for k, c in enumerate(chars)]
-    head = (f"Exactly {len(chars)} character{'s' if len(chars) > 1 else ''} in the picture: " if not allows_extras(chunk)
+    # identity is short here: the per-character reference images carry the faces; long repeated descriptions buried
+    # the action and the staging (2026-10-22)
+    parts = [f"{c.get('name')}{'' if staged else ' ' + pos[k]} (once) — {signature(c, 120)}" for k, c in enumerate(chars)]
+    head = (f"Exactly {len(chars)} character{'s' if len(chars) > 1 else ''}: " if not allows_extras(chunk)
             else f"Main character{'s' if len(chars) > 1 else ''}: ")
-    tail = "" if allows_extras(chunk) else (" No other people, no duplicate of any character, nobody in the background."
-                                            if len(chars) > 1 else " No other people.")
-    return head + "; ".join(parts) + "." + tail + " " + STAGING[min(len(chars), 2)] + NO_TEXT
+    tail = "" if allows_extras(chunk) else " Nobody else in the picture."
+    return composition(story, chunk) + " " + head + "; ".join(parts) + "." + tail + NO_TEXT
+
+
+def composition(story: dict, chunk: dict) -> str:
+    """Concrete, POSITIVE camera geometry for the shot (who faces whom, profile / three-quarter, who is nearer the
+    camera). Negations ("not standing in a row, nobody poses for the camera") were ignored by the image model and
+    two-character shots kept coming out as a line-up facing the viewer (owner review 2026-10-22)."""
+    chars = cast_chars(story, chunk)
+    names = [c.get("name") for c in chars]
+    shot = str(chunk.get("shot") or "")
+    if not names:
+        return ""
+    if len(names) == 1:
+        a = names[0]
+        if shot in ("close", "extreme_close"):
+            return f"Composition: tight on {a}'s face in three-quarter view, eyes turned to the side, lit from one side."
+        return (f"Composition: {a} seen in three-quarter view from the side, absorbed in the action, gaze directed "
+                "at something inside the scene, body in motion.")
+    a, b = names[0], names[1]
+    if "staging:" in str(chunk.get("video_prompt") or "").lower():
+        # positions and depth come from the shot's Staging alone (a second placement makes the model draw people
+        # twice); add only orientation and gaze
+        return (f"Composition: everyone seen from the side in profile or three-quarter view, bodies turned towards "
+                f"each other and eyes on each other as staged, hands mid-gesture; the camera watches them, nobody "
+                "looks into it.")
+    rest = f" {', '.join(names[2:])} further back, turned towards them." if len(names) > 2 else ""
+    if shot in ("over_shoulder",):
+        return (f"Composition: over-the-shoulder view — the back of {a}'s head and shoulder large in the foreground "
+                f"edge, {b} facing {a} in the middle distance, the two looking at each other.{rest}")
+    if shot in ("close", "extreme_close"):
+        return (f"Composition: close two-shot in profile — {a} and {b} face to face, noses pointing at each other, "
+                f"{a} nearer the camera and partly out of focus, {b} sharp.{rest}")
+    return (f"Composition: side view — {a} and {b} in profile or three-quarter view facing each other and looking "
+            f"into each other's eyes, {a} nearer the camera and overlapping {b}, who stands further back; their "
+            f"bodies turned towards each other, hands mid-gesture.{rest}")
 
 
 # Without this every still came out as a full-length line-up posing at the camera (owner review 2026-10-22).
-STAGING = {1: "Caught in the middle of the action, body turned three-quarters, not posing for the camera.",
-           2: "They are acting with each other — facing and reacting to one another, mid-gesture, at different depths "
-              "of the frame; not standing in a row, nobody poses for or stares at the camera."}
+STAGING = {1: "Caught in the middle of the action, body turned three-quarters.",
+           2: "They act with each other, facing and reacting to one another, mid-gesture, at different depths."}
 NO_TEXT = " No text, letters, titles or watermarks anywhere in the picture."
 
 

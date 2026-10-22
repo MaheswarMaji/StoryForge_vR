@@ -5,6 +5,7 @@ Each script chunk may carry
   "camera" — movement of the CLIP (CAMERAS); Ken Burns / parallax implement the 2-D subset, AI clip models get the text.
 The script writer picks both; the owner overrides them per scene in the director panel.
 """
+import re
 
 SHOTS = {
     "wide": "Wide establishing shot, figures small in a vast setting",
@@ -12,7 +13,7 @@ SHOTS = {
     "medium": "Medium shot, figures framed from the waist up",
     "close": "Close-up on the main character's face and expression",
     "extreme_close": "Extreme close-up on one telling detail",
-    "low_angle": "Low-angle shot looking up at the figures, heroic and towering",
+    "low_angle": "Low-angle shot, camera close to the ground looking up at the scene",
     "high_angle": "High-angle shot looking down on the scene",
     "over_shoulder": "Over-the-shoulder shot from behind one figure towards the other",
     "birds_eye": "Bird's-eye view straight down from above",
@@ -44,7 +45,15 @@ def shot_text(chunk: dict) -> str:
 
 def with_shot(chunk: dict, prompt: str) -> str:
     """Image prompt with the scene's framing first (models weight the opening words most)."""
+    prompt = neutral_framing(prompt)
     return f"{shot_text(chunk)}{prompt}" if shot_text(chunk) and not prompt.startswith(shot_text(chunk)) else prompt
+
+
+def neutral_framing(text: str) -> str:
+    """Camera wording carries no pose: "heroic and towering" / "X towering in the moment of action" (older scripts)
+    contradicted a staged "kneeling" and the model drew the character twice, standing and kneeling (2026-10-22)."""
+    text = re.sub(r"\s*towering(?= in the moment of action)", "", str(text or ""))
+    return text.replace("looking up at the figures, heroic and towering", "camera close to the ground looking up at the scene")
 
 
 def kenburns(camera: str) -> str:

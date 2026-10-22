@@ -54,7 +54,7 @@ def smart_plan(chunk: dict, characters: dict) -> list:
     lead = characters.get(cast[0], {}).get("name") if cast else ""
     second = "low_angle" if beat in ("climax", "action") else "close"
     focus = (f"{lead}'s face and {chunk.get('emotion') or 'intense'} expression" if lead and second == "close"
-             else f"{lead} towering in the moment of action" if lead else "the key detail of the action")
+             else f"{lead} in the moment of action" if lead else "the key detail of the action")  # no pose words
     return [{"shot": chunk.get("shot") if chunk.get("shot") in ("wide", "full") else "wide", "camera": "zoom_in",
              "focus": "the whole scene and its setting"},
             {"shot": second, "camera": "static" if second == "close" else "zoom_in", "focus": focus}]
