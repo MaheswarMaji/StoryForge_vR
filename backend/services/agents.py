@@ -190,15 +190,21 @@ Story:
 {seed_block}
 
 Rules:
-- Include only people visible in at least one scene.
+- Include only people visible in at least one scene (and an animal that plays a role, e.g. a talking mongoose).
 - Do NOT include the narrator, off-screen voices, or people merely mentioned in dialogue.
-- Include the antagonist and any supporting characters who share a scene.
+- Include the antagonist and any supporting characters who share a scene, and a disguised god or guest as his own entry.
+- ONE ENTRY PER INDIVIDUAL — never a group: "a Brahmin family" becomes the Brahmin, his wife, his son and his
+  daughter-in-law, each with an own id; "the Pandavas" become five entries; a crowd is not a character.
 - Each "id" is a short lowercase identifier (letters, digits, underscores) unique within the list.
-- Each "description" is a dense VISUAL description: age, face, hair, clothing colors, build, accessories.
-
+- Each "description" makes the character VISUALLY UNMISTAKABLE from every other character in this list: gender and age
+  in years, skin tone, face (beard / moustache / clean-shaven, eyes, distinguishing marks), hair (colour, length,
+  style), build, and a costume COLOUR PALETTE that no other character shares, plus one signature accessory. Two
+  elderly sages must still differ clearly (e.g. one bald with a short grey beard in ochre, the other with matted
+  black-grey hair, long white beard and a deer-skin wrap).
+{nudge}
 Return ONLY JSON: {{"characters": [{{"id": "...", "name": "...", "description": "..."}}]}}"""
 
-    data = await ask_json(CAST_PLAN_SYSTEM, prompt, session="plan-cast", fast=True)
+    data = await _plan_cast_call(story, prompt.replace("{nudge}", ""))
     cost = estimate_llm_cost(prompt, json.dumps(data, ensure_ascii=False))
     roster = [c for c in (data.get("characters") or [])
               if isinstance(c, dict)
@@ -207,7 +213,52 @@ Return ONLY JSON: {{"characters": [{{"id": "...", "name": "...", "description": 
               and isinstance(c.get("description"), str) and c["description"].strip()]
     if not roster:
         roster = seeded
+    problems = cast_issues(roster)
+    if problems:  # one corrective round with the problems named
+        print(f"[script] cast plan problems: {problems}", flush=True)
+        data2 = await _plan_cast_call(story, prompt.replace(
+            "{nudge}", "PREVIOUS ATTEMPT WAS REJECTED: " + "; ".join(problems) + ". Fix exactly these points.\n"))
+        roster2 = [c for c in (data2.get("characters") or []) if isinstance(c, dict) and str(c.get("id") or "").strip()
+                   and str(c.get("name") or "").strip() and str(c.get("description") or "").strip()]
+        if roster2 and len(cast_issues(roster2)) < len(problems):
+            roster = roster2
     return roster, cost
+
+
+async def _plan_cast_call(story: dict, prompt: str) -> dict:
+    """Cast planning needs judgment: the director's model; local only for short user stories (a local fast model gave
+    look-alike sages and a one-entry 'Brahmin family', 2026-10-22)."""
+    from services import director
+    long_or_auto = int(story.get("target_seconds") or 90) >= 150 or story.get("autopilot")
+    try:
+        return await director.ask(prompt, system=CAST_PLAN_SYSTEM, local_session="plan-cast", require_cloud=bool(long_or_auto))
+    except director.CloudUnavailable:
+        raise
+    except Exception:
+        return await ask_json(CAST_PLAN_SYSTEM, prompt, session="plan-cast", fast=True)
+
+
+def cast_issues(roster: list) -> list:
+    """Deterministic distinctness check of a planned cast."""
+    import difflib
+    import re
+    from services import scene_direction
+    out = []
+    for c in roster:
+        if scene_direction.is_group(c):
+            out.append(f"'{c.get('name')}' is a group — list each member as an individual")
+        d = str(c.get("description") or "").lower()
+        if not scene_direction.is_animal(c) and not re.search(r"\b(man|woman|boy|girl|male|female|king|queen|prince|"
+                                                              r"princess|god|goddess|sage|he|she|his|her|demon)\b", d):
+            out.append(f"'{c.get('name')}' has no gender")
+        if not scene_direction.is_animal(c) and not re.search(r"\d|young|old|elderly|middle-aged|child|teen|aged|youth", d):
+            out.append(f"'{c.get('name')}' has no age")
+    strip = lambda c: re.sub(re.escape(str(c.get("name") or "")), "", str(c.get("description") or ""), flags=re.I).lower()
+    for i, a in enumerate(roster):
+        for b in roster[i + 1:]:
+            if difflib.SequenceMatcher(None, strip(a), strip(b)).ratio() > 0.6:
+                out.append(f"'{a.get('name')}' and '{b.get('name')}' are described almost identically — make them clearly different")
+    return out[:8]
 
 
 # ── Script writing (Phase 2 of script generation) ────────────────────────────
@@ -334,7 +385,7 @@ Return ONLY valid JSON."""
         # long-form (3-4 min, ~21 scenes): the director's model writes faster and better Hindi than the local 14B on
         # CPU, whose output cap would cut a 21-scene script mid-way; local stays the fallback (director.ask)
         from services import director
-        data = await director.ask(prompt, system=SCRIPT_SYSTEM, local_session="script")
+        data = await director.ask(prompt, system=SCRIPT_SYSTEM, local_session="script", require_cloud=True)
     else:
         data = await ask_json(SCRIPT_SYSTEM, prompt, session="script")
     data = normalize_script(data, story)

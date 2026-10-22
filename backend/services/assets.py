@@ -332,3 +332,35 @@ def match_background(text: str, style: str):
             if s > score:
                 best, score = (category, slug), s
     return best if score >= 2 else None
+
+
+
+async def render_now(owner: str, items: list, timeout_min: int = 60) -> dict:
+    """Render a few images NOW in one ComfyUI session at high priority (character portraits at the start of a render).
+    items: [{"id", "prompt", "width", "height", "seed"}] → {id: Path}. Raises on failure."""
+    import asyncio
+    import time as _time
+    from services import studio_local
+    from services.studio_video import _read, _release_comfy, _write
+    p = _paths()
+    bid = f"sf_cast_{owner}_{hashlib.sha1(json.dumps(items, sort_keys=True).encode()).hexdigest()[:8]}"
+    out = p["out"] / bid
+    spec_file, job_file = p["specs"] / f"{bid}.spec.json", p["jobs"] / f"{bid}.json"
+    async with studio_local._GLOBAL:
+        if not _read(job_file) and not (out / "assets.json").exists():
+            await _release_comfy(None)
+            spec_file.write_text(json.dumps({"out_dir": str(out), "items": items}, indent=2, ensure_ascii=False))
+            _write(job_file, {"id": bid, "priority": 1, "spec_path": str(spec_file),
+                              "spec_sha256": hashlib.sha256(spec_file.read_bytes()).hexdigest(), "n_images": len(items),
+                              "est_min": 1 + len(items), "depends_on": [], "status": "queued", "source": "storyforge",
+                              "out_dir": str(out), "cmd": [str(p["python"]), str(p["tool"]), "--spec", str(spec_file)],
+                              "name_prefix": "asset_", "qc": [], "notes": f"StoryForge cast portraits ({len(items)})"})
+        deadline = _time.monotonic() + timeout_min * 60
+        while not (out / "assets.json").exists():
+            st = (_read(job_file) or {}).get("status")
+            if st in ("failed", "blocked", "cancelled") or str(st).startswith("refused") or _time.monotonic() > deadline:
+                raise RuntimeError(f"cast portrait job {bid} ended as {st}")
+            if st != "running":
+                await _release_comfy(None)
+            await asyncio.sleep(10)
+    return {it["id"]: out / f"{it['id']}.png" for it in items if (out / f"{it['id']}.png").exists()}

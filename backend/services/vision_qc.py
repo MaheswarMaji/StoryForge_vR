@@ -27,7 +27,7 @@ import httpx
 MODEL = os.environ.get("VISION_QC_MODEL", "qwen3-vl:8b-instruct")
 TIMEOUT = float(os.environ.get("VISION_QC_TIMEOUT_SECONDS", "900"))
 RULES_VERSION = "r2"  # deterministic rules only (group/animal/public-setting aware since 2026-10-21): re-judges cached descriptions
-VERSION = "v7"  # v7 (2026-10-21): per-scene figure count + arms rule. Bump to invalidate cached verdicts when the prompts change
+VERSION = "v8"  # v8 (2026-10-22): ≤6 described figures + background group (crowded scenes overflowed the reply)  # v7 (2026-10-21): per-scene figure count + arms rule. Bump to invalidate cached verdicts when the prompts change
 
 
 def enabled() -> bool:
@@ -147,14 +147,18 @@ DESCRIBE_SCHEMA = {"type": "object", "required": ["figures"], "properties": {"fi
     "type": "object", "required": _FIELDS, "properties": {k: {"type": "string"} for k in _FIELDS}}}}}
 DESCRIBE_SYSTEM = ("You describe images precisely and literally, like a police sketch artist. You never guess who a figure "
                    "is; you only describe what is drawn.")
-DESCRIBE_PROMPT = ("Describe EVERY human or human-bodied figure in this image, left to right, including partly visible ones. "
+DESCRIBE_PROMPT = ("Describe the human or human-bodied figures in this image, left to right, including partly visible ones "
+                   "— at most the 6 most prominent; if there are more, add ONE final entry with position \"background group\" "
+                   "summarising the rest in a few words. Keep every field short. "
                    "For each: position; HEAD (exactly what kind of head: human head, elephant head with trunk, animal head, "
                    "more than one head, etc.); face; skin colour; hair; costume; ARMS (how many arms are drawn, as a number); "
                    "what each hand holds, and what it rides. Be literal.")
 
 
 async def describe(image: Path) -> list:
-    return (await _ask([image], DESCRIBE_SYSTEM, DESCRIBE_PROMPT, DESCRIBE_SCHEMA, max_tokens=900)).get("figures") or []
+    figs = (await _ask([image], DESCRIBE_SYSTEM, DESCRIBE_PROMPT, DESCRIBE_SCHEMA, max_tokens=1600)).get("figures") or []
+    # the summarised background group is not a figure for the counting rules
+    return [f for f in figs if "background group" not in str(f.get("position") or "").lower()]
 
 
 # ---------- 2. judge (text only) ----------

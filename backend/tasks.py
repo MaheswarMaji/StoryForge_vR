@@ -485,7 +485,62 @@ async def _apply_character_library(story_id: str):
         print(f"[script] character library apply failed: {str(e)[:140]}", flush=True)
 
 
+async def _make_titles(script: dict) -> dict:
+    """A script without a title (2026-10-22: autopilot videos showed up untitled): ask for one, else use the hook."""
+    chunks = script.get("chunks") or []
+    lines = " ".join(str(c.get("voiceover") or "") for c in chunks[:4])[:900]
+    try:
+        from services import director
+        out = await director.ask("Give a short, catchy title for this mythology video, in Hindi (Devanagari) and English. "
+                                 f"Opening narration: {lines}\nReturn ONLY JSON: {{\"title_hindi\": \"\", \"title_english\": \"\"}}")
+        t = {k: str(out.get(k) or "").strip()[:120] for k in ("title_hindi", "title_english") if str(out.get(k) or "").strip()}
+        if t:
+            return t
+    except Exception:
+        pass
+    hook = " ".join(str((chunks[0] if chunks else {}).get("voiceover") or "").split()[:8]).strip(" ?।,")
+    return {"title_hindi": hook} if hook else {}
+
+
+class ScriptDeferred(Exception):
+    """The strong model is unavailable: wait and retry instead of writing a degraded script."""
+
+
+class ScriptRejected(Exception):
+    """The script failed the blocking quality gates after its corrective rewrite."""
+
+
+def _must_not_degrade(story: dict, e: Exception) -> bool:
+    from services import director
+    return isinstance(e, director.CloudUnavailable) or bool(story.get("autopilot")) or int(story.get("target_seconds") or 90) >= 150
+
+
 async def run_script_job(job, setp):
+    """Wrapper: a deferred script waits (the story returns to draft; autopilot retries), a rejected one is never
+    rendered — both are reported, neither falls back to a weaker script."""
+    story_id = job["ref_id"]
+    try:
+        await _run_script_job(job, setp)
+    except ScriptDeferred as e:
+        n = int(((await db.stories.find_one({"_id": story_id}, {"script_deferrals": 1})) or {}).get("script_deferrals") or 0) + 1
+        await db.stories.update_one({"_id": story_id}, {"$set": {
+            "status": "draft", "stage": f"Waiting for the script model — retried automatically ({str(e)[:120]})",
+            "script_deferred_at": utcnow(), "script_deferrals": n}})
+        print(f"[script] deferred {story_id} (#{n}): {e}", flush=True)
+    except ScriptRejected as e:
+        await db.stories.update_one({"_id": story_id}, {"$set": {
+            "status": "script_failed", "stage": f"Script rejected by the quality gates: {str(e)[:300]}"}})
+        print(f"[script] REJECTED {story_id}: {e}", flush=True)
+        try:
+            import health
+            s = await db.stories.find_one({"_id": story_id}, {"title_english": 1, "title_hindi": 1, "autopilot": 1})
+            health.telegram(f"🚫 StoryForge script rejected (not rendered): {s.get('title_hindi') or s.get('title_english') or story_id}\n{str(e)[:400]}"
+                            + ("\nAutopilot will re-script it once, then drop the topic." if s.get("autopilot") else ""))
+        except Exception:
+            pass
+
+
+async def _run_script_job(job, setp):
     story_id = job["ref_id"]
     story = await db.stories.find_one({"_id": story_id})
     if not story:
@@ -505,6 +560,8 @@ async def run_script_job(job, setp):
         roster, plan_cost = await agents.plan_cast(story, channel or {})
         cost += plan_cost
     except Exception as e:
+        if _must_not_degrade(story, e):
+            raise ScriptDeferred(f"cast planning: {str(e)[:160]}")
         print(f"[script] cast planning failed ({str(e)[:140]}) — "
               f"using the seeded roster only", flush=True)
         roster = [c for c in (story.get("characters") or [])
@@ -530,6 +587,8 @@ async def run_script_job(job, setp):
             roster=roster)
         cost += write_cost
     except Exception as e:
+        if _must_not_degrade(story, e):
+            raise ScriptDeferred(f"script writing: {str(e)[:160]}")
         print(f"[script] LLM write failed ({str(e)[:140]}) — "
               f"building a minimal script from story fields", flush=True)
         script = _fallback_script(story)
@@ -618,6 +677,22 @@ async def run_script_job(job, setp):
         actual, lo, hi = quality["chunk_count_out_of_range"]
         print(f"[script] WARNING: {actual} chunks outside expected {lo}..{hi}",
               flush=True)
+    # ── Blocking gates (2026-10-22): a script that still fails these after its rewrite is never rendered ─────
+    blocking = []
+    if quality.get("chunk_count_out_of_range"):
+        actual, lo, hi = quality["chunk_count_out_of_range"]
+        if actual < 0.75 * lo or actual > 1.35 * hi:
+            blocking.append(f"{actual} scenes for a {int(story.get('target_seconds') or 90)} s video (expected {lo}-{hi})")
+    for k, why in (("wrong_script", "narration not in the language's own script"), ("no_lesson", "no lesson"),
+                   ("too_many_lessons", "more than two lesson scenes"), ("offensive_terms", "slur / derogatory term"),
+                   ("repetitive_visuals", "repetitive scene visuals")):
+        if quality.get(k):
+            blocking.append(why)
+    cast_bad = [x for x in agents.cast_issues(characters) if "group" in x or "almost identically" in x]
+    if cast_bad:
+        blocking.append("cast: " + "; ".join(cast_bad[:3]))
+    if blocking:
+        raise ScriptRejected("; ".join(blocking))
 
     # ── Cast follows the scene prompt (review 2026-10-21: a prompt about Kartikeya had cast Ganesha/Parvati/Shiva) ──
     from services import scene_direction
@@ -695,6 +770,8 @@ async def run_script_job(job, setp):
     _apply_multishot(story, script, characters)
     titles = {k: str(script.get(k) or "")[:200] for k in ("title_hindi", "title_english")
               if script.get(k) and not story.get(k)}  # untitled (autopilot / prompt) stories take the script's title
+    if not (story.get("title_hindi") or story.get("title_english") or titles):
+        titles = await _make_titles(script)
     update = {
         **titles,
         "script": script,

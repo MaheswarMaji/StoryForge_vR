@@ -76,13 +76,49 @@ def _jpeg(path) -> bytes:
         return b.getvalue()
 
 
-async def ask(prompt: str, images: list = None, schema: dict = None, system: str = None, local_session: str = "director") -> dict:
-    """Director call: Gemini when enabled and under the daily cap, else local. Raises when everything fails."""
+class CloudUnavailable(RuntimeError):
+    """The strong model is unavailable and the caller asked not to degrade to a local model (it defers instead)."""
+
+
+_LAST_CALL = [0.0]
+MIN_INTERVAL = float(os.environ.get("DIRECTOR_MIN_INTERVAL_S", "6"))   # ≤ ~10 calls/min: bursts tripped Gemini's 429s
+
+
+async def _paced_gemini(system: str, prompt: str, images: list = None) -> dict:
+    """Gemini with pacing and patient 429/503 back-off (15 s, 45 s, 120 s) before giving up."""
+    import asyncio
+    import time
+    last = None
+    for wait in (0, 15, 45, 120):
+        if wait:
+            await asyncio.sleep(wait)
+        gap = MIN_INTERVAL - (time.monotonic() - _LAST_CALL[0])
+        if gap > 0:
+            await asyncio.sleep(gap)
+        _LAST_CALL[0] = time.monotonic()
+        try:
+            return await _gemini(system, prompt, images)
+        except Exception as e:
+            last = e
+            if not any(c in str(e) for c in ("429", "503", "500", "high demand", "RESOURCE_EXHAUSTED")):
+                break
+    raise RuntimeError(str(last)[:300])
+
+
+async def ask(prompt: str, images: list = None, schema: dict = None, system: str = None, local_session: str = "director",
+              require_cloud: bool = False) -> dict:
+    """Director call: Gemini (paced, patient back-off) when enabled and under the daily cap; else the local models —
+    unless require_cloud, for creative work where a local fallback produced unusable output (2026-10-22: 9-scene
+    Hinglish scripts for 7-minute targets, look-alike casts): then CloudUnavailable, and the caller defers."""
     if MODE == "gemini" and await _count_call():
         try:
-            return await _gemini(system or SYSTEM, prompt, images)
+            return await _paced_gemini(system or SYSTEM, prompt, images)
         except Exception as e:
-            print(f"[director] gemini unavailable ({str(e)[:120]}) — local model", flush=True)
+            print(f"[director] gemini unavailable ({str(e)[:120]})" + (" — deferring" if require_cloud else " — local model"), flush=True)
+            if require_cloud:
+                raise CloudUnavailable(str(e)[:200])
+    elif require_cloud:
+        raise CloudUnavailable("director model off or over its daily cap")
     if images:
         from services import vision_qc
         return await vision_qc._ask(images, SYSTEM, prompt, schema or {"type": "object"}, max_tokens=500)

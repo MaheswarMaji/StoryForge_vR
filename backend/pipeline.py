@@ -696,11 +696,18 @@ async def frame_gate(ctx, i, chunk, frame: Path, setp=None) -> dict:
             await setp(None, f"Scene {i + 1}: {text}")
 
     while True:
-        try:
-            qc = await vision_qc.frame_check(story, chunk, frame)
-        except Exception as e:
-            print(f"[pipeline] frame QC unavailable for scene {i + 1}: {str(e)[:160]}", flush=True)
-            return {"ok": True, "skipped": True, "error": str(e)[:200], "actions": actions}
+        qc, err = None, None
+        for wait in (0, 45, 120):  # 2026-10-22: QC was skipped (fail-open) on 6/10 scenes under CPU load — be patient
+            if wait:
+                await asyncio.sleep(wait)
+            try:
+                qc = await vision_qc.frame_check(story, chunk, frame)
+                break
+            except Exception as e:
+                err = e
+        if qc is None:
+            print(f"[pipeline] frame QC unavailable for scene {i + 1}: {str(err)[:160]}", flush=True)
+            return {"ok": True, "skipped": True, "error": str(err)[:200], "actions": actions}
         if qc["ok"]:
             break
         print(f"[pipeline] scene {i + 1} failed character QC ({'; '.join(qc['issues'])[:200]})", flush=True)
@@ -1189,6 +1196,16 @@ async def produce_video(story_id: str, setp, job_id=""):
         from services import asset_needs
         await setp(4, "Asset library: matching locations and elements")
         await asset_needs.prepare(story, story["script"]["chunks"])
+        # every character built distinctly BEFORE any scene (owner review 2026-10-22)
+        from services import cast_builder
+        try:
+            async def _cast_note(text):
+                await setp(5, text)
+                await set_story(stage=text)
+            built = await cast_builder.build(story, note=_cast_note)
+            print(f"[pipeline] cast built for {story_id}: {built}", flush=True)
+        except Exception as e:
+            print(f"[pipeline] cast portraits not built ({str(e)[:200]}) — the stills batch designs them", flush=True)
 
     if story.get("characters"):
         need_fix = any(isinstance(ch, dict) and not ch.get("cast")
@@ -1499,7 +1516,7 @@ async def quality_gate(story_id: str, content_block: bool = False, allow_repair:
     else:
         why = "; ".join(f"{c['name']}: {c['detail']}" for c in rep["checks"] if c["blocking"] and not c["ok"])
         todo = rep.get("repair") or {}
-        if allow_repair and repairs < AUTO_REPAIR_MAX and (todo.get("visual") or todo.get("voice")):
+        if allow_repair and repairs < AUTO_REPAIR_MAX and (todo.get("visual") or todo.get("voice") or todo.get("recheck")):
             upd.update({"status": "needs_rework", "stage": f"Quality gate: {why[:200]} — automatic repair queued",
                         "media.auto_repairs": repairs + 1})
             await db.stories.update_one({"_id": story_id}, {"$set": upd})
@@ -1517,6 +1534,21 @@ async def auto_repair(story_id: str, setp, repair: dict):
     """Re-make the scenes the quality gate failed (fresh still + animation with the scene direction, or new narration),
     then run the gate again without a further repair."""
     visual, voice = list(repair.get("visual") or []), list(repair.get("voice") or [])
+    recheck = [i for i in (repair.get("recheck") or []) if i not in visual]
+    if recheck:  # scenes whose character QC never ran: check them now; only real failures get re-made
+        from services import vision_qc
+        story = await _load_story(story_id)
+        chunks = (story.get("script") or {}).get("chunks") or []
+        for i in recheck:
+            try:
+                qc = await vision_qc.frame_check(story, chunks[i], MEDIA_ROOT / "frames" / story_id / f"{i:02d}.png")
+                await db.stories.update_one({"_id": story_id}, {"$set": {f"media.frame_qc.{i}": {
+                    "ok": qc["ok"], "issues": qc["issues"], "advisory": qc.get("advisory", []), "attempts": 0,
+                    "actions": ["re-checked by auto-repair"]}}})
+                if not qc["ok"]:
+                    visual.append(i)
+            except Exception as e:
+                print(f"[pipeline] auto-repair QC re-check of scene {i + 1} failed: {str(e)[:160]}", flush=True)
     n = len(visual) + len(voice)
     for k, (i, kind) in enumerate([(i, "visual") for i in visual] + [(i, "voice") for i in voice]):
         await setp(5 + int(85 * k / max(1, n)), f"Auto-repair {k + 1}/{n}: scene {i + 1} ({kind})")

@@ -81,8 +81,7 @@ def analyse(story: dict) -> dict:
     skipped = sorted(int(k) + 1 for k, v in fq.items() if v.get("skipped"))
     if mode != "stock":
         checks.append(_check("character_qc", not bad, f"failed scenes {bad}" if bad else f"{len(fq)} scenes passed"))
-        checks.append(_check("character_qc_ran", not skipped, f"QC skipped on scenes {skipped}" if skipped else "ran on every scene",
-                             blocking=False))
+        checks.append(_check("character_qc_ran", not skipped, f"QC skipped on scenes {skipped}" if skipped else "ran on every scene"))
     vq = m.get("voice_qc") or {}
     vbad = sorted(int(k) + 1 for k, v in vq.items() if not v.get("ok", True))
     checks.append(_check("narration_qc", not vbad, f"unintelligible narration in scenes {vbad}" if vbad
@@ -122,7 +121,8 @@ def analyse(story: dict) -> dict:
     return {"ok": not blocking, "score": score, "checks": checks, "blocking": [c["name"] for c in blocking],
             "failed_scenes": sorted(set(bad + vbad)),
             # what an automatic repair would re-make (0-based scene indices)
-            "repair": {"visual": sorted({b - 1 for b in bad} | set(short_i)), "voice": sorted({b - 1 for b in vbad} - {b - 1 for b in bad})}}
+            "repair": {"visual": sorted({b - 1 for b in bad} | set(short_i)), "voice": sorted({b - 1 for b in vbad} - {b - 1 for b in bad}),
+                       "recheck": sorted(b - 1 for b in skipped)}}
 
 
 async def run(story: dict) -> dict:

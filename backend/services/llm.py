@@ -314,7 +314,42 @@ _GEN_BOUNDS = {
 }
 
 
+CREATIVE_SESSIONS = {"script", "plan-cast", "director", "native-script", "asset-needs"}
+_MODEL_LAYERS = {"qwen2.5:32b": (64, 0.31), "qwen2.5:14b": (48, 0.19), "qwen2.5:72b": (80, 0.59),
+                 "deepseek-r1:32b": (64, 0.31), "llama3.1:8b": (32, 0.15)}
+
+
+async def _free_gpu_layers(model: str) -> int:
+    """Layers of a creative model to offload when the A2 is FREE (owner 2026-10-22: "even GPU can be explored if free"):
+    no studio job queued/running and enough free VRAM; 0 = stay on CPU. Videos always keep priority."""
+    import subprocess
+    if os.environ.get("CREATIVE_GPU", "1") == "0":
+        return 0
+    try:
+        from services import studio_local, studio_video
+        if studio_local._GLOBAL.locked():
+            return 0
+        from services.studio_video import _read
+        p = studio_video._paths()
+        if any((_read(f) or {}).get("status") in ("queued", "running", "retry_pending") for f in p["jobs"].glob("*.json")):
+            return 0
+        free = int(subprocess.run(["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+                                  capture_output=True, text=True, timeout=15).stdout.split()[0])
+    except Exception:
+        return 0
+    layers, gb = _MODEL_LAYERS.get(model, (40, 0.3))
+    usable = (free - 2500) / 1024  # keep ~2.5 GB for the KV cache and compute buffers
+    return max(0, min(layers, int(usable / gb))) if usable > 4 else 0
+
+
 def _ollama_num_thread() -> int:
+    # cores lent by the core governor (tools/core_governor.py) while RLKB groups are idle
+    try:
+        gov = json.loads((Path.home() / "logs" / "core_governor.json").read_text())
+        if int(gov.get("threads") or 0) > 24:
+            return int(gov["threads"])
+    except Exception:
+        pass
     try:
         env = os.environ.get("OLLAMA_NUM_THREAD", "").strip()
         if env:
@@ -353,6 +388,9 @@ async def _ollama_json(system: str, prompt: str, model: str = "",
     if not base:
         raise RuntimeError("OLLAMA_BASE_URL is not set")
     _model = (model or ollama_main_model()).strip()
+    creative = session in CREATIVE_SESSIONS
+    if creative and not model:
+        _model = os.environ.get("OLLAMA_SCRIPT_MODEL", "qwen2.5:32b").strip()  # writing quality: 8B/14B broke Hindi
     bounds = _GEN_BOUNDS.get(kind, _GEN_BOUNDS["default"])
 
     # Content-addressed cache
@@ -363,12 +401,13 @@ async def _ollama_json(system: str, prompt: str, model: str = "",
         return cached
 
     format_value = _schema_for(session, kind)
+    gpu_layers = await _free_gpu_layers(_model) if creative else 0
     payload = {
         "model":       _model,
         "stream":      False,
         "format":      format_value,
-        "keep_alive":  "10m",
-        "options":     {"num_gpu": 0, "num_thread": _ollama_num_thread(), **bounds},
+        "keep_alive":  0 if gpu_layers else "10m",
+        "options":     {"num_gpu": gpu_layers, "num_thread": _ollama_num_thread(), **bounds},
         "messages": [
             {"role": "system", "content": system},
             {"role": "user",   "content": prompt},
@@ -385,11 +424,19 @@ async def _ollama_json(system: str, prompt: str, model: str = "",
         schema_note = " schema" if format_value != "json" else ""
         print(f"[llm] -> ollama {_model} start kind={kind}{schema_note} "
               f"(prompt≈{prompt_len} chars, num_ctx={bounds['num_ctx']}, "
-              f"num_predict={bounds['num_predict']}, num_gpu=0, "
+              f"num_predict={bounds['num_predict']}, num_gpu={gpu_layers}, "
               f"waited {wait_elapsed:.1f}s for CPU slot)", flush=True)
         gen_t0 = time.monotonic()
-        async with httpx.AsyncClient(timeout=600) as client:
-            r = await client.post(f"{base}/api/chat", json=payload)
+        # long creative generations on CPU run for tens of minutes; a fixed 600 s timeout killed them (2026-10-22)
+        timeout = max(600, int(bounds.get("num_predict", 2000)) / (8 if gpu_layers else 2) + 300)
+        if gpu_layers:  # the studio lock keeps clips/stills off the GPU while the text model uses it
+            from services import studio_local
+            async with studio_local._GLOBAL:
+                async with httpx.AsyncClient(timeout=timeout) as client:
+                    r = await client.post(f"{base}/api/chat", json=payload)
+        else:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                r = await client.post(f"{base}/api/chat", json=payload)
 
         # Ollama builds that don't support JSON Schema in `format` return 400
         # with a message about "format" or "grammar". Fall back to "json" and

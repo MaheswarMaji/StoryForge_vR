@@ -441,7 +441,7 @@ def _library_refs(story: dict) -> dict:
     if len(keys) != len(rows):
         return {}
     return {key: lib[c.get("id")] for key, c in zip(keys, rows)
-            if c.get("library_id") and c.get("id") in lib and Path(lib[c["id"]]).is_file()}
+            if c.get("id") in lib and Path(lib[c["id"]]).is_file()}  # library or cast portraits built for this story
 
 
 def _safe_references(refs: dict, keys: set) -> dict:

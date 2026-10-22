@@ -127,6 +127,17 @@ async def tick() -> dict:
     if not cfg["enabled"]:
         return {"reason": "autopilot disabled"}
     queued = []
+    # deferred scripts (strong model unavailable) retry every ~20 min, up to 6 times; rejected scripts: one re-script
+    async for s in db.stories.find({"autopilot": True, "status": "draft", "script_deferred_at": {"$exists": True}}):
+        if int(s.get("script_deferrals") or 0) >= 6:
+            await db.stories.update_one({"_id": s["_id"]}, {"$set": {"status": "script_failed",
+                                                                     "stage": "Script model unavailable for hours — topic dropped"}})
+            continue
+        if (utcnow().replace(tzinfo=None) - s["script_deferred_at"].replace(tzinfo=None)).total_seconds() > 1100:
+            await enqueue("script", s["_id"], f"Autopilot script retry #{int(s.get('script_deferrals') or 0) + 1}")
+    async for s in db.stories.find({"autopilot": True, "status": "script_failed", "autopilot_rescripted": {"$ne": True}}):
+        await db.stories.update_one({"_id": s["_id"]}, {"$set": {"status": "draft", "autopilot_rescripted": True, "script": {}}})
+        await enqueue("script", s["_id"], "Autopilot re-script after rejection")
     rendering = await db.jobs.count_documents({"type": {"$in": ["produce", "auto_repair"]}, "status": {"$in": ["queued", "running"]}})
     async for s in db.stories.find({"autopilot": True, "status": "script_ready"}).sort("created_at", 1):
         if (s.get("target_seconds") or 0) < cfg["length_seconds"] - 30 and not s.get("autopilot_rescripted"):

@@ -1,0 +1,6 @@
+[Unit]
+Description=Dynamic core lending: idle RLKB core groups lent to the main Ollama (StoryForge/NyAI), reclaimed when busy
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash -c 'exec /home/siddhesh/studio/runtime/miniforge/envs/storyforge/bin/python /home/siddhesh/apps/storyforge/backend/tools/core_governor.py >> /home/siddhesh/logs/core_governor.log 2>&1'
