@@ -316,6 +316,13 @@ async def write_script(story: dict, channel: dict, target_seconds: int = 90,
         if "offensive_terms" in quality_nudge:
             lines.append("- The narration used a caste slur or derogatory community word. Rewrite those lines respectfully; "
                          "never use caste names as insults.")
+        if "sermon_padding" in quality_nudge:
+            lines.append(f"- {len(quality_nudge['sermon_padding'])} scenes preached (\"this story teaches us…\", \"remember…\"). "
+                         "Only the final lesson scene and the call to follow may do that; every other scene must SHOW an "
+                         "event of the story. Use the extra scenes for more story (authentic episodes of this legend).")
+        if "fragments" in quality_nudge:
+            lines.append("- Some scenes were unfinished sentences or under five words. Every scene's narration must be one or "
+                         "two complete sentences (15-30 words).")
         if "repetitive_visuals" in quality_nudge:
             lines.append("- The video_prompts were near-identical character portraits. Rewrite EVERY video_prompt as the "
                          "specific event of its scene (action, other characters, setting, moment); no two alike.")

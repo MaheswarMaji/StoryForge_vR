@@ -705,7 +705,8 @@ async def _run_script_job(job, setp):
             blocking.append(f"{actual} scenes for a {int(story.get('target_seconds') or 90)} s video (expected {lo}-{hi})")
     for k, why in (("wrong_script", "narration not in the language's own script"), ("no_lesson", "no lesson"),
                    ("too_many_lessons", "more than two lesson scenes"), ("offensive_terms", "slur / derogatory term"),
-                   ("repetitive_visuals", "repetitive scene visuals")):
+                   ("repetitive_visuals", "repetitive scene visuals"),
+                   ("sermon_padding", "preaching padding instead of story"), ("fragments", "unfinished sentences")):
         if quality.get(k):
             blocking.append(why)
     cast_bad = [x for x in agents.cast_issues(characters) if "group" in x or "almost identically" in x]
