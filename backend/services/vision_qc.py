@@ -460,27 +460,52 @@ async def locate_impugned(story: dict, frame: Path, counts: dict) -> dict:
     return {"character": match, "box": box, "kinds": kinds, "reason": out.get("reason", "")}
 
 
-EXTRA_SCHEMA = {"type": "object", "required": ["remove_box", "which"], "properties": {
-    "remove_box": {"type": "array", "items": {"type": "integer"}}, "which": {"type": "string"}}}
+EXTRA_SCHEMA = {"type": "object", "required": ["figures"], "properties": {"figures": {"type": "array", "items": {
+    "type": "object", "required": ["who", "pose", "box"], "properties": {
+        "who": {"type": "string"}, "pose": {"type": "string"}, "box": {"type": "array", "items": {"type": "integer"}}}}}}}
+POSES = ("kneel", "bow", "sit", "lie", "lying", "walk", "run", "fight", "meditat", "pray", "stand", "fly", "ride", "dance", "sleep")
 
 
 async def locate_extra(story: dict, chunk: dict, frame: Path) -> dict:
     """Whole-body box (0-1000) of the figure to REMOVE from a still with an extra or duplicated character, so the repair
-    can inpaint just that region instead of redrawing the scene (owner 2026-10-22: correct only what is defective).
-    {} when unsure."""
+    can inpaint just that region (owner 2026-10-22: correct only what is defective). The vision model only DESCRIBES
+    (who, one-word pose, box); the choice is made here — asked to choose, the 8B model removed the kneeling Muchukunda
+    who performed the action and kept the stiff standing reference copy (2026-10-23). {} when unsure."""
     from services import scene_direction
     cast = scene_direction.cast_chars(story, chunk)
-    listing = "\n".join(f"- {c.get('name')}: {scene_direction.signature(c, 160)}" for c in cast) or "- (no characters)"
-    event = (chunk.get("storyboard") or {}).get("event") or chunk.get("video_prompt") or chunk.get("visual") or ""
-    prompt = (f"This picture should show ONLY these characters, each exactly once:\n{listing}\nPlanned action: {str(event)[:300]}\n\n"
-              "It contains one figure too many: a person who is not in that list, or a second copy of a listed character. "
-              "Pick that figure (for a duplicate, the copy that takes the smaller part in the planned action) and give the "
-              "bounding box of its WHOLE body, head to feet, as [x1, y1, x2, y2] in 0-1000 normalized coordinates, plus a "
-              "few words saying which figure it is.")
-    out = await _ask([frame], "You locate things in images precisely.", prompt, EXTRA_SCHEMA, max_tokens=200)
-    box = out.get("remove_box") or []
-    if len(box) != 4 or not (0 <= box[0] < box[2] <= 1000 and 0 <= box[1] < box[3] <= 1000):
+    names = [str(c.get("name") or "") for c in cast]
+    listing = "\n".join(f"- {c.get('name')}: {scene_direction.signature(c, 140)}" for c in cast) or "- (none)"
+    prompt = (f"Characters that may appear:\n{listing}\n\nList EVERY person in this picture, background ones included. For each "
+              "give: who — the matching name from the list, or 'unknown'; pose — one word (standing, kneeling, bowing, sitting, "
+              "lying, walking, fighting, meditating, flying, other); box — the whole body head to feet as [x1, y1, x2, y2] in "
+              "0-1000 normalized coordinates. A character drawn twice is listed twice.")
+    out = await _ask([frame], "You locate and describe people in images precisely.", prompt, EXTRA_SCHEMA, max_tokens=400)
+    figs = [f for f in out.get("figures") or [] if isinstance(f, dict) and len(f.get("box") or []) == 4
+            and 0 <= f["box"][0] < f["box"][2] <= 1000 and 0 <= f["box"][1] < f["box"][3] <= 1000]
+    low = lambda x: str(x or "").strip().lower()
+    known = {low(n) for n in names}
+    pick, why = None, ""
+    strangers = [f for f in figs if not any(k and (k in low(f.get("who")) or low(f.get("who")) in k) for k in known)]
+    if strangers:
+        pick = max(strangers, key=lambda f: (f["box"][2] - f["box"][0]) * (f["box"][3] - f["box"][1]))
+        why = f"{pick.get('who') or 'unknown person'} ({pick.get('pose')}), not in the cast"
+    else:
+        event = low((chunk.get("storyboard") or {}).get("event") or chunk.get("video_prompt") or chunk.get("visual"))
+        wanted = [w for w in POSES if w in event and w != "stand"]
+        for n in names:
+            copies = [f for f in figs if low(n) in low(f.get("who")) or low(f.get("who")) in low(n)]
+            if len(copies) < 2:
+                continue
+            keep = next((f for f in copies if any(w in low(f.get("pose")) for w in wanted)), None) if wanted else None
+            if keep is None:  # no action pose to match: the stiff standing copy is usually the pasted reference
+                keep = next((f for f in copies if "stand" not in low(f.get("pose"))), copies[0])
+            rest = [f for f in copies if f is not keep]
+            pick = rest[0]
+            why = f"second {n} ({pick.get('pose')}); kept the one {keep.get('pose')}"
+            break
+    if not pick:
         return {}
+    box = [int(v) for v in pick["box"]]
     if (box[2] - box[0]) * (box[3] - box[1]) > 600_000:  # more than 60 % of the frame: not a safe local removal
         return {}
-    return {"box": box, "which": str(out.get("which") or "")[:120]}
+    return {"box": box, "which": why[:120]}
