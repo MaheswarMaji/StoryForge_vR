@@ -338,6 +338,37 @@ async def _pipeline_events(db, last_ts):
         await _event(db, "RENDER", text)
 
 
+HEAL_MINUTES = int(os.environ.get("HEALTH_SELF_HEAL_MINUTES", "120"))
+
+
+async def self_heal(db):
+    """Unattended recovery for a stalled render (owner 2026-10-23: the pipeline must run daily without help). A render
+    with no progress for HEAL_MINUTES gets ONE API restart (the job re-queues with the same id; cached stills/clips
+    survive). If the same job stalls again, its story is set aside (needs_rework, reason recorded) and the job
+    cancelled, so the one-at-a-time autopilot moves on to the next story. Every action goes to Telegram."""
+    for j in await db.jobs.find({"status": "running", "type": {"$in": ["produce", "auto_repair"]}}).to_list(10):
+        idle = _mins(j.get("heartbeat_at") or j.get("started_at"))
+        if idle < HEAL_MINUTES:
+            continue
+        sid = j.get("ref_id")
+        st = (await db.stories.find_one({"_id": sid}, {"title_english": 1, "stage": 1})) or {}
+        name, stage = st.get("title_english") or sid, str(st.get("stage") or "")[:80]
+        heals = int(((await db.ops_self_heal.find_one({"_id": f"{j['type']}:{sid}"})) or {}).get("count") or 0)
+        await db.ops_self_heal.update_one({"_id": f"{j['type']}:{sid}"}, {"$inc": {"count": 1}, "$set": {"at": _now()}}, upsert=True)
+        if heals == 0:
+            await _event(db, "SELF_HEAL", f"API restarted: render of {name} had no progress for {idle:.0f} min")
+            telegram(f"🔧 StoryForge self-heal: the render of “{name}” made no progress for {idle:.0f} min (stage: {stage}). "
+                     "Restarting the API once; the render resumes from its cached work.")
+        else:
+            await db.jobs.update_one({"_id": j["_id"]}, {"$set": {"status": "cancelled", "error": "stalled twice (self-heal)"}})
+            await db.stories.update_one({"_id": sid}, {"$set": {"status": "needs_rework", "stage": f"Stalled twice at: {stage}"}})
+            await _event(db, "SELF_HEAL", f"set aside {name}: stalled twice")
+            telegram(f"⚠️ StoryForge self-heal: the render of “{name}” stalled again after a restart (stage: {stage}). "
+                     "Set aside as needs-rework; the autopilot continues with the next story.")
+        subprocess.run(["systemctl", "--user", "restart", "storyforge-api.service"], timeout=120)
+        return
+
+
 async def check():
     from db import db
     snap = await snapshot(db)
@@ -352,6 +383,7 @@ async def check():
     since = await _component_alerts(db, snap, prev)
     await _pipeline_events(db, prev.get("checked_at"))
     await db.settings.update_one({"key": "health"}, {"$set": {**snap, "since": since}}, upsert=True)
+    await self_heal(db)
     print(json.dumps({"overall": snap["overall"], "components": {c["name"]: c["status"] for c in snap["components"]}}))
 
 
