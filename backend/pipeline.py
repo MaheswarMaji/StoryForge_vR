@@ -1185,6 +1185,11 @@ async def produce_video(story_id: str, setp, job_id=""):
         editor = (story.get("script") or {}).get("editor") or {}
         await setp(2, "Using supplied dialogue and visuals verbatim")
         await set_story(stage="Supplied script locked")
+    elif _editor_approved(story):
+        # the script already passed fact-check and the virality target and has not changed since: a restart or a
+        # repair must not re-run 15-30 minutes of LLM editing (owner 2026-10-22: correct only what is defective)
+        editor = story["script"]["editor"]
+        await setp(2, "Fact check already passed for this script")
     else:
         await setp(2, "Fact check & editor pass")
         chunks, editor = await _editor_pass(story_id, story, channel, set_story)
@@ -1195,6 +1200,9 @@ async def produce_video(story_id: str, setp, job_id=""):
             print(f"[pipeline] fact-check second pass for {story_id}: factual_ok={editor.get('factual_ok')}", flush=True)
         await _viral_tune(story_id, story, channel, set_story, setp)
         chunks = story["script"]["chunks"]
+        if story["script"].get("editor", {}).get("factual_ok") is not False:
+            story["script"]["editor"]["approved_hash"] = _script_hash(story)
+            await set_story(script=story["script"])
     chunks = chunks[:MAX_SCENES]
     chunks = await _native_narration(story_id, story, channel, chunks, setp)
 
@@ -1695,6 +1703,20 @@ async def _restitch(story, channel, aid, chunks):
     for inter in (main, mixed):  # intermediates are rebuildable
         Path(inter).unlink(missing_ok=True)
     return final
+
+
+def _script_hash(story) -> str:
+    import hashlib
+    import json as _json
+    ch = [{k: c.get(k) for k in ("voiceover", "visual", "video_prompt", "cast")} for c in (story.get("script") or {}).get("chunks") or []]
+    return hashlib.sha1(_json.dumps(ch, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
+def _editor_approved(story) -> bool:
+    ed = (story.get("script") or {}).get("editor") or {}
+    vs = ((story.get("script") or {}).get("viral_score") or {}).get("total") or 0
+    return (ed.get("approved_hash") == _script_hash(story) and ed.get("factual_ok") is not False
+            and not ed.get("unavailable") and vs >= VIRAL_MIN)
 
 
 # ================= virality tune (before any rendering) =================
