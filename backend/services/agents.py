@@ -321,7 +321,7 @@ async def write_script(story: dict, channel: dict, target_seconds: int = 90,
                          "Only the final lesson scene and the call to follow may do that; every other scene must SHOW an "
                          "event of the story. Use the extra scenes for more story (authentic episodes of this legend).")
         if "fragments" in quality_nudge:
-            lines.append("- Some scenes were unfinished sentences or under five words. Every scene's narration must be one or "
+            lines.append("- Some scenes were unfinished sentences or under four words. Every scene's narration must be one or "
                          "two complete sentences (15-30 words).")
         if "repetitive_visuals" in quality_nudge:
             lines.append("- The video_prompts were near-identical character portraits. Rewrite EVERY video_prompt as the "

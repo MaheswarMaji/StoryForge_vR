@@ -85,3 +85,5 @@ _Last updated: 2026-10-18_
 - [ ] **Freesound API key** (free, freesound.org/apiv2/apply) → add `FREESOUND_API_KEY=...` to `backend/.env`, then
       re-run the sound collector (`systemctl --user start sf-sfx-collect` again, or ask me) — fills rare tags
       (conch, peacock, elephant, temple bells…) far better than Wikimedia Commons alone.
+- [x] **Telegram: open @StoryForge_admn_bot and press Start** (done 2026-10-20) — until then StoryForge alerts still arrive via the RLKB
+      bot (automatic fallback). After Start they come from the StoryForge bot with no further change.

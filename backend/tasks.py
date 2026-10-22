@@ -255,7 +255,7 @@ def _script_quality_issues(script: dict, target_seconds: int) -> dict:
     # line(s), the call to follow, and one reflective line.
     # sentence fragments: a shot cut mid-sentence ("इंद्र के वरदान के अनुसार,") — Muchukunda 2026-10-23
     frags = [i for i, ch in enumerate(chunks) if isinstance(ch, dict) and str(ch.get("voiceover") or "").strip()
-             and (str(ch.get("voiceover")).strip()[-1] in ",;:—-" or len(str(ch.get("voiceover")).split()) < 5)]
+             and (str(ch.get("voiceover")).strip()[-1] in ",;:—-" or len(str(ch.get("voiceover")).split()) < 4)]
     if frags:
         issues["fragments"] = frags
     preach = [i for i, ch in enumerate(chunks) if isinstance(ch, dict) and SERMON.search(str(ch.get("voiceover") or ""))]
