@@ -573,6 +573,15 @@ async def _dailies(ctx, i, chunk, frame: Path, note=None):
         return
     n_scenes = len(ctx.get("chunks") or []) or 1
     used = ctx.setdefault("director_fixes", 0)
+    # a still the director already reviewed (or fixed) is not reviewed again after a restart: the verdict is kept
+    # beside the image, keyed by its bytes (a changed image is reviewed afresh)
+    dsidecar = frame.with_name(f"{frame.name}.dailies.json")
+    key = hashlib.sha1(frame.read_bytes()).hexdigest()
+    try:
+        if json.loads(dsidecar.read_text()).get("key") == key:
+            return
+    except (OSError, ValueError):
+        pass
     review = await director.review_still(ctx["story"], chunk, frame)
     entry = {"review": review, "fixed": False}
     if not review.get("ok", True) and used < director.fix_budget(n_scenes) and studio_repair.available():
@@ -611,6 +620,10 @@ async def _dailies(ctx, i, chunk, frame: Path, note=None):
             ctx["frame_qc"][str(i)] = prev_qc
             entry["reverted"] = f"re-render failed: {str(e)[:120]}"
     await db.stories.update_one({"_id": ctx["story_id"]}, {"$set": {f"media.dailies.{i}": entry}})
+    try:
+        dsidecar.write_text(json.dumps({"key": hashlib.sha1(frame.read_bytes()).hexdigest(), "entry": entry}, default=str))
+    except OSError:
+        pass
 
 
 async def _regenerate_frame(ctx, i, chunk, frame: Path, feedback: str, attempt: int):
