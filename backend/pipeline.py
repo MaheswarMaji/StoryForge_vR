@@ -1193,6 +1193,8 @@ async def produce_video(story_id: str, setp, job_id=""):
             chunks, editor = await _editor_pass(story_id, story, channel, set_story)
             story["script"].setdefault("editor", {})["second_pass"] = True
             print(f"[pipeline] fact-check second pass for {story_id}: factual_ok={editor.get('factual_ok')}", flush=True)
+        await _viral_tune(story_id, story, channel, set_story, setp)
+        chunks = story["script"]["chunks"]
     chunks = chunks[:MAX_SCENES]
     chunks = await _native_narration(story_id, story, channel, chunks, setp)
 
@@ -1693,6 +1695,51 @@ async def _restitch(story, channel, aid, chunks):
     for inter in (main, mixed):  # intermediates are rebuildable
         Path(inter).unlink(missing_ok=True)
     return final
+
+
+# ================= virality tune (before any rendering) =================
+VIRAL_MIN = int(os.environ.get("VIRAL_MIN", "85"))
+
+
+async def _viral_tune(story_id, story, channel, set_story, setp):
+    """Owner 2026-10-22: every video must reach a virality score of 85 — by correcting only what is weak, never by
+    regenerating. Below VIRAL_MIN the coach edits the weakest scope (≤3 scenes and/or the hook, text only), the editor
+    re-scores and fact-checks; a round is kept only when the score rises and the facts hold. ≤2 rounds, once per script.
+    Runs before stills/clips exist, so a round costs two LLM calls; edited scenes alone lose their cached media."""
+    import json as _json
+    sc = story.get("script") or {}
+    vs = (sc.get("viral_score") or {}).get("total")
+    if vs is None or vs >= VIRAL_MIN or sc.get("viral_tuning"):
+        return
+    history, best = [], int(vs)
+    for rnd in range(2):
+        await setp(3, f"Virality {best}/100 below {VIRAL_MIN}: targeted edit round {rnd + 1}")
+        snapshot = _json.loads(_json.dumps(story["script"]))
+        try:
+            sug, cost = await agents.improvement_pass(story, channel, history)
+            await _save_cost(story_id, "llm", cost)
+        except Exception as e:
+            history.append({"round": rnd + 1, "error": str(e)[:160]})
+            break
+        changed = _apply_improvements(sug, story["script"]["chunks"])
+        if not changed:
+            history.append({"round": rnd + 1, "scope": sug.get("scope"), "note": "coach proposed no edits"})
+            break
+        _, editor = await _editor_pass(story_id, story, channel, set_story)
+        new = int((story["script"].get("viral_score") or {}).get("total") or 0)
+        ok = new > best and editor.get("factual_ok") is not False
+        history.append({"round": rnd + 1, "scope": sug.get("scope"), "scenes": sorted(changed), "before": best,
+                        "after": new, "accepted": ok})
+        print(f"[pipeline] virality tune {story_id} round {rnd + 1}: {best} → {new} ({'kept' if ok else 'reverted'})", flush=True)
+        if ok:
+            best = new
+            _invalidate_caches(story_id, changed)
+            if best >= VIRAL_MIN:
+                break
+        else:
+            story["script"] = snapshot
+    story["script"]["viral_tuning"] = {"rounds": history, "final": best, "target": VIRAL_MIN}
+    await set_story(script=story["script"])
 
 
 # ================= improvement coach =================

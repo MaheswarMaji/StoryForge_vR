@@ -8,6 +8,7 @@ stored as story.media.quality and feeds the health component "video_quality" and
 """
 import asyncio
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -111,7 +112,8 @@ def analyse(story: dict) -> dict:
                              f"hook {lens[0]:.1f}s" + (f"; scenes over 15 s: {slow}" if slow else "; no scene over 15 s"), blocking=False))
     vs = ((story.get("script") or {}).get("viral_score") or {}).get("total")
     if isinstance(vs, (int, float)):
-        checks.append(_check("viral_score", vs >= 60, f"{vs}/100 (editor estimate)", blocking=False))
+        vmin = int(os.environ.get("VIRAL_MIN", "85"))  # owner 2026-10-22: ≥85 to be ready to post
+        checks.append(_check("viral_score", vs >= vmin, f"{vs}/100 (editor estimate, needs {vmin})"))
     ed = (story.get("script") or {}).get("editor") or {}
     if "factual_ok" in ed:
         checks.append(_check("fact_check", ed.get("factual_ok") is not False,
