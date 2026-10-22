@@ -67,8 +67,14 @@ def direction(story: dict, chunk: dict) -> str:
     chars = cast_chars(story, chunk)
     if not chars:
         return NO_TEXT.strip() if allows_extras(chunk) else "No people or characters in this picture — the place only." + NO_TEXT
+    # ONE placement per character: the storyboard's blocking when the director staged the shot. The default
+    # left/centre/right used to be added on top of "Muchukunda foreground, bowing" — the model obeyed both and drew
+    # him twice, standing left and bowing in front (all three stills variants, A/B 2026-10-22).
+    # The shot text is the single source of placement: a shot with a "Staging:" clause gets no extra positions here
+    # (the multi-shot split even keeps the parent's blocking — "standing" — under shot text that says "bowing").
+    staged = "staging:" in str(chunk.get("video_prompt") or "").lower()
     pos = POSITIONS.get(len(chars)) or [f"position {k + 1} from the left" for k in range(len(chars))]
-    parts = [f"{c.get('name')} {pos[k]} — {signature(c)}" for k, c in enumerate(chars)]
+    parts = [f"{c.get('name')}{'' if staged else ' ' + pos[k]} (drawn once) — {signature(c)}" for k, c in enumerate(chars)]
     head = (f"Exactly {len(chars)} character{'s' if len(chars) > 1 else ''} in the picture: " if not allows_extras(chunk)
             else f"Main character{'s' if len(chars) > 1 else ''}: ")
     tail = "" if allows_extras(chunk) else (" No other people, no duplicate of any character, nobody in the background."
