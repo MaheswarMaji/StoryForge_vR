@@ -857,6 +857,12 @@ async def animate_segment(story: dict, seg: dict, style: str, job_id: str = "", 
 
     aid, i, chunk = story["_id"], seg["index"], seg["chunk"]
     engine = clip_engine(story)
+    if engine == "cloud" and story.get("autopilot"):
+        from services import cloud_budget, cloud_video
+        est = cloud_video.seconds_for(story.get("clip_cloud_model") or "", seg["dur"]) * \
+            cloud_video.MODELS[cloud_video.model_id(story.get("clip_cloud_model") or "")]["usd_per_s"]
+        if not await cloud_budget.available(est):
+            engine = "studio"  # today's fal budget/credit is used up: the local GPU animates the rest
     raw = MEDIA_ROOT / "tmp" / f"{aid}-raw-{i:02d}.mp4"
     entry = {"index": i, "engine": engine, "takes": 0, "status": "fallback", "qc": {}, "reason": "", "job_id": job_id}
     entry.update(motion_transfer=bool(motion_reference(story, chunk)), lipsync_requested=bool(chunk.get("lipsync")))
@@ -913,6 +919,9 @@ async def animate_segment(story: dict, seg: dict, style: str, job_id: str = "", 
                                                  cancelled=(lambda: bool(job_id) and is_cancelled(job_id)))
                 entry.update(model=res["model"], key_source=source)
                 await _save_cost(aid, "video", res["usd"])
+                if story.get("autopilot"):
+                    from services import cloud_budget
+                    await cloud_budget.spend(res["usd"])
                 qc = await studio_video.qc_clip(raw, seg["frame"])
             else:
                 if note:
@@ -949,6 +958,14 @@ async def animate_segment(story: dict, seg: dict, style: str, job_id: str = "", 
                 break  # configuration problems do not improve on retry
             if engine == "cloud" and ("submit failed 4" in str(e) or "FAL_KEY" in str(e)):
                 break  # key / balance / validation errors: a second paid attempt would fail the same way
+    if entry["status"] != "animated" and engine == "cloud" and story.get("autopilot") and errors:
+        # fal refused or failed: an autopilot scene is never left as a still for that — the local GPU animates it;
+        # a credit/auth refusal also switches the rest of the day to the GPU
+        from services import cloud_budget
+        if cloud_budget.CREDIT_ERROR.search(" ".join(errors)):
+            await cloud_budget.exhaust(errors[-1])
+        print(f"[clip] scene {i + 1}: fal failed ({errors[-1][:160]}) — local GPU", flush=True)
+        return await animate_segment({**story, "clip_engine": "studio"}, seg, style, job_id, note, ctx)
     if entry["status"] != "animated":
         entry["reason"] = " | ".join(errors)[:600] or "no clip produced"
         ident = entry.get("identity") or {}

@@ -26,7 +26,9 @@ SLURS = _re.compile(r"चमार|भंगी|चूहड़ा|डोम\b|�
 DEFAULTS = {"enabled": True, "videos_per_day": 3, "lengths": [300, 420, 240], "channels": ["vt-mythology_moral"],
             "length_seconds": 300, "daily_minutes": 16.0,
             "mode": "clip", "clip_coverage": "mix", "art_style": "painterly_cinematic", "multishot": "key",
-            "template": "puranic_legend", "max_backlog": 2}
+            "template": "puranic_legend", "max_backlog": 2,
+            # fal cloud clips while today's budget/credit lasts, then the local GPU (services/cloud_budget.py)
+            "clip_engine": "cloud", "clip_cloud_model": "minimax_h3"}
 
 
 def _tg(text: str):
@@ -109,7 +111,8 @@ async def _create_story(cfg: dict, topic: dict, length: int = 0) -> str:
         async with httpx.AsyncClient(base_url="http://127.0.0.1:8001", headers={"Authorization": f"Bearer {token}"}, timeout=120) as c:
             r = await c.post("/api/stories/create", json={
                 "title": "", "source_text": prompt, "channel_key": topic["channel_key"], "length_seconds": length or cfg["length_seconds"],
-                "mode": cfg["mode"], "clip_coverage": cfg["clip_coverage"], "clip_engine": "studio", "template": cfg["template"],
+                "mode": cfg["mode"], "clip_coverage": cfg["clip_coverage"], "clip_engine": cfg.get("clip_engine", "studio"),
+                "clip_cloud_model": cfg.get("clip_cloud_model", ""), "template": cfg["template"],
                 "render": {"art_style": cfg["art_style"], "multishot": cfg["multishot"], "sfx": "auto", "motion": "parallax",
                            "transition": "dissolve", "finish": "cinematic"}})
             r.raise_for_status()
@@ -193,5 +196,10 @@ async def summary(days_ago: int = 0) -> str:
                      + (f" · {str(s.get('stage') or '')[:80]}" if s.get("status") == "needs_rework" else ""))
     text = (f"🌙 Autopilot summary: {st['ready']} of {st['target_videos']} videos ready to post "
             f"({st['ready_min']} min), {st['in_flight']} in progress, {st['rework']} need rework\n" + "\n".join(lines or ["(no videos started)"]))
+    if not days_ago:
+        from services import cloud_budget
+        b = await cloud_budget.today()
+        text += (f"\n☁️ fal clips today: {b.get('clips', 0)} · ${float(b.get('spent_usd') or 0):.2f} of ${cloud_budget.cap_usd():.0f}"
+                 + (f" · stopped: {str(b['exhausted'])[:80]} (local GPU)" if b.get("exhausted") else ""))
     _tg(text)
     return text
