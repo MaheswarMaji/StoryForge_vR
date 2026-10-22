@@ -770,6 +770,9 @@ async def _run_script_job(job, setp):
     script["director"] = board
     print(f"[script] director storyboard: {board}", flush=True)
     _apply_multishot(story, script, characters)
+    fixed = scene_direction.reconcile_cast({"characters": characters}, script.get("chunks") or [])
+    if fixed:
+        print(f"[script] cast reconciled with the shot text after storyboard/multi-shot: shots {fixed}", flush=True)
     titles = {k: str(script.get(k) or "")[:200] for k in ("title_hindi", "title_english")
               if script.get(k) and not story.get(k)}  # untitled (autopilot / prompt) stories take the script's title
     if not (story.get("title_hindi") or story.get("title_english") or titles):

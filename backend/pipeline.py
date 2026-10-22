@@ -1239,6 +1239,15 @@ async def produce_video(story_id: str, setp, job_id=""):
     chunks = chunks[:MAX_SCENES]
     chunks = await _native_narration(story_id, story, channel, chunks, setp)
 
+    # cast must match what each shot's text shows, before any still is drawn (covers scripts written earlier); a
+    # render that already has stills keeps the casts they were drawn and checked against
+    has_stills = any((MEDIA_ROOT / "frames" / story_id).glob("[0-9][0-9].png"))
+    fixed = [] if has_stills else scene_direction.reconcile_cast(story, chunks)
+    if fixed:
+        print(f"[pipeline] cast reconciled with the shot text for {story_id}: shots {fixed}", flush=True)
+        story["script"]["chunks"][:len(chunks)] = chunks
+        await set_story(script=story["script"])
+
     # ── Pre-flight: guarantee chunks have cast keys and the roster exists ─
     # Parser-produced scripts arrive with cast-less chunks and a prose bible.
     # Build_request rejects missing cast keys; studio_local needs a structured

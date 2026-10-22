@@ -108,3 +108,20 @@ def mentioned(story: dict, text: str) -> list:
         if any(n and re.search(rf"\b{re.escape(n.lower())}\b", low) for n in names):
             out.append(c.get("id"))
     return out
+
+
+def reconcile_cast(story: dict, chunks: list) -> list:
+    """Each shot's cast = the characters its own text names (possessives like "Krishna's chakra" name an object, not a
+    figure). The storyboard and the multi-shot split rewrite the text after the script's own reconciliation, which left
+    "Muchukunda bowing before Krishna" with cast [muchukunda]: the image model drew a second figure and, having only
+    Muchukunda's reference, gave it his face (3 of 24 shots, 2026-10-22). Returns the indexes it changed."""
+    changed = []
+    for i, ch in enumerate(chunks or []):
+        if not isinstance(ch, dict):
+            continue
+        text = re.sub(r"\b[\w-]+['’]s\b", " ", f"{ch.get('video_prompt', '')} {ch.get('visual', '')}")
+        named = [x for x in mentioned(story, text) if x][:4]
+        if named and set(named) != set(ch.get("cast") or []):
+            ch["cast"] = named
+            changed.append(i)
+    return changed
