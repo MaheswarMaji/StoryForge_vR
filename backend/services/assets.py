@@ -20,7 +20,7 @@ from models import utcnow
 from services import asset_catalog as C
 from services import render_opts
 
-TOOL = "studio_storyforge_assets_v001/assets.py"
+TOOL = os.environ.get("STUDIO_ASSETS_TOOL", "studio_storyforge_assets_v002/assets.py")  # v002 = Qwen-Image-2512 (2026-10-23); v001 = FLUX klein
 BATCH = int(os.environ.get("ASSET_BATCH", "4"))  # ~4 min: a video that starts waits at most this long
 PRIORITY = 9
 STYLE_ORDER = ["painterly_cinematic", "anime_2d", "amar_chitra_katha", "watercolor_storybook", "miniature", "pattachitra"]
