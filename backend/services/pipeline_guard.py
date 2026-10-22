@@ -64,6 +64,13 @@ def normalize_script(script, story):
       * chunks missing voiceover or visual (dropped)
       * top-level 'script' being a string (fatal — caller must handle)
     """
+    if isinstance(script, list):
+        # a bare list (2026-10-22): the script wrapped in a one-item list, or just the scene list
+        if len(script) == 1 and isinstance(script[0], dict) and not "voiceover" in script[0]:
+            script = script[0]
+        elif script and all(isinstance(x, dict) for x in script) and any("voiceover" in x for x in script):
+            print("[script] reply was a bare scene list — accepted as chunks", flush=True)
+            script = {"chunks": script}
     if not isinstance(script, dict):
         raise ValueError(
             f"write_script returned {type(script).__name__}, expected dict"
