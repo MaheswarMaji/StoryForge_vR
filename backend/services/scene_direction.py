@@ -66,14 +66,21 @@ def direction(story: dict, chunk: dict) -> str:
     """'Exactly 3 characters: Ganesha on the left — elephant head …; Parvati in the centre — …. No other people.'"""
     chars = cast_chars(story, chunk)
     if not chars:
-        return "" if allows_extras(chunk) else "No people or characters in this picture — the place only."
+        return NO_TEXT.strip() if allows_extras(chunk) else "No people or characters in this picture — the place only." + NO_TEXT
     pos = POSITIONS.get(len(chars)) or [f"position {k + 1} from the left" for k in range(len(chars))]
     parts = [f"{c.get('name')} {pos[k]} — {signature(c)}" for k, c in enumerate(chars)]
     head = (f"Exactly {len(chars)} character{'s' if len(chars) > 1 else ''} in the picture: " if not allows_extras(chunk)
             else f"Main character{'s' if len(chars) > 1 else ''}: ")
     tail = "" if allows_extras(chunk) else (" No other people, no duplicate of any character, nobody in the background."
                                             if len(chars) > 1 else " No other people.")
-    return head + "; ".join(parts) + "." + tail
+    return head + "; ".join(parts) + "." + tail + " " + STAGING[min(len(chars), 2)] + NO_TEXT
+
+
+# Without this every still came out as a full-length line-up posing at the camera (owner review 2026-10-22).
+STAGING = {1: "Caught in the middle of the action, body turned three-quarters, not posing for the camera.",
+           2: "They are acting with each other — facing and reacting to one another, mid-gesture, at different depths "
+              "of the frame; not standing in a row, nobody poses for or stares at the camera."}
+NO_TEXT = " No text, letters, titles or watermarks anywhere in the picture."
 
 
 def invariants(story: dict, chunk: dict) -> str:

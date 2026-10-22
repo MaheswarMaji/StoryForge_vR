@@ -316,7 +316,8 @@ _GEN_BOUNDS = {
 
 CREATIVE_SESSIONS = {"script", "plan-cast", "director", "native-script", "asset-needs"}
 _MODEL_LAYERS = {"qwen2.5:32b": (64, 0.31), "qwen2.5:14b": (48, 0.19), "qwen2.5:72b": (80, 0.59),
-                 "deepseek-r1:32b": (64, 0.31), "llama3.1:8b": (32, 0.15)}
+                 "deepseek-r1:32b": (64, 0.31), "llama3.1:8b": (32, 0.15), "gemma3:27b": (62, 0.28),
+                 "aya-expanse:32b": (40, 0.50)}
 
 
 async def _free_gpu_layers(model: str) -> int:
@@ -390,7 +391,7 @@ async def _ollama_json(system: str, prompt: str, model: str = "",
     _model = (model or ollama_main_model()).strip()
     creative = session in CREATIVE_SESSIONS
     if creative and not model:
-        _model = os.environ.get("OLLAMA_SCRIPT_MODEL", "qwen2.5:32b").strip()  # writing quality: 8B/14B broke Hindi
+        _model = os.environ.get("OLLAMA_SCRIPT_MODEL", "gemma3:27b").strip()  # writing quality: 8B/14B broke Hindi
     bounds = _GEN_BOUNDS.get(kind, _GEN_BOUNDS["default"])
 
     # Content-addressed cache

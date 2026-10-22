@@ -115,15 +115,21 @@ async def ask(prompt: str, images: list = None, schema: dict = None, system: str
             return await _paced_gemini(system or SYSTEM, prompt, images)
         except Exception as e:
             print(f"[director] gemini unavailable ({str(e)[:120]})" + (" — deferring" if require_cloud else " — local model"), flush=True)
-            if require_cloud:
+            if require_cloud and not _local_creative_ok(images):
                 raise CloudUnavailable(str(e)[:200])
-    elif require_cloud:
+    elif require_cloud and not _local_creative_ok(images):
         raise CloudUnavailable("director model off or over its daily cap")
     if images:
         from services import vision_qc
         return await vision_qc._ask(images, SYSTEM, prompt, schema or {"type": "object"}, max_tokens=500)
     from services.llm import ask_json
     return await ask_json(system or SYSTEM, prompt, session=local_session)
+
+
+def _local_creative_ok(images) -> bool:
+    """A validated local writing model (gemma3:27b, benchmarked 2026-10-22: correct Hindi and facts where qwen2.5:32b
+    and llama3.1:8b failed) may stand in for Gemini on text work; the blocking script/cast gates still judge its output."""
+    return not images and os.environ.get("SF_LOCAL_CREATIVE_OK", "0") == "1"
 
 
 def enabled() -> bool:
@@ -225,6 +231,13 @@ def grammar(chunks: list) -> list:
     notes = []
     if not chunks:
         return notes
+    # scenes the storyboard/writer left without a framing get a varied rotation instead of the model's default
+    # full-length line-up (owner review 2026-10-22: "characters are not framed properly")
+    rotation = ("medium", "close", "over_shoulder", "full", "low_angle", "medium", "high_angle", "close")
+    for i, ch in enumerate(chunks):
+        if ch.get("shot") not in shots.SHOTS:
+            ch["shot"] = rotation[i % len(rotation)] if ch.get("cast") else "wide"
+            notes.append(f"scene {i + 1}: no framing → {ch['shot']}")
     if chunks[0].get("shot") not in ("close", "low_angle", "extreme_close", "dutch"):
         chunks[0]["shot"] = "close" if chunks[0].get("cast") else "wide"
         notes.append("scene 1: hook framing")
@@ -260,7 +273,7 @@ async def storyboard(story: dict, chunks: list) -> dict:
                 return {"applied": n, "of": len(chunks), "grammar": notes, "model": MODE}
         except Exception as e:
             print(f"[director] storyboard attempt {attempt + 1} failed: {str(e)[:160]}", flush=True)
-    return {"applied": 0, "reason": "storyboard unavailable — writer's scenes kept"}
+    return {"applied": 0, "reason": "storyboard unavailable — writer's scenes kept", "grammar": grammar(chunks)}
 
 
 # ---------- 2. dailies ----------
