@@ -583,7 +583,10 @@ async def ask_json(system: str, prompt: str, session: str = "job",
     last_err = None
 
     if ollama_url():
-        _model = model or _select_model(fast=fast, reasoning=reasoning, vision=vision)
+        # creative sessions use the writing model (the override in _ollama_json only applies when no model is passed —
+        # until 2026-10-22 this always passed the default 8B, so script/cast/director fallbacks never reached it)
+        _model = model or ("" if session in CREATIVE_SESSIONS and not vision
+                           else _select_model(fast=fast, reasoning=reasoning, vision=vision))
         _kind = "vision" if vision else "reasoning" if reasoning else "fast" if fast else "default"
         for attempt in range(retries + 1):
             try:
