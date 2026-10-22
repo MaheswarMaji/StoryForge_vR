@@ -76,8 +76,20 @@ def normalize_script(script, story):
         script.get("characters"), required_keys=("name", "description")
     )
 
+    raw_chunks = script.get("chunks")
+    if not raw_chunks:
+        # the scene list under another name: Gemini answered with "clip_scenes" (a story field it saw in the prompt) and
+        # 24 good scenes became a 0-scene script that the gates rejected (2026-10-22)
+        for alt in ("clip_scenes", "scenes", "shots", "segments", "script_chunks", "chunk_list"):
+            v = script.get(alt)
+            if isinstance(v, list) and v and all(isinstance(x, dict) for x in v) and any("voiceover" in x for x in v):
+                print(f"[script] scene list returned as {alt!r} — accepted as chunks", flush=True)
+                raw_chunks = v
+                break
+        if not raw_chunks and isinstance(script.get("script"), dict):
+            raw_chunks = script["script"].get("chunks")
     chunks = []
-    for c in script.get("chunks") or []:
+    for c in raw_chunks or []:
         if not isinstance(c, dict):
             continue
         if not _clean(c.get("voiceover")) and not _clean(c.get("visual")):

@@ -50,7 +50,8 @@ async def _gemini(system: str, prompt: str, images: list = None) -> dict:
             "generationConfig": {"temperature": 0.4, "responseMimeType": "application/json", "maxOutputTokens": 60000}}
     import asyncio
     last = ""
-    async with httpx.AsyncClient(timeout=120) as c:
+    # a 30-48 scene script takes Gemini several minutes; 120 s read timeouts showed up as "gemini unavailable ()"
+    async with httpx.AsyncClient(timeout=httpx.Timeout(600, connect=30)) as c:
         for round_ in range(2):  # one retry round: 503 "high demand" is usually gone within seconds
             for model in gemini.TEXT_MODELS:
                 r = await c.post(f"{gemini.BASE}/models/{model}:generateContent?key={gemini.gemini_key()}", json=body)
