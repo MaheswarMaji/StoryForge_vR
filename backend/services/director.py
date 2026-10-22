@@ -101,7 +101,11 @@ async def _paced_gemini(system: str, prompt: str, images: list = None) -> dict:
             return await _gemini(system, prompt, images)
         except Exception as e:
             last = e
-            if not any(c in str(e) for c in ("429", "503", "500", "high demand", "RESOURCE_EXHAUSTED")):
+            # transient network errors are retried too: the Tailscale resolver drops lookups now and then
+            # ("Name or service not known" ×8 on 2026-10-22)
+            if not any(c in f"{type(e).__name__} {e}" for c in ("429", "503", "500", "high demand", "RESOURCE_EXHAUSTED",
+                                                               "Name or service not known", "Temporary failure",
+                                                               "ConnectError", "ConnectTimeout", "ReadTimeout")):
                 break
     raise RuntimeError(str(last)[:300])
 
