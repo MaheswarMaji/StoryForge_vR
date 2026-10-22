@@ -578,18 +578,23 @@ async def _dailies(ctx, i, chunk, frame: Path, note=None):
     if not review.get("ok", True) and used < director.fix_budget(n_scenes) and studio_repair.available():
         ctx["director_fixes"] = used + 1
         if note:
-            await note(None, f"Director: scene {i + 1} does not show the planned moment — one directed re-render")
+            await note(None, f"Director: scene {i + 1} does not show the planned moment — one directed edit")
         story = ctx["story"]
         cast = scene_direction.cast_chars(story, chunk)
         portraits = [p for p in (studio_repair.portrait(story["_id"], c.get("id"), story) for c in cast) if p]
-        prompt = (f"{ctx['style']}. {shots.with_shot(chunk, chunk.get('video_prompt') or '')} "
-                  f"{scene_direction.direction(story, chunk)} Must fix: {'; '.join(review.get('problems') or [])}.")[:2900]
+        # an instruction EDIT of the approved still (faces, costumes, setting and style kept; the cast portraits are
+        # identity references), not a redraw from scratch (owner 2026-10-22: correct only to the extent required)
+        event = (chunk.get("storyboard") or {}).get("event") or chunk.get("video_prompt") or ""
+        prompt = (f"{ctx['style']}. Edit this picture so that it shows: {str(event)[:500]}. Change only what is needed "
+                  f"for that: {'; '.join(review.get('problems') or [])}. Keep every character's face, age, skin, hair, "
+                  "costume and held objects exactly as in the reference portraits, keep the setting, lighting and painting "
+                  f"style, add nobody. {scene_direction.direction(story, chunk)}")[:2900]
         backup = frame.with_name(f"{frame.stem}.dailies_prev{frame.suffix}")
         shutil.copyfile(frame, backup)
         prev_qc = ctx["frame_qc"].get(str(i))
         try:
             seed = int(hashlib.sha256(f"{story['_id']}:{i}:dailies".encode()).hexdigest()[:8], 16)
-            img = await studio_repair.scene(story["_id"], i, portraits, prompt, seed)
+            img = await studio_repair.edit(story["_id"], i, frame, prompt, seed, portraits=portraits)
             shutil.copyfile(img, frame)
             for side in frame.parent.glob(f"{frame.name}.*.json"):
                 side.unlink(missing_ok=True)
@@ -689,7 +694,7 @@ async def frame_gate(ctx, i, chunk, frame: Path, setp=None) -> dict:
         return {"ok": True, "skipped": True}
     story = ctx["story"]
     aid = ctx["story_id"]
-    attempts, heads, scenes, generic, actions = 0, 0, 0, 0, []
+    attempts, heads, scenes, generic, removals, actions = 0, 0, 0, 0, 0, []
 
     async def say(text):
         if setp:
@@ -717,7 +722,20 @@ async def frame_gate(ctx, i, chunk, frame: Path, setp=None) -> dict:
             break
         step = None
         try:
-            if heads < HEAD_REPAIRS and studio_repair.available():
+            if (not removals and studio_repair.available()
+                    and any("extra or duplicated character" in str(x) for x in qc["issues"])):
+                removals += 1
+                loc = await vision_qc.locate_extra(story, chunk, frame)
+                if loc:
+                    step = f"removed the extra figure ({loc['which']}) — rest of the still kept"
+                    await say("character QC — removing the extra figure only")
+                    setting = (chunk.get("storyboard") or {}).get("location") or chunk.get("visual") or ""
+                    img = await studio_repair.edit(aid, i, frame, (
+                        f"{ctx['style']}. Inside the masked area paint only the background and scenery that continue "
+                        f"around it ({str(setting)[:200]}); no person, no figure, no body parts, no face. Match the "
+                        "lighting, colours and brushwork exactly."), seed=3000 + i, box=loc["box"])
+                    await _apply_repair(ctx, i, frame, img)
+            if step is None and heads < HEAD_REPAIRS and studio_repair.available():
                 heads += 1
                 where = await vision_qc.locate_impugned(story, frame, qc.get("counts") or {})
                 ref = studio_repair.portrait(aid, where["character"].get("id"), story) if where else None
@@ -733,7 +751,7 @@ async def frame_gate(ctx, i, chunk, frame: Path, setp=None) -> dict:
                 else:
                     step = "head repair skipped (impugned figure or its portrait not found)"
             if step is None or step.startswith("head repair skipped"):
-                if scenes < SCENE_RERENDERS and studio_repair.available():
+                if scenes < SCENE_RERENDERS and studio_repair.available():  # whole-scene redraw: last resort
                     scenes += 1
                     ids = [x for x in (chunk.get("cast") or [])]
                     cast_chars = [c for c in story.get("characters") or [] if c.get("id") in ids] or story.get("characters") or []

@@ -451,3 +451,29 @@ async def locate_impugned(story: dict, frame: Path, counts: dict) -> dict:
     if not match or len(box) != 4 or not (0 <= box[0] < box[2] <= 1000 and 0 <= box[1] < box[3] <= 1000):
         return {}
     return {"character": match, "box": box, "kinds": kinds, "reason": out.get("reason", "")}
+
+
+EXTRA_SCHEMA = {"type": "object", "required": ["remove_box", "which"], "properties": {
+    "remove_box": {"type": "array", "items": {"type": "integer"}}, "which": {"type": "string"}}}
+
+
+async def locate_extra(story: dict, chunk: dict, frame: Path) -> dict:
+    """Whole-body box (0-1000) of the figure to REMOVE from a still with an extra or duplicated character, so the repair
+    can inpaint just that region instead of redrawing the scene (owner 2026-10-22: correct only what is defective).
+    {} when unsure."""
+    from services import scene_direction
+    cast = scene_direction.cast_chars(story, chunk)
+    listing = "\n".join(f"- {c.get('name')}: {scene_direction.signature(c, 160)}" for c in cast) or "- (no characters)"
+    event = (chunk.get("storyboard") or {}).get("event") or chunk.get("video_prompt") or chunk.get("visual") or ""
+    prompt = (f"This picture should show ONLY these characters, each exactly once:\n{listing}\nPlanned action: {str(event)[:300]}\n\n"
+              "It contains one figure too many: a person who is not in that list, or a second copy of a listed character. "
+              "Pick that figure (for a duplicate, the copy that takes the smaller part in the planned action) and give the "
+              "bounding box of its WHOLE body, head to feet, as [x1, y1, x2, y2] in 0-1000 normalized coordinates, plus a "
+              "few words saying which figure it is.")
+    out = await _ask([frame], "You locate things in images precisely.", prompt, EXTRA_SCHEMA, max_tokens=200)
+    box = out.get("remove_box") or []
+    if len(box) != 4 or not (0 <= box[0] < box[2] <= 1000 and 0 <= box[1] < box[3] <= 1000):
+        return {}
+    if (box[2] - box[0]) * (box[3] - box[1]) > 600_000:  # more than 60 % of the frame: not a safe local removal
+        return {}
+    return {"box": box, "which": str(out.get("which") or "")[:120]}
