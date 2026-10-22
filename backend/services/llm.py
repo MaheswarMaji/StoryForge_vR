@@ -411,11 +411,21 @@ async def _ollama_json(system: str, prompt: str, model: str = "",
 
     format_value = _schema_for(session, kind)
     gpu_layers = await _free_gpu_layers(_model, bounds["num_ctx"]) if creative else 0
+    if gpu_layers:
+        # Ollama reuses an already-loaded copy whatever num_gpu says: a CPU-resident copy (left by a call made while
+        # the GPU was busy) kept gemma3 at 100% CPU next to an idle A2 (2026-10-22) — unload it first
+        try:
+            async with httpx.AsyncClient(timeout=15) as c:
+                ps = (await c.get(f"{base}/api/ps")).json().get("models", [])
+                if any(m.get("name") == _model and not m.get("size_vram") for m in ps):
+                    await c.post(f"{base}/api/generate", json={"model": _model, "keep_alive": 0})
+        except Exception:
+            pass
     payload = {
         "model":       _model,
         "stream":      False,
         "format":      format_value,
-        "keep_alive":  0 if gpu_layers else "10m",
+        "keep_alive":  0 if gpu_layers or creative else "10m",
         "options":     {"num_gpu": gpu_layers, "num_thread": _ollama_num_thread(), **bounds},
         "messages": [
             {"role": "system", "content": system},
