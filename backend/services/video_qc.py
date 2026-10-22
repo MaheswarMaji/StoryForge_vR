@@ -84,13 +84,16 @@ def analyse(story: dict) -> dict:
         checks.append(_check("character_qc_ran", not skipped, f"QC skipped on scenes {skipped}" if skipped else "ran on every scene"))
     vq = m.get("voice_qc") or {}
     vbad = sorted(int(k) + 1 for k, v in vq.items() if not v.get("ok", True))
+    vskip = sorted(int(k) + 1 for k, v in vq.items() if v.get("skipped"))
     checks.append(_check("narration_qc", not vbad, f"unintelligible narration in scenes {vbad}" if vbad
-                         else (f"{len(vq)} scenes intelligible" if vq else "not recorded")))
+                         else (f"{len(vq) - len(vskip)} scenes intelligible" if vq else "not recorded")))
+    if vq:  # a skipped check is not a pass (2026-10-22)
+        checks.append(_check("narration_qc_ran", not vskip, f"narration QC skipped on scenes {vskip}" if vskip else "ran on every scene"))
     if mode == "clip":
         rep = m.get("clip_report") or {}
         fb = [int(k) + 1 for k, v in rep.items() if v.get("status") != "animated"]
         checks.append(_check("clips_animated", len(fb) <= max(1, len(rep) // 4), f"{len(rep) - len(fb)}/{len(rep)} animated"
-                             + (f", stills in scenes {sorted(fb)}" if fb else ""), blocking=False))
+                             + (f", stills in scenes {sorted(fb)}" if fb else "")))  # blocking since 2026-10-22
     try:
         import tasks
         q = tasks._script_quality_issues(story.get("script") or {}, int(target or 90))

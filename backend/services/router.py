@@ -176,7 +176,8 @@ async def tts(text: str, voice_spec: str, lang_hint: str, out_path: Path,
             if provider == "kokoro":
                 if lang not in KOKORO_LANGS:
                     raise NotApplicable(f"kokoro lacks lang {lang}")
-                spec_voice = (voice_spec or "").split(":", 1)[1] if (voice_spec or "").startswith("kokoro:") else ""
+                spec_voice = ((voice_spec or "").split(":", 1)[1] if (voice_spec or "").startswith("kokoro:") else
+                              kokoro_for_edge(voice_spec, lang).split(":", 1)[1] if (voice_spec or "").startswith("edge:") else "")
                 voice = spec_voice if spec_voice in KOKORO_ALL else KOKORO_VOICES.get(lang, "af_heart")
                 dur = await _kokoro(text, voice, out_path)
                 _ok(provider)
@@ -287,6 +288,16 @@ EDGE_VOICES = {
     "ml": ["ml-IN-SobhanaNeural", "ml-IN-MidhunNeural"], "ur": ["ur-IN-GulNeural", "ur-IN-SalmanNeural"],
 }
 EDGE_TIMEOUT = float(os.environ.get("EDGE_TTS_TIMEOUT_SECONDS", "60"))
+
+
+def kokoro_for_edge(spec: str, lang: str) -> str:
+    """The local voice of the same gender as an Edge voice (EDGE_VOICES: index 0 female, 1 male) — a narrator must
+    not change gender mid-video when one scene falls back (Nahusha 2026-10-21: a male video got a female scene)."""
+    name = spec.split(":", 1)[1] if ":" in spec else spec
+    male = any(len(v) > 1 and v[1] == name for v in EDGE_VOICES.values())
+    if lang == "hi":
+        return "kokoro:hm_omega" if male else "kokoro:hf_alpha"
+    return "kokoro:am_michael" if male else "kokoro:af_heart"
 
 
 def edge_enabled() -> bool:

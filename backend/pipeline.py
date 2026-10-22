@@ -181,9 +181,9 @@ def _voice_kwargs(ctx, chunk) -> dict:
 
 def _fallback_voice(spec: str, lang: str) -> str:
     """A different engine for a narration that failed voice QC (same gender where the spec tells it)."""
-    from services.router import EDGE_VOICES
+    from services.router import EDGE_VOICES, kokoro_for_edge
     if spec.startswith("edge:"):
-        return "kokoro:hf_alpha" if lang in ("hi", "en") else ""
+        return kokoro_for_edge(spec, lang) if lang in ("hi", "en") else ""
     edge = EDGE_VOICES.get(lang) or []
     if not edge:
         return ""
@@ -214,7 +214,7 @@ async def _synthesize(ctx, chunk, aud: Path) -> float:
                 dur, qc = d2, {**qc2, "revoiced_with": alt, "first_ratio": qc.get("ratio")}
             else:
                 tmp.unlink(missing_ok=True)
-    if not qc.get("skipped") and aud.stem.isdigit():
+    if aud.stem.isdigit():  # skipped checks are recorded too: the final gate blocks on them
         await db.stories.update_one({"_id": ctx["story_id"]}, {"$set": {f"media.voice_qc.{int(aud.stem)}": qc}})
     return dur
 
