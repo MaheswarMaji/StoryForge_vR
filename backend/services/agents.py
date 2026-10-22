@@ -571,14 +571,22 @@ Return JSON: {{"title": str (<=95 chars, curiosity gap, Hinglish welcome), "desc
 
 # ── Editor pass ───────────────────────────────────────────────────────────────
 
+def _indexed_scenes(story: dict) -> str:
+    """The scenes with explicit indexes (an unindexed 37-item list made the editor count positions — with a truncated
+    context it returned the last 15 lines as 'corrections' for scenes 1-15 and the video told its ending twice,
+    2026-10-22)."""
+    keep = ("beat", "voiceover", "visual", "cast")
+    return "\n".join(json.dumps({"index": i, **{k: c.get(k) for k in keep}}, ensure_ascii=False, default=str)
+                     for i, c in enumerate((story.get("script") or {}).get("chunks") or []))
+
 async def editor_pass(story: dict, channel: dict, source_text: str):
     prompt = f"""Review this short-video script against the SOURCE TEXT below.
 
 SOURCE TEXT (trust this over the script when they conflict):
 {source_text[:14000]}
 
-SCRIPT:
-{json.dumps(story.get('script', {}), ensure_ascii=False, default=str)}
+SCRIPT SCENES (in order; "index" is the scene number to use in corrections):
+{_indexed_scenes(story)}
 
 CHANNEL: {json.dumps({k: channel.get(k) for k in ("name", "language", "is_kids", "safety_level")}, ensure_ascii=False, default=str)}
 
@@ -615,8 +623,8 @@ EDITOR NOTES FROM ASSESSMENT:
 PREVIOUS IMPROVEMENT ROUNDS (do not repeat these scopes; rounds marked accepted=false did NOT improve the score):
 {json.dumps(history, ensure_ascii=False, default=str)}
 
-SCRIPT:
-{json.dumps(story.get('script', {}), ensure_ascii=False, default=str)}
+SCRIPT SCENES (in order; "index" is the scene number to use in edits):
+{_indexed_scenes(story)}
 
 CHANNEL: {json.dumps({k: channel.get(k) for k in ("name", "language", "tone", "is_kids")}, ensure_ascii=False, default=str)}
 

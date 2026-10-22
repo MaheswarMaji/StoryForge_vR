@@ -100,10 +100,19 @@ async def _editor_pass(story_id, story, channel, set_story):
         chunks = story["script"]["chunks"]
         applied = 0
         changed = set()
+        import difflib
+        before_dups = len(_dup_lines(chunks))
+        backup = [dict(c) for c in chunks]
         for c in (editor.get("corrections") or []):
             if not isinstance(c, dict):
                 continue
             idx = int(c.get("index", -1))
+            vo = str(c.get("voiceover") or "")
+            if vo and 0 <= idx < len(chunks) and any(
+                    j != idx and difflib.SequenceMatcher(None, vo, str(o.get("voiceover") or "")).ratio() > 0.8
+                    for j, o in enumerate(chunks)):
+                print(f"[pipeline] editor correction for scene {idx + 1} rejected: it copies another scene's line", flush=True)
+                continue
             if 0 <= idx < len(chunks):
                 touched = False
                 for k in ("voiceover", "visual", "video_prompt"):
@@ -119,6 +128,10 @@ async def _editor_pass(story_id, story, channel, set_story):
         if hook_line and chunks and chunks[0].get("voiceover") != hook_line:
             chunks[0]["voiceover"] = hook_line
             changed.add(0)
+        if len(_dup_lines(chunks)) > before_dups:  # the pass made the script repeat itself: keep the script as it was
+            print(f"[pipeline] editor pass reverted for {story_id}: it introduced repeated narration", flush=True)
+            chunks[:] = backup
+            changed, applied = set(), 0
         if changed:
             _invalidate_caches(story_id, changed)  # only the edited segments re-render
             story["script"]["chunks"] = chunks
@@ -1749,6 +1762,14 @@ async def _restitch(story, channel, aid, chunks):
     return final
 
 
+def _dup_lines(chunks) -> list:
+    """Pairs of scenes whose narration is the same or near-identical (difflib > 0.8)."""
+    import difflib
+    vo = [str(c.get("voiceover") or "").strip() for c in chunks or []]
+    return [(i, j) for i in range(len(vo)) for j in range(i + 1, len(vo))
+            if vo[i] and vo[j] and difflib.SequenceMatcher(None, vo[i], vo[j]).ratio() > 0.8]
+
+
 def _script_hash(story) -> str:
     import hashlib
     import json as _json
@@ -1820,12 +1841,17 @@ def _base_score(story):
 
 def _apply_improvements(sug, chunks):
     """Apply the coach's targeted edits to the chunks; returns the set of changed indexes."""
+    import difflib
     changed = set()
     for c in (sug.get("edits") or []):
         try:
             idx = int(c.get("index", -1))
         except (TypeError, ValueError):
             continue
+        vo = str(c.get("voiceover") or "")
+        if vo and any(j != idx and difflib.SequenceMatcher(None, vo, str(o.get("voiceover") or "")).ratio() > 0.8
+                      for j, o in enumerate(chunks)):
+            continue  # a coach edit must not copy another scene's line
         if 0 <= idx < len(chunks) and isinstance(c, dict):
             for k in ("voiceover", "visual", "video_prompt"):
                 if c.get(k):

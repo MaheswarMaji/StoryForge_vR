@@ -102,6 +102,9 @@ def analyse(story: dict) -> dict:
         q = {}
     if "offensive_terms" in q:
         checks.append(_check("respectful_language", False, f"slur/derogatory term in scenes {[i + 1 for i in q['offensive_terms']]}"))
+    if "duplicate_voiceovers" in q:  # repeated narration is never ready to post (Muchukunda told its ending twice)
+        checks.append(_check("no_repeated_narration", False,
+                             f"scenes {[ (a + 1, b + 1) for a, b, *_ in q['duplicate_voiceovers']][:8]} repeat the same line"))
     checks.append(_check("script_quality", not q,
                          ", ".join(sorted(q)) or "clean", blocking=False))
     # rough cut (advisory): a fast hook, no scene dragging, the editor's viral estimate
