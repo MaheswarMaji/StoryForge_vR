@@ -744,11 +744,13 @@ async def frame_gate(ctx, i, chunk, frame: Path, setp=None) -> dict:
                     await say("character QC — removing the extra figure only")
                     # continue what is already around the hole — naming the story setting ("battlefield") made the
                     # fill invent fires and fallen soldiers with a visible seam (scene 3, 2026-10-22)
+                    # Qwen-Image-Edit removes a figure cleanly by instruction on the whole still; its masked inpaint
+                    # invented a stone wall in the hole (A/B 2026-10-23). The other figures and the setting are kept.
                     img = await studio_repair.edit(aid, i, frame, (
-                        f"{ctx['style']}. Fill the masked area with a seamless continuation of the background that "
-                        "surrounds it: the same ground, rocks, walls, plants, mountains and sky, the same lighting, colours "
-                        "and brushwork, so the patch is invisible. Add nothing new: no person, no figure, no body parts, "
-                        "no face, no fire, no smoke, no weapons, no objects."), seed=3000 + i, box=loc["box"])
+                        f"Remove {loc.get('describe') or 'the extra figure'} completely from the picture and paint the "
+                        "background where that figure was. Keep everything else exactly as it is: the other figures, their "
+                        "faces, poses, costumes and held objects, the setting, the lighting and the painting style. Add "
+                        "nothing new."), seed=3000 + i)
                     await _apply_repair(ctx, i, frame, img)
             if step is None and heads < HEAD_REPAIRS and studio_repair.available():
                 heads += 1

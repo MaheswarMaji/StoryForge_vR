@@ -508,4 +508,8 @@ async def locate_extra(story: dict, chunk: dict, frame: Path) -> dict:
     box = [int(v) for v in pick["box"]]
     if (box[2] - box[0]) * (box[3] - box[1]) > 600_000:  # more than 60 % of the frame: not a safe local removal
         return {}
-    return {"box": box, "which": why[:120]}
+    cx = (box[0] + box[2]) / 2
+    side = "on the left" if cx < 380 else "on the right" if cx > 620 else "in the middle"
+    who = pick.get("who") if low(pick.get("who")) not in ("", "unknown") else "person"
+    pose = str(pick.get("pose") or "").strip()
+    return {"box": box, "which": why[:120], "describe": f"the {pose + ' ' if pose and pose != 'other' else ''}{who} {side}"}
