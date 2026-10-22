@@ -250,7 +250,20 @@ def _script_quality_issues(script: dict, target_seconds: int) -> dict:
     elif lessons == 0 and len(chunks) >= 3:
         issues["no_lesson"] = True
 
+    # Preaching padding (2026-10-23): Muchukunda ended with 8 and Garuda with 10 moralising lines in a row, labelled
+    # "story"/"action" so the lesson count missed them — a minute of sermon where viewers leave. Allowed: the lesson
+    # line(s), the call to follow, and one reflective line.
+    preach = [i for i, ch in enumerate(chunks) if isinstance(ch, dict) and SERMON.search(str(ch.get("voiceover") or ""))]
+    if len(preach) > 3:
+        issues["sermon_padding"] = preach
+
     return issues
+
+
+import re as _re
+SERMON = _re.compile(r"(सिखा(ती|ता|ते)|सीख|शिक्षा|संदेश|याद (रखें|दिलाती|दिलाता|करें)|हमें .{0,60}(चाहिए|सिखाती)|"
+                     r"कथा का सार|कहानी का सार|सच्चा .{0,25}(वही|है)|सच्ची .{0,25}(वही|है)|कमेंट|फॉलो|सब्सक्राइब|"
+                     r"हम सब|हमारे जीवन|अपने जीवन|teaches us|lesson|moral of|subscribe|follow us)", _re.I)
 
 
 def _find_unknown_casts(script: dict, roster: list) -> set:

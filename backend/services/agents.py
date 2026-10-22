@@ -706,3 +706,48 @@ Return ONLY JSON: {{"hooks": [{{"text": "<full opening line>", "technique": "que
     if not hooks and not thumbs:
         raise ValueError("no variants returned")
     return {"hooks": hooks, "thumbnails": thumbs}, estimate_llm_cost(prompt, json.dumps(data, ensure_ascii=False))
+
+
+# ── Targeted scene rewrite ────────────────────────────────────────────────────
+
+REWRITE_SYSTEM = ("You are the head writer of a Hindi mythology video channel. You rewrite only the scenes you are given, "
+                  "so they continue the story naturally, faithful to the scriptures, in vivid spoken Hindi (Devanagari). "
+                  "You always respond with valid JSON only.")
+
+
+async def rewrite_scenes(story: dict, start: int, end: int, instruction: str) -> list:
+    """New chunks for scenes start..end (0-based, inclusive): the same number of scenes, telling story (never preaching),
+    with the scenes before and after as context. Used to correct only the defective part of a script (owner
+    2026-10-22). Returns [{voiceover, visual, video_prompt, cast, beat}] or raises."""
+    from services import director
+    chunks = (story.get("script") or {}).get("chunks") or []
+    n = end - start + 1
+    roster = [{"id": c.get("id"), "name": c.get("name")} for c in story.get("characters") or []]
+    before = "\n".join(f"{i + 1}. {c.get('voiceover', '')}" for i, c in enumerate(chunks[:start]))
+    after = "\n".join(f"{i + 1}. {c.get('voiceover', '')}" for i, c in enumerate(chunks[end + 1:], start=end + 1))
+    prompt = f"""STORY SOURCE:
+{str(story.get('source_text') or '')[:3000]}
+
+CHARACTERS (use only these ids in "cast"): {json.dumps(roster, ensure_ascii=False)}
+
+SCENES BEFORE (keep as they are):
+{before or '(none)'}
+
+SCENES AFTER (keep as they are):
+{after or '(none)'}
+
+TASK: write exactly {n} new scenes to replace scenes {start + 1}-{end + 1}. {instruction}
+Rules: each voiceover 15-30 words of natural spoken Hindi in Devanagari; every scene shows ONE new visible event and
+moves the story forward; never repeat or paraphrase a line from the scenes before or after; no moralising, no lessons,
+no "this story teaches us", no calls to follow — the scenes after already contain the lesson and the call to action.
+Return ONLY JSON: {{"scenes": [{{"voiceover": "", "visual": "English description of the image", "cast": ["character ids visible"], "beat": "story|twist|climax|action"}}]}}"""
+    data = await director.ask(prompt, system=REWRITE_SYSTEM, local_session="script", require_cloud=True)
+    scenes = [s for s in (data.get("scenes") or []) if isinstance(s, dict) and str(s.get("voiceover") or "").strip()]
+    if len(scenes) != n:
+        raise ValueError(f"rewrite returned {len(scenes)} scenes, expected {n}")
+    ids = {c.get("id") for c in story.get("characters") or []}
+    for s in scenes:
+        s["cast"] = [c for c in s.get("cast") or [] if c in ids][:4]
+        s["video_prompt"] = str(s.get("visual") or "")
+        s["beat"] = s.get("beat") if s.get("beat") in ("story", "twist", "climax", "action") else "story"
+    return scenes
