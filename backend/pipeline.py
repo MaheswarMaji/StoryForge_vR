@@ -141,7 +141,9 @@ async def _editor_pass(story_id, story, channel, set_story):
             "corrections_applied": applied + (1 if hook_line else 0),
             "notes": editor.get("editor_notes", []),
         }
-        story["script"]["viral_score"] = editor.get("viral_score", {})
+        # the editor's own estimate graded its own edits (95 for a broken script): kept as a note only; the score that
+        # counts comes from services/virality (story gate below)
+        story["script"]["editor_viral_estimate"] = editor.get("viral_score", {})
         await set_story(script=story["script"])
         return story["script"]["chunks"], editor
     except Exception as e:
@@ -1246,6 +1248,7 @@ async def produce_video(story_id: str, setp, job_id=""):
             chunks, editor = await _editor_pass(story_id, story, channel, set_story)
             story["script"].setdefault("editor", {})["second_pass"] = True
             print(f"[pipeline] fact-check second pass for {story_id}: factual_ok={editor.get('factual_ok')}", flush=True)
+        await _story_gate(story_id, story, set_story, setp)
         await _viral_tune(story_id, story, channel, set_story, setp)
         chunks = story["script"]["chunks"]
         if story["script"].get("editor", {}).get("factual_ok") is not False:
@@ -1784,6 +1787,51 @@ def _editor_approved(story) -> bool:
             and not ed.get("unavailable") and vs >= VIRAL_MIN)
 
 
+class StoryRejected(RuntimeError):
+    """The storyline is broken beyond a targeted fix: the story goes back for a fresh script, nothing is rendered."""
+
+
+async def _story_gate(story_id, story, set_story, setp, fix: bool = True):
+    """Storyline flow + calibrated virality before anything is drawn (owner 2026-10-23: Muchukunda had no sequence,
+    repeated narration and still scored 95). A flow problem gets ONE targeted rewrite of the affected scenes (<= 12)
+    and a re-check; still broken → StoryRejected (the autopilot writes a fresh script once). Stores script.flow and
+    script.viral_score (virality v2)."""
+    from services import agents, director, virality
+    await setp(3, "Storyline check")
+    if os.environ.get("STORY_FLOW_GATE", "1") == "0":
+        flow = {"ok": True, "problems": [], "skipped": "STORY_FLOW_GATE=0"}
+    else:
+        flow = await agents.story_flow_check(story)
+    if not flow["ok"] and fix:
+        scenes = sorted({int(n) for p in flow["problems"] for n in p.get("scenes") or [] if str(n).isdigit()})
+        chunks = story["script"]["chunks"]
+        if scenes and scenes[-1] - scenes[0] < 12:
+            lo, hi = max(1, scenes[0]) - 1, min(len(chunks), scenes[-1]) - 1
+            await setp(3, f"Storyline problems in scenes {lo + 1}-{hi + 1}: targeted rewrite")
+            why = "; ".join(f"{p.get('type')} {p.get('scenes')}: {p.get('detail')}" for p in flow["problems"])[:900]
+            try:
+                new = await agents.rewrite_scenes(story, lo, hi, f"Fix these storyline problems so the whole story "
+                                                                 f"plays in the right order with no repetition: {why}")
+                await director.storyboard(story, new)
+                scene_direction.reconcile_cast(story, new)
+                for k, n in enumerate(new):
+                    old = chunks[lo + k]
+                    chunks[lo + k] = {**{x: old.get(x) for x in ("emotion", "camera") if old.get(x)}, **n}
+                _invalidate_caches(story_id, set(range(lo, hi + 1)))
+                story["script"]["chunks"] = chunks
+                flow = await agents.story_flow_check(story)
+                print(f"[pipeline] storyline fix {story_id} scenes {lo + 1}-{hi + 1}: ok={flow['ok']}", flush=True)
+            except Exception as e:
+                print(f"[pipeline] storyline fix failed for {story_id}: {str(e)[:160]}", flush=True)
+    story["script"]["flow"] = flow
+    v = await virality.score(story, flow)
+    story["script"]["viral_score"] = v
+    await set_story(script=story["script"])
+    print(f"[pipeline] story gate {story_id}: flow ok={flow['ok']} virality={v['total']} {v['components']} caps={v['caps']}", flush=True)
+    if fix and not flow["ok"]:
+        raise StoryRejected("storyline: " + "; ".join(f"{p.get('type')} {p.get('scenes')}" for p in flow["problems"])[:300])
+
+
 # ================= virality tune (before any rendering) =================
 VIRAL_MIN = int(os.environ.get("VIRAL_MIN", "85"))
 
@@ -1796,7 +1844,7 @@ async def _viral_tune(story_id, story, channel, set_story, setp):
     import json as _json
     sc = story.get("script") or {}
     vs = (sc.get("viral_score") or {}).get("total")
-    if vs is None or vs >= VIRAL_MIN or sc.get("viral_tuning"):
+    if vs is None or vs >= VIRAL_MIN or sc.get("viral_tuning") or (sc.get("viral_score") or {}).get("critic_ok") is False:
         return
     history, best = [], int(vs)
     for rnd in range(2):
@@ -1813,8 +1861,9 @@ async def _viral_tune(story_id, story, channel, set_story, setp):
             history.append({"round": rnd + 1, "scope": sug.get("scope"), "note": "coach proposed no edits"})
             break
         _, editor = await _editor_pass(story_id, story, channel, set_story)
+        await _story_gate(story_id, story, set_story, setp, fix=False)
         new = int((story["script"].get("viral_score") or {}).get("total") or 0)
-        ok = new > best and editor.get("factual_ok") is not False
+        ok = new > best and editor.get("factual_ok") is not False and (story["script"].get("flow") or {}).get("ok")
         history.append({"round": rnd + 1, "scope": sug.get("scope"), "scenes": sorted(changed), "before": best,
                         "after": new, "accepted": ok})
         print(f"[pipeline] virality tune {story_id} round {rnd + 1}: {best} → {new} ({'kept' if ok else 'reverted'})", flush=True)

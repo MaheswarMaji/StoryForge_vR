@@ -116,7 +116,11 @@ def analyse(story: dict) -> dict:
     vs = ((story.get("script") or {}).get("viral_score") or {}).get("total")
     if isinstance(vs, (int, float)):
         vmin = int(os.environ.get("VIRAL_MIN", "85"))  # owner 2026-10-22: ≥85 to be ready to post
-        checks.append(_check("viral_score", vs >= vmin, f"{vs}/100 (editor estimate, needs {vmin})"))
+        vsd = (story.get("script") or {}).get("viral_score") or {}
+        if vsd.get("critic_ok") is False:  # the critic's reply was not usable: report, do not block on a non-score
+            checks.append(_check("viral_score", True, f"{vs}/100 (critic unavailable — measured parts only)", blocking=False))
+        else:
+            checks.append(_check("viral_score", vs >= vmin, f"{vs}/100 (virality {vsd.get('version', 'editor estimate')}, needs {vmin})"))
     ed = (story.get("script") or {}).get("editor") or {}
     if "factual_ok" in ed:
         checks.append(_check("fact_check", ed.get("factual_ok") is not False,

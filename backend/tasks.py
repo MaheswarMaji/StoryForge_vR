@@ -253,6 +253,11 @@ def _script_quality_issues(script: dict, target_seconds: int) -> dict:
     # Preaching padding (2026-10-23): Muchukunda ended with 8 and Garuda with 10 moralising lines in a row, labelled
     # "story"/"action" so the lesson count missed them — a minute of sermon where viewers leave. Allowed: the lesson
     # line(s), the call to follow, and one reflective line.
+    # sentence fragments: a shot cut mid-sentence ("इंद्र के वरदान के अनुसार,") — Muchukunda 2026-10-23
+    frags = [i for i, ch in enumerate(chunks) if isinstance(ch, dict) and str(ch.get("voiceover") or "").strip()
+             and (str(ch.get("voiceover")).strip()[-1] in ",;:—-" or len(str(ch.get("voiceover")).split()) < 5)]
+    if frags:
+        issues["fragments"] = frags
     preach = [i for i, ch in enumerate(chunks) if isinstance(ch, dict) and SERMON.search(str(ch.get("voiceover") or ""))]
     if len(preach) > 3:
         issues["sermon_padding"] = preach
@@ -886,8 +891,20 @@ async def run_script_segment_job(job, setp):
 
 
 async def run_produce_job(job, setp):
-    from pipeline import produce_video
-    await produce_video(job["ref_id"], setp, job_id=job["_id"])
+    from pipeline import StoryRejected, produce_video
+    try:
+        await produce_video(job["ref_id"], setp, job_id=job["_id"])
+    except StoryRejected as e:
+        # broken storyline even after a targeted fix: nothing is rendered; the autopilot writes ONE fresh script
+        await db.stories.update_one({"_id": job["ref_id"]}, {"$set": {"status": "script_failed",
+                                                                      "stage": f"Storyline rejected before rendering: {str(e)[:200]}"}})
+        try:
+            import health
+            s = await db.stories.find_one({"_id": job["ref_id"]}, {"title_english": 1})
+            health.telegram(f"🚫 Storyline check rejected “{(s or {}).get('title_english') or job['ref_id']}” before rendering "
+                            f"({str(e)[:200]}). The autopilot writes a fresh script once.")
+        except Exception:
+            pass
 
 
 async def run_segment_fix_job(job, setp):

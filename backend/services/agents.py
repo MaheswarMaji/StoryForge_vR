@@ -742,7 +742,14 @@ moves the story forward; never repeat or paraphrase a line from the scenes befor
 no "this story teaches us", no calls to follow — the scenes after already contain the lesson and the call to action.
 Return ONLY JSON: {{"scenes": [{{"voiceover": "", "visual": "English description of the image", "cast": ["character ids visible"], "beat": "story|twist|climax|action"}}]}}"""
     data = await director.ask(prompt, system=REWRITE_SYSTEM, local_session="script", require_cloud=True)
-    scenes = [s for s in (data.get("scenes") or []) if isinstance(s, dict) and str(s.get("voiceover") or "").strip()]
+    if isinstance(data, list):
+        data = {"scenes": data}
+    raw = data.get("scenes") or next((v for v in data.values() if isinstance(v, list) and v and isinstance(v[0], dict)), [])
+    scenes = [s for s in raw if isinstance(s, dict) and str(s.get("voiceover") or s.get("narration") or "").strip()]
+    for s in scenes:
+        s["voiceover"] = str(s.get("voiceover") or s.get("narration") or "").strip()
+    if len(scenes) != n:
+        print(f"[rewrite] reply keys {list(data)[:8]}, {len(scenes)} usable scenes: {json.dumps(data, ensure_ascii=False)[:400]}", flush=True)
     if len(scenes) != n:
         raise ValueError(f"rewrite returned {len(scenes)} scenes, expected {n}")
     ids = {c.get("id") for c in story.get("characters") or []}
@@ -751,3 +758,63 @@ Return ONLY JSON: {{"scenes": [{{"voiceover": "", "visual": "English description
         s["video_prompt"] = str(s.get("visual") or "")
         s["beat"] = s.get("beat") if s.get("beat") in ("story", "twist", "climax", "action") else "story"
     return scenes
+
+
+# ── Storyline flow check ─────────────────────────────────────────────────────
+
+FLOW_SCHEMA = {"type": "object", "required": ["ok", "problems"], "properties": {
+    "ok": {"type": "boolean"},
+    "problems": {"type": "array", "items": {"type": "object", "required": ["type", "scenes", "detail"], "properties": {
+        "type": {"type": "string"}, "scenes": {"type": "array", "items": {"type": "integer"}}, "detail": {"type": "string"}}}}}}
+
+
+async def story_flow_check(story: dict) -> dict:
+    """Does the narration tell the source story once, in order? (owner 2026-10-23: Muchukunda told its ending twice and
+    every per-scene check passed.) The LLM only EXTRACTS — the source's key events in order, then the key event each scene
+    narrates — and code judges: event numbers must move forward (back = out_of_order; an event returning after others =
+    repeated; an event no scene tells = missing). Asked to judge directly, the local model called the broken Muchukunda
+    script fine. {"ok", "problems": [{type, scenes (1-based), detail}], "events", "tags"}."""
+    from services import director
+    chunks = (story.get("script") or {}).get("chunks") or []
+    ev = await director.ask(f"""SOURCE STORY:
+{str(story.get('source_text') or '')[:3000]}
+
+List the 6-10 key events of this story in the order they happen, each as a short English phrase (max 8 words).
+Return ONLY JSON: {{"events": ["...", "..."]}}""", system="You extract story structure precisely. JSON only.",
+                            schema={"type": "object", "required": ["events"], "properties": {"events": {"type": "array", "items": {"type": "string"}}}},
+                            local_session="editor")
+    events = [str(e).strip() for e in ev.get("events") or [] if str(e).strip()][:12]
+    if len(events) < 3:
+        return {"ok": True, "problems": [], "skipped": "could not extract the source's events"}
+    numbered = "\n".join(f"{k + 1}. {e}" for k, e in enumerate(events))
+    lines = "\n".join(f"{i + 1}. {c.get('voiceover', '')}" for i, c in enumerate(chunks))
+    tg = await director.ask(f"""KEY EVENTS (numbered, in story order):
+{numbered}
+
+SCENES (narration, in the order the video plays):
+{lines}
+
+For EVERY scene give the number of the key event it narrates, or 0 if it narrates none of them (an opening question,
+general commentary, a lesson or a call to follow). Return ONLY JSON: {{"tags": [one integer per scene, {len(chunks)} in total]}}""",
+                            system="You label scenes precisely. JSON only.",
+                            schema={"type": "object", "required": ["tags"], "properties": {"tags": {"type": "array", "items": {"type": "integer"}}}},
+                            local_session="editor")
+    tags = [int(t) if str(t).lstrip("-").isdigit() else 0 for t in tg.get("tags") or []]
+    if len(tags) != len(chunks):
+        return {"ok": True, "problems": [], "skipped": f"labels for {len(tags)} of {len(chunks)} scenes", "events": events}
+    probs, seen_max, last_scene = [], 0, {}
+    for i, t in enumerate(tags):
+        if not 1 <= t <= len(events):
+            continue
+        if t < seen_max - 1:  # a step back of two or more events: told out of order
+            probs.append({"type": "out_of_order", "scenes": [i + 1],
+                          "detail": f"tells '{events[t - 1]}' after '{events[seen_max - 1]}' was already told"})
+        elif t in last_scene and any(1 <= tags[j] <= len(events) and tags[j] != t for j in range(last_scene[t] + 1, i)):
+            probs.append({"type": "repeated", "scenes": [last_scene[t] + 1, i + 1], "detail": f"'{events[t - 1]}' told again"})
+        last_scene[t] = i
+        seen_max = max(seen_max, t)
+    told = set(tags)
+    for k, e in enumerate(events):
+        if k + 1 not in told and k not in (0, len(events) - 1):  # middle events must be told; first/last may be implied
+            probs.append({"type": "missing", "scenes": [], "detail": f"never tells '{e}'"})
+    return {"ok": not probs, "problems": probs[:12], "events": events, "tags": tags}
