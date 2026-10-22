@@ -315,12 +315,13 @@ _GEN_BOUNDS = {
 
 
 CREATIVE_SESSIONS = {"script", "plan-cast", "director", "native-script", "asset-needs"}
-_MODEL_LAYERS = {"qwen2.5:32b": (64, 0.31), "qwen2.5:14b": (48, 0.19), "qwen2.5:72b": (80, 0.59),
-                 "deepseek-r1:32b": (64, 0.31), "llama3.1:8b": (32, 0.15), "gemma3:27b": (62, 0.28),
-                 "aya-expanse:32b": (40, 0.50)}
+# (layers, GB of weights per layer, MB of KV cache per layer per 1k context tokens)
+_MODEL_LAYERS = {"qwen2.5:32b": (64, 0.31, 4), "qwen2.5:14b": (48, 0.19, 4), "qwen2.5:72b": (80, 0.59, 4),
+                 "deepseek-r1:32b": (64, 0.31, 4), "llama3.1:8b": (32, 0.15, 4), "gemma3:27b": (62, 0.28, 8),
+                 "aya-expanse:32b": (40, 0.50, 4)}
 
 
-async def _free_gpu_layers(model: str) -> int:
+async def _free_gpu_layers(model: str, num_ctx: int = 4096) -> int:
     """Layers of a creative model to offload when the A2 is FREE (owner 2026-10-22: "even GPU can be explored if free"):
     no studio job queued/running and enough free VRAM; 0 = stay on CPU. Videos always keep priority."""
     import subprocess
@@ -338,9 +339,10 @@ async def _free_gpu_layers(model: str) -> int:
                                   capture_output=True, text=True, timeout=15).stdout.split()[0])
     except Exception:
         return 0
-    layers, gb = _MODEL_LAYERS.get(model, (40, 0.3))
-    usable = (free - 2500) / 1024  # keep ~2.5 GB for the KV cache and compute buffers
-    return max(0, min(layers, int(usable / gb))) if usable > 4 else 0
+    layers, gb, kv_mb = _MODEL_LAYERS.get(model, (40, 0.3, 8))
+    usable = (free - 2000) / 1024  # ~2 GB for compute buffers; the KV cache of each offloaded layer is counted below
+    per_layer = gb + kv_mb * num_ctx / 1024 / 1024
+    return max(0, min(layers, int(usable / per_layer))) if usable > 4 else 0
 
 
 def _ollama_num_thread() -> int:
@@ -392,7 +394,13 @@ async def _ollama_json(system: str, prompt: str, model: str = "",
     creative = session in CREATIVE_SESSIONS
     if creative and not model:
         _model = os.environ.get("OLLAMA_SCRIPT_MODEL", "gemma3:27b").strip()  # writing quality: 8B/14B broke Hindi
-    bounds = _GEN_BOUNDS.get(kind, _GEN_BOUNDS["default"])
+    bounds = dict(_GEN_BOUNDS.get(kind, _GEN_BOUNDS["default"]))
+    # the context must hold the whole prompt plus the reply: Ollama silently drops the start of an over-long prompt
+    # (2026-10-22: a 46k-char fact-check prompt ran in 12k tokens, i.e. the editor never read most of the script).
+    # ~2.5 chars/token is conservative for Devanagari + JSON.
+    need = int((len(system) + len(prompt)) / 2.5) + bounds["num_predict"] + 256
+    if need > bounds["num_ctx"]:
+        bounds["num_ctx"] = min(32768, -(-need // 1024) * 1024)
 
     # Content-addressed cache
     from services.llm_cache import get as _cache_get, put as _cache_put
@@ -402,7 +410,7 @@ async def _ollama_json(system: str, prompt: str, model: str = "",
         return cached
 
     format_value = _schema_for(session, kind)
-    gpu_layers = await _free_gpu_layers(_model) if creative else 0
+    gpu_layers = await _free_gpu_layers(_model, bounds["num_ctx"]) if creative else 0
     payload = {
         "model":       _model,
         "stream":      False,
