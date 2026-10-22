@@ -512,6 +512,8 @@ class ScriptRejected(Exception):
 
 def _must_not_degrade(story: dict, e: Exception) -> bool:
     from services import director
+    if isinstance(e, (NameError, TypeError, AttributeError, KeyError, SyntaxError, ImportError)):
+        raise e  # a code bug must fail the job loudly (health alert), not burn the deferral budget (2026-10-22)
     return isinstance(e, director.CloudUnavailable) or bool(story.get("autopilot")) or int(story.get("target_seconds") or 90) >= 150
 
 

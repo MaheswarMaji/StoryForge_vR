@@ -201,7 +201,7 @@ Rules:
   style), build, and a costume COLOUR PALETTE that no other character shares, plus one signature accessory. Two
   elderly sages must still differ clearly (e.g. one bald with a short grey beard in ochre, the other with matted
   black-grey hair, long white beard and a deer-skin wrap).
-{nudge}
+{{nudge}}
 Return ONLY JSON: {{"characters": [{{"id": "...", "name": "...", "description": "..."}}]}}"""
 
     data = await _plan_cast_call(story, prompt.replace("{nudge}", ""))
