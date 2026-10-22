@@ -10,13 +10,14 @@ an idle GPU. The job id is a fingerprint of the inputs, so a restarted render re
 """
 import asyncio
 import hashlib
+import os
 import json
 import time
 from pathlib import Path
 
 from services.generation import ProviderFailure
 
-TOOL = "studio_storyforge_repair_v002/repair.py"  # v002 = v001 head/scene + edit/inpaint
+TOOL = os.environ.get("STUDIO_REPAIR_TOOL", "studio_storyforge_repair_v003/repair.py")  # v003 = Qwen-Image-Edit + batches; v002 = FLUX klein
 TIMEOUT_S = 45 * 60
 
 
@@ -65,52 +66,100 @@ def scene_text(story_id: str, index: int, fallback: str) -> str:
     return fallback
 
 
-async def _run(kind: str, spec: dict, story_id: str, index: int, note=None) -> Path:
-    from services import studio_local
-    from services.studio_video import _read, _release_comfy, _write
+BATCH_WINDOW_S = float(os.environ.get("REPAIR_BATCH_WINDOW_S", "25"))
+BATCH_MAX = int(os.environ.get("REPAIR_BATCH_MAX", "8"))
+_pending: list = []      # [(qid, spec, story_id, index, kind, future)]
+_flusher = None
 
+
+async def _run(kind: str, spec: dict, story_id: str, index: int, note=None) -> Path:
+    """Queue one repair. Requests arriving within BATCH_WINDOW_S of each other run as ONE studio job (one ComfyUI
+    session, models loaded once — a FLUX repair was ~100 s of loading for ~10 s of work, 2026-10-23)."""
+    global _flusher
     p = _paths()
     if not available():
         raise ProviderFailure("studio repair tool not installed", code="NOT_CONFIGURED")
-    fp = hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()[:10]
+    fp = hashlib.sha256(json.dumps({**spec, "tool": TOOL}, sort_keys=True).encode()).hexdigest()[:10]
     qid = f"sf_repair_{story_id}_s{index + 1:02d}_{kind}_{fp}"
     out = p["out"] / story_id / f"S{index + 1:02d}" / f"{kind}_{fp}"
     spec = {**spec, "out_dir": str(out)}
+    done = _result(out)
+    if done:
+        return done
+    fut = asyncio.get_running_loop().create_future()
+    _pending.append((qid, spec, story_id, index, kind, fut))
+    if note:
+        what = f"image edit ({kind})" if kind in ("edit", "inpaint") else f"character repair ({kind})"
+        await note(f"Scene {index + 1}: {what} queued for the next studio GPU batch")
+    if _flusher is None or _flusher.done():
+        _flusher = asyncio.create_task(_flush_loop())
+    return await asyncio.wait_for(fut, timeout=TIMEOUT_S + BATCH_WINDOW_S + 600)
+
+
+def _result(out: Path):
+    from services.studio_video import _read
+    info = _read(out / "repair.json")
+    img = out / "repaired.png"
+    return img if info.get("status") == "done" and img.exists() else None
+
+
+async def _flush_loop():
+    while _pending:
+        await asyncio.sleep(BATCH_WINDOW_S)  # let concurrent scenes add their repairs
+        batch = _pending[:BATCH_MAX]
+        del _pending[:len(batch)]
+        try:
+            await _submit_batch(batch)
+        except Exception as e:
+            for *_, fut in batch:
+                if not fut.done():
+                    fut.set_exception(e if isinstance(e, ProviderFailure) else ProviderFailure(str(e)[:300], code="REPAIR_BATCH"))
+
+
+async def _submit_batch(batch: list):
+    from services import studio_local
+    from services.studio_video import _read, _release_comfy, _write
+    p = _paths()
+    items = [b[1] for b in batch]
+    story_id = batch[0][2]
+    bid = hashlib.sha256(json.dumps([b[0] for b in batch]).encode()).hexdigest()[:10]
+    qid = f"sf_repair_{story_id}_batch{len(batch)}_{bid}"
+    out = p["out"] / story_id / "batches" / bid
     job_file, spec_file = p["jobs"] / f"{qid}.json", p["specs"] / f"{qid}.spec.json"
 
-    async def _note(text):
-        if note:
-            await note(text)
+    async def _quiet(_text):
+        return None
 
     async with studio_local._GLOBAL:
-        job = _read(job_file)
-        if not job and not (out / "repair.json").exists():
-            await _release_comfy(_note)
-            spec_file.write_text(json.dumps(spec, indent=2, ensure_ascii=False))
-            job = {"id": qid, "priority": 1, "spec_path": str(spec_file),
-                   "spec_sha256": hashlib.sha256(spec_file.read_bytes()).hexdigest(), "n_images": 0, "est_min": 3,
-                   "depends_on": [], "status": "queued", "source": "storyforge", "out_dir": str(out),
-                   "cmd": [str(p["python"]), str(p["tool"]), "--spec", str(spec_file)], "name_prefix": "sfrepair_", "qc": [],
-                   "notes": f"StoryForge character repair ({kind}): story {story_id} scene {index + 1}"}
-            _write(job_file, job)
+        if not _read(job_file):
+            await _release_comfy(_quiet)
+            out.mkdir(parents=True, exist_ok=True)
+            spec_file.write_text(json.dumps({"mode": "batch", "items": items, "out_dir": str(out)}, indent=2, ensure_ascii=False))
+            _write(job_file, {"id": qid, "priority": 1, "spec_path": str(spec_file),
+                              "spec_sha256": hashlib.sha256(spec_file.read_bytes()).hexdigest(), "n_images": 0,
+                              "est_min": 2 + 2 * len(items), "depends_on": [], "status": "queued", "source": "storyforge",
+                              "out_dir": str(out), "cmd": [str(p["python"]), str(p["tool"]), "--spec", str(spec_file)],
+                              "name_prefix": "sfrepair_", "qc": [],
+                              "notes": f"StoryForge repair batch: {len(items)} item(s), story {story_id}"})
         deadline = time.monotonic() + TIMEOUT_S
         while True:
-            st = (_read(job_file) or {}).get("status") or ("done" if (out / "repair.json").exists() else "queued")
+            st = (_read(job_file) or {}).get("status") or "queued"
             if st == "done" or st in ("blocked", "cancelled", "failed") or str(st).startswith("refused"):
                 break
             if time.monotonic() > deadline:
-                raise ProviderFailure(f"repair job {qid} still {st} after {TIMEOUT_S // 60} min", code="POLL_TIMEOUT")
-            what = f"image edit ({kind})" if kind in ("edit", "inpaint") else f"character repair ({kind})"
-            await _note(f"Scene {index + 1}: {what} {'running' if st == 'running' else 'queued'} on the studio GPU")
+                raise ProviderFailure(f"repair batch {qid} still {st} after {TIMEOUT_S // 60} min", code="POLL_TIMEOUT")
             if st != "running":
-                await _release_comfy(_note)
+                await _release_comfy(_quiet)
             await asyncio.sleep(10)
-    info = _read(out / "repair.json")
-    img = out / "repaired.png"
-    if info.get("status") != "done" or not img.exists():
-        raise ProviderFailure(f"repair job {qid} produced no image: {info.get('error') or (_read(job_file) or {}).get('status')}",
-                              code="MISSING_ARTIFACT")
-    return img
+    for q, spec, sid, index, kind, fut in batch:
+        img = _result(Path(spec["out_dir"]))
+        if fut.done():
+            continue
+        if img:
+            fut.set_result(img)
+        else:
+            err = _read(Path(spec["out_dir"]) / "repair.json").get("error") or st
+            fut.set_exception(ProviderFailure(f"repair {q} produced no image: {err}", code="MISSING_ARTIFACT"))
 
 
 async def head(story_id: str, index: int, image: Path, box: list, char_portrait: Path, prompt: str, seed: int, note=None) -> Path:
@@ -121,7 +170,7 @@ async def head(story_id: str, index: int, image: Path, box: list, char_portrait:
 
 
 async def scene(story_id: str, index: int, portraits: list, prompt: str, seed: int, note=None,
-                width: int = 576, height: int = 1024) -> Path:
+                width: int = 720, height: int = 1280) -> Path:
     spec = {"mode": "scene", "portraits": [str(Path(p).resolve()) for p in portraits], "prompt": prompt, "seed": int(seed),
             "width": int(width), "height": int(height)}
     return await _run("scene", spec, story_id, index, note)
