@@ -306,7 +306,8 @@ async def cutout_harvested(limit: int = 6) -> int:
 async def tick() -> dict:
     got = await ingest()
     await cutout_harvested()
-    if await paused():
+    from job_queue import production_locked
+    if await paused() or await production_locked():
         return {"ingested": got, "submitted": None, "reason": "paused"}
     if await db.asset_batches.count_documents({"status": "submitted"}):
         return {"ingested": got, "submitted": None, "reason": "batch pending"}

@@ -64,9 +64,24 @@ async def _update(job_id, **kw):
     await db.jobs.update_one({"_id": job_id}, {"$set": kw})
 
 
+# owner 2026-10-23: production stopped until the pipeline is calibrated. A lock in db.settings ("production_lock")
+# keeps every generation job queued — an earlier session resumed production by re-enabling the autopilot and
+# re-queuing jobs; flags on stories and the autopilot alone could not prevent that.
+GENERATION_JOBS = ["produce", "script", "script_segment", "segment_fix", "edit_request", "improve", "auto_repair",
+                   "variants", "translate"]
+
+
+async def production_locked() -> dict:
+    doc = await db.settings.find_one({"key": "production_lock"}) or {}
+    return doc if doc.get("locked") else {}
+
+
 async def _claim_next(idx: int):
+    query = {"status": "queued"}
+    if await production_locked():
+        query["type"] = {"$nin": GENERATION_JOBS}
     return await db.jobs.find_one_and_update(
-        {"status": "queued"},
+        query,
         {"$set": {"status": "running", "started_at": now(), "worker": f"worker-{idx}"}},
         sort=[("priority", 1), ("created_at", 1)],
     )
