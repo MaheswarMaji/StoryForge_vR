@@ -31,6 +31,43 @@ DEFAULTS = {"enabled": True, "videos_per_day": 3, "lengths": [300, 420, 240], "c
             "clip_engine": "cloud", "clip_cloud_model": "minimax_h3"}
 
 
+def _clear_failed_stills(story_id: str) -> int:
+    """The stills tool keeps a failed scene's attempt and never re-runs it ("retained job is not retried"); remove the
+    attempts that produced no image so a retry draws them afresh. Finished scenes are kept."""
+    import shutil
+    from pathlib import Path
+    n = 0
+    for scene_rev in (Path.home() / "studio/projects").glob(f"storyforge_{story_id}*/stills_v*/run_*/scenes/*/r001"):
+        if not (scene_rev / "candidate.png").exists():
+            shutil.rmtree(scene_rev, ignore_errors=True)
+            n += 1
+    return n
+
+
+async def _free_gpu():
+    """Stop an idle ComfyUI and unload every Ollama model from the GPU before a retry."""
+    import httpx
+    from services import studio_video, vision_qc
+    try:
+        async def _quiet(_t):
+            return None
+        await studio_video._release_comfy(_quiet)
+    except Exception:
+        pass
+    try:
+        await vision_qc.release_gpu()
+    except Exception:
+        pass
+    try:
+        async with httpx.AsyncClient(timeout=20) as c:
+            ps = (await c.get("http://127.0.0.1:11434/api/ps")).json().get("models", [])
+            for m in ps:
+                if m.get("size_vram"):
+                    await c.post("http://127.0.0.1:11434/api/generate", json={"model": m["name"], "keep_alive": 0})
+    except Exception:
+        pass
+
+
 def _tg(text: str):
     try:
         import health
@@ -131,18 +168,32 @@ async def tick() -> dict:
         return {"reason": "autopilot disabled"}
     queued = []
     # deferred scripts (strong model unavailable) retry every ~20 min, up to 6 times; rejected scripts: one re-script
-    async for s in db.stories.find({"autopilot": True, "status": "draft", "script_deferred_at": {"$exists": True}}):
+    async for s in db.stories.find({"autopilot": True, "status": "draft", "script_deferred_at": {"$exists": True}, "hold": {"$ne": True}}):
         if int(s.get("script_deferrals") or 0) >= 6:
             await db.stories.update_one({"_id": s["_id"]}, {"$set": {"status": "script_failed",
                                                                      "stage": "Script model unavailable for hours — topic dropped"}})
             continue
         if (utcnow().replace(tzinfo=None) - s["script_deferred_at"].replace(tzinfo=None)).total_seconds() > 1100:
             await enqueue("script", s["_id"], f"Autopilot script retry #{int(s.get('script_deferrals') or 0) + 1}")
-    async for s in db.stories.find({"autopilot": True, "status": "script_failed", "autopilot_rescripted": {"$ne": True}}):
+    async for s in db.stories.find({"autopilot": True, "status": "script_failed", "autopilot_rescripted": {"$ne": True}, "hold": {"$ne": True}}):
         await db.stories.update_one({"_id": s["_id"]}, {"$set": {"status": "draft", "autopilot_rescripted": True, "script": {}}})
         await enqueue("script", s["_id"], "Autopilot re-script after rejection")
     rendering = await db.jobs.count_documents({"type": {"$in": ["produce", "auto_repair"]}, "status": {"$in": ["queued", "running"]}})
-    async for s in db.stories.find({"autopilot": True, "status": "script_ready"}).sort("created_at", 1):
+    # a render that failed on a GPU / studio error gets ONE automatic retry after the GPU is cleared (2026-10-23: a CUDA
+    # error in the stills batch left Garuda failed and nothing retried it)
+    async for s in db.stories.find({"autopilot": True, "status": "failed", "render_retried": {"$ne": True}, "hold": {"$ne": True}}):
+        err = f"{s.get('error') or ''} {s.get('stage') or ''}"
+        if any(k in err for k in ("STUDIO_FAILED", "CUDA", "out of memory", "Comfy", "studio", "ProviderFailure", "POLL_TIMEOUT")) \
+                and not await db.jobs.count_documents({"type": "produce", "status": {"$in": ["queued", "running"]}}):
+            await _free_gpu()
+            cleared = _clear_failed_stills(s["_id"])
+            await db.stories.update_one({"_id": s["_id"]}, {"$set": {"render_retried": True, "status": "rendering",
+                                                                     "stage": "Automatic retry after a GPU/studio error", "error": ""}})
+            await enqueue("produce", s["_id"], f"Autopilot retry: {s.get('title_english') or s['_id']}")
+            _tg(f"🔁 Autopilot: “{s.get('title_english') or s['_id']}” failed on a GPU/studio error ({err.strip()[:100]}). "
+                "Cleared the GPU and retrying the render once; finished work is reused.")
+            break
+    async for s in db.stories.find({"autopilot": True, "status": "script_ready", "hold": {"$ne": True}}).sort("created_at", 1):
         if (s.get("target_seconds") or 0) < cfg["length_seconds"] - 30 and not s.get("autopilot_rescripted"):
             # written for an older, shorter length setting (owner 2026-10-21: 3-4 min) — rewrite once before rendering
             await db.stories.update_one({"_id": s["_id"]}, {"$set": {"target_seconds": cfg["length_seconds"], "status": "draft",

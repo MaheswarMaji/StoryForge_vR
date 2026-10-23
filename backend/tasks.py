@@ -704,6 +704,23 @@ async def _run_script_job(job, setp):
         actual, lo, hi = quality["chunk_count_out_of_range"]
         print(f"[script] WARNING: {actual} chunks outside expected {lo}..{hi}",
               flush=True)
+    # ── Targeted fix before the blocking gates (2026-10-23): extra lessons, a preaching tail, a repeated line or a
+    # fragment are rewritten scene by scene instead of losing the whole script (the local writer kept adding lessons
+    # and topics were dropped) ──
+    if {"too_many_lessons", "sermon_padding", "duplicate_voiceovers", "fragments"} & set(quality):
+        try:
+            from pipeline import _auto_fix_script
+            tmp = {**story, "_id": story_id, "script": script, "characters": characters}
+
+            async def _noop(**kw):
+                return None
+            await _auto_fix_script(story_id, tmp, _noop, setp)
+            script = tmp["script"]
+            quality = _script_quality_issues(script, int(story.get("target_seconds") or 90))
+            print(f"[script] targeted fix applied; remaining issues: {quality}", flush=True)
+        except Exception as e:
+            print(f"[script] targeted fix failed: {str(e)[:160]}", flush=True)
+
     # ── Blocking gates (2026-10-22): a script that still fails these after its rewrite is never rendered ─────
     blocking = []
     if quality.get("chunk_count_out_of_range"):

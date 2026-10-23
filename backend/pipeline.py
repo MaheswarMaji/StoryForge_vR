@@ -1799,9 +1799,11 @@ async def _auto_fix_script(story_id, story, set_story, setp):
     chunks = story["script"]["chunks"]
     q = tasks._script_quality_issues(story["script"], int(story.get("target_seconds") or 90))
     spans = []
-    if q.get("sermon_padding"):
+    lesson_beats = [i for i, c in enumerate(chunks) if str(c.get("beat") or "").lower() == "lesson"]
+    extra_lessons = lesson_beats[:-2] if len(lesson_beats) > 2 else []
+    if q.get("sermon_padding") or extra_lessons:
         keep_tail = 2  # the lesson line and the call to follow stay
-        idx = [i for i in q["sermon_padding"] if i < len(chunks) - keep_tail]
+        idx = [i for i in list(q.get("sermon_padding") or []) + extra_lessons if i < len(chunks) - keep_tail]
         if idx:
             spans.append((min(idx), len(chunks) - keep_tail - 1, "Replace the preaching with more STORY: authentic later "
                           "episodes or consequences of this legend, shown as events, building to the final lesson."))

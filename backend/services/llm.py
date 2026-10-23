@@ -451,6 +451,10 @@ async def _ollama_json(system: str, prompt: str, model: str = "",
     if creative and not model:
         _model = os.environ.get("OLLAMA_SCRIPT_MODEL", "gemma3:27b").strip()  # writing quality: 8B/14B broke Hindi
     bounds = dict(_GEN_BOUNDS.get(kind, _GEN_BOUNDS["default"]))
+    if session in ("script", "rewrite"):
+        # a 30-48 scene Hindi script in JSON needs more than 10,000 tokens: the reply was cut at the ceiling and each of 3
+        # attempts failed after 30-40 min (Muchukunda 2026-10-23, ~4 h lost)
+        bounds["num_predict"] = max(int(bounds.get("num_predict", 0)), int(os.environ.get("SCRIPT_NUM_PREDICT", "24000")))
     # the context must hold the whole prompt plus the reply: Ollama silently drops the start of an over-long prompt
     # (2026-10-22: a 46k-char fact-check prompt ran in 12k tokens, i.e. the editor never read most of the script).
     # ~2.5 chars/token is conservative for Devanagari + JSON.
