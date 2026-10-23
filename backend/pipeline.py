@@ -693,13 +693,29 @@ def _repair_prompts(ctx, i, chunk, cast_chars: list) -> str:
             kinds.setdefault(k, []).append(c.get("name"))
     heads = " ".join(f"Exactly {len(n)} {k}-headed figure(s): {', '.join(n)}; every other figure has a human face."
                      for k, n in kinds.items())
-    scene = studio_repair.scene_text(ctx["story_id"], i, str(chunk.get("video_prompt") or chunk.get("visual") or ""))
+    if chunk.get("frame_text") and chunk.get("image_prompt"):
+        # the one-moment still text (services/frame_text): the clip text it replaces described several moments and the
+        # re-render drew them all again (calibration 2026-10-24)
+        scene, where = str(chunk["image_prompt"]), "Each figure appears exactly once, placed as the scene describes."
+    else:
+        scene = studio_repair.scene_text(ctx["story_id"], i, str(chunk.get("video_prompt") or chunk.get("visual") or ""))
+        where = (f"Positions, left to right: {', '.join(c.get('name') for c in cast_chars)} — standing apart, not "
+                 "overlapping, each figure fully visible.")
     return (f"{style}\nCreate ONE full-frame scene. The reference images are, in order: {order}. Each reference shows ONE "
             "character: copy each character's face, costume and proportions ONLY from its own reference, never from another.\n"
             + "\n".join(f"{c.get('name')}: {str(c.get('description', ''))[:400]} {vision_qc.identity_anchor(story, c)}."
                          for c in cast_chars)
-            + f"\n{heads}\nPositions, left to right: {', '.join(c.get('name') for c in cast_chars)} — standing apart, not "
-              "overlapping, each figure fully visible.\nSCENE: " + scene)
+            + f"\n{heads}\n{where} Nobody else in the picture.\nSCENE: " + scene)
+
+
+def _safe_prompt(ctx, chunk, c: dict) -> str:
+    """Last rung: a medium close-up of the scene's main character alone — the composition the stills bench drew clean
+    almost every time (2026-10-24). Less staging, but never an extra, duplicated or collaged figure."""
+    from services import vision_qc
+    mood = re.sub(r"\s+", " ", str(chunk.get("image_prompt") or chunk.get("visual") or ""))[:220]
+    return (f"{ctx['style']}\nMedium close-up of {c.get('name')} alone, from the chest up, one single figure in one "
+            f"single image: {str(c.get('description', ''))[:300]} {vision_qc.identity_anchor(ctx['story'], c)}. "
+            f"Expression and light fitting this moment: {mood}. Nobody else in the picture, no second copy, no panels.")
 
 
 async def _apply_repair(ctx, i, frame: Path, new_image: Path):
@@ -808,6 +824,22 @@ async def frame_gate(ctx, i, chunk, frame: Path, setp=None) -> dict:
         except Exception as e:
             print(f"[pipeline] scene {i + 1} remediation '{step}' failed: {str(e)[:240]}", flush=True)
             step = f"{step} — failed: {str(e)[:120]}"
+        if step is None and not ctx.setdefault("safe_shots", set()).__contains__(i) and studio_repair.available():
+            # ladder exhausted: never hand a failing still to the clip stage (it used to be animated and then block the
+            # video at the final gate) — fall back to the safe single-character shot, once
+            ids = chunk.get("cast") or []
+            main = next((c for c in story.get("characters") or [] if ids and c.get("id") == ids[0]), None)
+            ref = studio_repair.portrait(aid, main.get("id"), story) if main else None
+            if main and ref:
+                ctx["safe_shots"].add(i)
+                step = f"safe shot: {main.get('name')} alone (ladder exhausted)"
+                await say("character QC — safe single-character shot")
+                try:
+                    img = await studio_repair.scene(aid, i, [ref], _safe_prompt(ctx, chunk, main), seed=7000 + i)
+                    await _apply_repair(ctx, i, frame, img)
+                    chunk["safe_shot"] = main.get("id")
+                except Exception as e:
+                    step = f"{step} — failed: {str(e)[:120]}"
         if step is None:
             break  # ladder exhausted
         actions.append(step)

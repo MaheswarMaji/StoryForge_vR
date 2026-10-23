@@ -13,8 +13,9 @@ one object), names only the scene's cast as people and flags a legitimate crowd.
 import os
 import re
 
-MODEL = os.environ.get("FRAME_TEXT_MODEL", "gemma4:26b")  # MoE (~4B active): fast even when partly on the CPU
-VERSION = "ft2"
+# fits the A2 whole (16 tok/s); gemma4:26b only partly fitted and crawled at 0.2-3 tok/s (calibration 2026-10-24)
+MODEL = os.environ.get("FRAME_TEXT_MODEL", "gemma3:12b")
+VERSION = "ft4"
 
 PROMPT = """You turn a film shot description into ONE still image description for an image generator.
 Rules:
@@ -27,7 +28,17 @@ Rules:
 4. People: EVERY one of these characters must be visible and named: {cast}. With two characters in a close-up, frame
    both faces together (close two-shot). No one else may appear. Remove every other person (runners, onlookers, soldiers) unless the moment is impossible without them; then set "crowd": true and say "distant crowd".
    If the cast is empty, describe the place only, with no people unless a crowd is the subject (then "crowd": true).
-5. Keep the setting, light, mood and props. Max 45 words. Present tense.
+5. Start with the framing ("Close-up of ...", "Medium shot of ...", "Wide shot of ..."). Say "two-shot" only when two
+   characters are listed. Describe where each listed character is and what they do in that one moment.
+6. Keep the setting, light, mood and props. Max 45 words. Present tense.
+
+Examples
+- framing close-up, cast Kalayavana, shot "Tight close-up of Kalayavana's enraged face as he runs, dust rising under his feet"
+  → "Close-up of Kalayavana's enraged face, eyes blazing, mouth open in a roar, dust drifting in the harsh light behind him."
+- framing wide, cast Muchukunda, shot "Muchukunda enters a cave, sets his sword against the wall and slowly lies down"
+  → "Wide shot of a quiet mountain cave: King Muchukunda lies asleep on a stone platform, his sword and bow leaning against the rock wall."
+- framing close-up, cast Muchukunda, shot "Montage of battles as seasons change; his eyes grow exhausted"
+  → "Close-up of King Muchukunda's exhausted face, battle-scarred armour at his shoulders, smoke drifting behind him."
 
 Shot: {text}
 
@@ -53,6 +64,34 @@ def _source(chunk: dict) -> str:
     return re.split(r"\bStaging:", text)[0].strip()
 
 
+MOTION = re.compile(r"\b(run|runs|running|ran|walk|walks|walking|stride|strides|striding|chase|chases|chasing|flee|"
+                    r"flees|fleeing|lunge|lunges|lunging|march|marches|marching)\b")
+LIMBS = re.compile(r"\b(feet|foot|legs|full[- ]body|head to toe|crowd|army|soldiers)\b")
+SEQUENCE = re.compile(r"\b(then|afterwards|after that|before \w+ing|until|slowly (lies|sits|rises|stands)|begins? to|starts? to)\b|"
+                      r", and (then )?\w+s\b")
+PANELS = re.compile(r"\b(montage|time-?lapse|split[- ]screen|panels?|sequence of|series of|two suns|several moments)\b")
+
+
+def violations(fr: str, visual: str, n_cast: int) -> list:
+    """Rule breaks a code check can see in a frame text (the 12B writer is fast but loose: 'close-up … he runs, dust
+    around his feet' is exactly the text that made Qwen paint a face plus a full body — bench 2026-10-24)."""
+    low = visual.lower()
+    out = []
+    if fr in ("close-up", "extreme close-up"):
+        if MOTION.search(low):
+            out.append("a close-up cannot show running or walking — show the face/expression only")
+        subject = re.match(r"(extreme )?close-?up (shot )?(of|on) ([\w'’ -]{0,40})", low)
+        if fr == "close-up" and LIMBS.search(low) and not (subject and LIMBS.search(subject.group(4))):
+            out.append("a close-up shows only the face, hands or one object — no feet, legs, full body or crowds")
+    if SEQUENCE.search(low):
+        out.append("describe ONE frozen moment, not a sequence of actions")
+    if PANELS.search(low):
+        out.append("one single image — no montage, time-lapse, panels or several moments")
+    if n_cast < 2 and "two-shot" in low:
+        out.append('"two-shot" is only for two characters')
+    return out
+
+
 def _named(name: str, text: str) -> bool:
     """'King Muchukunda' counts as named by 'Muchukunda'; 'Lord Krishna' by 'Krishna'."""
     low = text.lower()
@@ -63,7 +102,7 @@ def _named(name: str, text: str) -> bool:
 async def apply(story: dict, chunks: list) -> list:
     """Write image_prompt (+ crowd) for every chunk that has none from this version. Returns the changed indexes.
     A failed rewrite leaves that chunk on its original text (the stills still run)."""
-    from services import llm
+    from services import llm, scene_direction
     names = {c.get("id"): c.get("name") for c in story.get("characters") or []}
     changed = []
     for i, ch in enumerate(chunks or []):
@@ -75,7 +114,7 @@ async def apply(story: dict, chunks: list) -> list:
         cast_names = [names.get(x) or x for x in ch.get("cast") or []]
         cast = ", ".join(cast_names) or "(none)"
         prompt, visual, out = PROMPT.format(framing=framing(ch), cast=cast, text=src), "", {}
-        for attempt in range(2):
+        for attempt in range(3):
             try:
                 out = await llm.ask_json("You write precise still-image descriptions. JSON only.", prompt,
                                          session="frame-text", model=MODEL, retries=1)
@@ -86,10 +125,19 @@ async def apply(story: dict, chunks: list) -> list:
             # 6/43 bench rewrites dropped a cast member (Krishna from "Muchukunda looks up at Krishna"): a missing
             # character loses his reference picture's purpose — ask once more, then keep the original text
             missing = [n for n in cast_names if not _named(n, visual)]
-            if not missing and len(visual.split()) >= 6:
+            # a story character outside this scene's cast ("Beside him, Kalayavana" in a Krishna-only shot) has no
+            # reference picture here and no place in the identity line — the model made a collage (bench scene 5)
+            others = [names.get(x) or x for x in scene_direction.mentioned(story, visual) if x not in (ch.get("cast") or [])]
+            broken = violations(framing(ch), visual, len(cast_names))
+            if not missing and not others and not broken and len(visual.split()) >= 6:
                 break
-            prompt += (f"\n\nYour previous answer left out {', '.join(missing)}. Every listed character must be "
-                       "visible and named." if missing else "")
+            if broken:
+                prompt += "\n\nYour previous answer broke these rules: " + "; ".join(broken) + ". Rewrite it."
+            if missing:
+                prompt += (f"\n\nYour previous answer left out {', '.join(missing)}. Every listed character must be "
+                           "visible and named.")
+            if others:
+                prompt += f"\n\nYour previous answer included {', '.join(others)}, who is not in this shot. Remove them."
             visual = ""
         if not visual:
             continue

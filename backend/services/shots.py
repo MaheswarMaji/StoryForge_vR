@@ -46,6 +46,10 @@ def shot_text(chunk: dict) -> str:
 def with_shot(chunk: dict, prompt: str) -> str:
     """Image prompt with the scene's framing first (models weight the opening words most)."""
     prompt = neutral_framing(prompt)
+    if chunk.get("frame_text") and chunk.get("image_prompt"):
+        # the frame text names its own framing; the generic prefix ("figures small in a vast setting", "the main
+        # character's face") contradicted it and invited extra people / collages (bench 2026-10-24)
+        return prompt
     return f"{shot_text(chunk)}{prompt}" if shot_text(chunk) and not prompt.startswith(shot_text(chunk)) else prompt
 
 

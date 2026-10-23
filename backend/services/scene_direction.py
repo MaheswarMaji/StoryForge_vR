@@ -80,7 +80,10 @@ def direction(story: dict, chunk: dict) -> str:
     head = (f"Exactly {len(chars)} character{'s' if len(chars) > 1 else ''}: " if not allows_extras(chunk)
             else f"Main character{'s' if len(chars) > 1 else ''}: ")
     tail = "" if allows_extras(chunk) else " Nobody else in the picture."
-    return composition(story, chunk) + " " + head + "; ".join(parts) + "." + tail + NO_TEXT
+    # frame text describes the moment and the staging itself; the generic geometry ("facing each other, overlapping")
+    # on top of "walks into the cave" made Qwen draw both — the pair twice (bench 2026-10-24, scenes 23/24)
+    geo = "" if chunk.get("frame_text") and chunk.get("image_prompt") else composition(story, chunk) + " "
+    return geo + head + "; ".join(parts) + "." + tail + NO_TEXT
 
 
 def composition(story: dict, chunk: dict) -> str:

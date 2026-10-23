@@ -319,7 +319,8 @@ _GEN_BOUNDS = {
 
 CREATIVE_SESSIONS = {"frame-text", "script", "plan-cast", "director", "native-script", "asset-needs", "editor", "improve", "rewrite", "story-flow", "virality-critic"}  # editor: its edits overwrite the Hindi narration — qwen2.5:14b mistranslated (शपथ for curse)
 # (layers, GB of weights per layer, MB of KV cache per layer per 1k context tokens)
-_MODEL_LAYERS = {"qwen2.5:32b": (64, 0.31, 4), "qwen2.5:14b": (48, 0.19, 4), "qwen2.5:72b": (80, 0.59, 4),
+_MODEL_LAYERS = {"gemma3:12b": (49, 0.165, 1.4),  # measured 2026-10-24: 9.1 GB @4k ctx, 10.9 GB @32k
+                 "qwen2.5:32b": (64, 0.31, 4), "qwen2.5:14b": (48, 0.19, 4), "qwen2.5:72b": (80, 0.59, 4),
                  "deepseek-r1:32b": (64, 0.31, 4), "llama3.1:8b": (32, 0.15, 4), "gemma3:27b": (62, 0.28, 8),
                  "aya-expanse:32b": (40, 0.50, 4), "gemma4:31b": (60, 0.33, 8), "gemma4:26b": (30, 0.60, 8)}
 
@@ -357,8 +358,8 @@ async def _free_gpu_layers(model: str, num_ctx: int = 4096) -> int:
                 if gurl:
                     ps = (await c.get(f"{gurl}/api/ps")).json().get("models", [])
                     free += sum(int(m.get("size_vram") or 0) for m in ps) >> 20
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[llm] could not read the GPU Ollama's loaded models ({type(e).__name__}: {str(e)[:100]})", flush=True)
     except Exception as e:
         print(f"[llm] GPU check failed ({type(e).__name__}: {str(e)[:120]}) — CPU for this call", flush=True)
         return 0
@@ -366,8 +367,12 @@ async def _free_gpu_layers(model: str, num_ctx: int = 4096) -> int:
     usable = (free - 2000) / 1024  # ~2 GB for compute buffers; the KV cache of each offloaded layer is counted below
     per_layer = gb + kv_mb * num_ctx / 1024 / 1024
     n = max(0, min(layers, int(usable / per_layer))) if usable > 4 else 0
-    if not n:
-        print(f"[llm] only {free} MiB VRAM free — CPU for this call", flush=True)
+    if n < layers:
+        # all or nothing: with part of a 26-27B model on the GPU the rest starved on the shared CPU — gemma4:26b with
+        # 17/30 layers on the A2 ran 0.2 tok/s, gemma3:27b ~3 tok/s, no faster than all-CPU (calibration 2026-10-24),
+        # and it held the card. A model that fits whole (gemma3:12b: 16 tok/s) gets the GPU.
+        print(f"[llm] {model} does not fit the GPU whole ({n}/{layers} layers in {free} MiB) — CPU for this call", flush=True)
+        return 0
     return n
 
 
