@@ -139,13 +139,34 @@ def invariants(story: dict, chunk: dict) -> str:
             + "; ".join(locks) + ".")
 
 
+STATES = ("sleeping|slumbering|old|aged|elderly|ancient|kneeling|bowing|awakened|awakening|waking|weary|tired|exhausted|"
+          "wise|blessed|grateful|startled|ageing|young|great|noble|warrior|sleepy|dying|wounded")
+TITLES = ("king", "queen", "sage", "rishi", "prince", "princess", "demon", "goddess", "brahmin", "hunter", "minister")
+
+
+def _epithets(story: dict) -> dict:
+    """{character id: regex} for a title only one character carries ("King Muchukunda" → "the sleeping king"). The
+    owner's Muchukunda shots said "Kalayavana kicks the sleeping king" / "the kneeling king": with only the named
+    character in the cast the image model drew a stranger, and the extra-figure check then erased the real king
+    (2026-10-23, scenes 28 and 39)."""
+    holders = {}
+    for c in story.get("characters") or []:
+        for t in TITLES:
+            if re.search(rf"\b{t}\b", str(c.get("name") or "").lower()):
+                holders.setdefault(t, []).append(c.get("id"))
+    # only state words may stand between "the" and the title — "the suspicious demon king" is someone else
+    return {ids[0]: re.compile(rf"\bthe (?:(?:{STATES}) ){{0,2}}{t}\b") for t, ids in holders.items() if len(ids) == 1}
+
+
 def mentioned(story: dict, text: str) -> list:
-    """Story characters named in a prompt (name, id or alias)."""
+    """Story characters named in a prompt (name, id, alias, or a title only they carry: "the old king")."""
     out = []
     low = (text or "").lower()
+    epi = _epithets(story)
     for c in story.get("characters") or []:
         names = {str(c.get("name") or ""), str(c.get("id") or "").replace("_", " ")} | set(c.get("aliases") or [])
-        if any(n and re.search(rf"\b{re.escape(n.lower())}\b", low) for n in names):
+        if any(n and re.search(rf"\b{re.escape(n.lower())}\b", low) for n in names) \
+                or (c.get("id") in epi and epi[c.get("id")].search(low)):
             out.append(c.get("id"))
     return out
 
@@ -159,8 +180,17 @@ def reconcile_cast(story: dict, chunks: list) -> list:
     for i, ch in enumerate(chunks or []):
         if not isinstance(ch, dict):
             continue
-        text = re.sub(r"\b[\w-]+['’]s\b", " ", f"{ch.get('video_prompt', '')} {ch.get('visual', '')}")
-        named = [x for x in mentioned(story, text) if x][:4]
+        raw = f"{ch.get('video_prompt', '')} {ch.get('visual', '')}"
+        text = re.sub(r"\b[\w-]+['’]s\b", " ", raw)
+        named = [x for x in mentioned(story, text) if x]
+        if not named:
+            continue
+        # a member shown only in part ("Kalayavana's foot") or as an unnamed figure ("a dark warrior's silhouette")
+        # stays: dropping him left a reference-less figure that the extra-figure check then erased
+        part = set(mentioned(story, " ".join(re.findall(r"\b([\w-]+)['’]s\b", raw))))
+        unnamed = re.search(r"\b(silhouette|figure|shadow|stranger|warrior|someone)\b", text.lower())
+        named += [x for x in ch.get("cast") or [] if x not in named and (x in part or unnamed)]
+        named = named[:4]
         if named and set(named) != set(ch.get("cast") or []):
             ch["cast"] = named
             changed.append(i)
