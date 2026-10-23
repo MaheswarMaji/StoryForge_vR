@@ -37,6 +37,24 @@ RELAUNCH_AFTER  = 120   # seconds before a finished launch can be reused
 
 
 _GLOBAL   = asyncio.Lock()   # worker rejects concurrent runs → serialise here
+
+
+class gpu:
+    """`async with studio_local.gpu():` — exclusive GPU for an image/clip tool: the studio lock, then every Ollama
+    model StoryForge left in VRAM is unloaded (text models stay loaded between calls of a batch; a resident one would
+    leave a stills/clip ComfyUI without memory, the collision class of 2026-10-23)."""
+    async def __aenter__(self):
+        await _GLOBAL.acquire()
+        try:
+            from services import vision_qc
+            await vision_qc.release_gpu()
+        except Exception:
+            pass
+        return self
+
+    async def __aexit__(self, *exc):
+        _GLOBAL.release()
+        return False
 _LAUNCHES: dict = {}
 _RETRIED: dict = {}           # launch key → automatic retries done (one per run per API process)
 RETRYABLE = ("comfy generation failed", "vram", "out of memory", "cuda", "timed out", "explicit recovery required",
@@ -507,7 +525,7 @@ class Launch:
 
     async def _run(self):
         try:
-            async with _GLOBAL:
+            async with gpu():
                 await _wait_gpu_clear()
                 self.log_path.parent.mkdir(parents=True, exist_ok=True)
                 with open(self.log_path, "ab") as log:

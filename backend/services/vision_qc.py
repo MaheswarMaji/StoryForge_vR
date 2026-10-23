@@ -109,11 +109,13 @@ async def _ask_once(images: list, system: str, prompt: str, schema: dict, max_to
 
 
 async def release_gpu():
-    """Unload the vision model now (before a studio job whose director step requires an empty GPU)."""
-    from services import llm
+    """Unload every model on StoryForge's GPU Ollama now (vision QC and the creative text models) — before a studio
+    job, whose ComfyUI needs the whole card."""
     try:
         async with httpx.AsyncClient(timeout=60) as c:
-            await c.post(f"{vision_url()}/api/generate", json={"model": MODEL, "keep_alive": 0})
+            ps = (await c.get(f"{vision_url()}/api/ps")).json().get("models", [])
+            for m in ps or [{"name": MODEL}]:
+                await c.post(f"{vision_url()}/api/generate", json={"model": m.get("name"), "keep_alive": 0})
     except Exception:
         pass
 
@@ -484,32 +486,39 @@ async def locate_extra(story: dict, chunk: dict, frame: Path) -> dict:
             and 0 <= f["box"][0] < f["box"][2] <= 1000 and 0 <= f["box"][1] < f["box"][3] <= 1000]
     low = lambda x: str(x or "").strip().lower()
     known = {low(n) for n in names}
-    pick, why = None, ""
-    strangers = [f for f in figs if not any(k and (k in low(f.get("who")) or low(f.get("who")) in k) for k in known)]
-    if strangers:
-        pick = max(strangers, key=lambda f: (f["box"][2] - f["box"][0]) * (f["box"][3] - f["box"][1]))
-        why = f"{pick.get('who') or 'unknown person'} ({pick.get('pose')}), not in the cast"
-    else:
-        event = low((chunk.get("storyboard") or {}).get("event") or chunk.get("video_prompt") or chunk.get("visual"))
-        wanted = [w for w in POSES if w in event and w != "stand"]
-        for n in names:
-            copies = [f for f in figs if low(n) in low(f.get("who")) or low(f.get("who")) in low(n)]
-            if len(copies) < 2:
-                continue
-            keep = next((f for f in copies if any(w in low(f.get("pose")) for w in wanted)), None) if wanted else None
-            if keep is None:  # no action pose to match: the stiff standing copy is usually the pasted reference
-                keep = next((f for f in copies if "stand" not in low(f.get("pose"))), copies[0])
-            rest = [f for f in copies if f is not keep]
-            pick = rest[0]
-            why = f"second {n} ({pick.get('pose')}); kept the one {keep.get('pose')}"
-            break
-    if not pick:
+    # EVERY figure to remove in one edit (2026-10-23: one removal per round, two rounds, could never clear a procession
+    # of five walkers; scenes 18/28/39/42 ran the whole ladder and still failed): all strangers + extra copies
+    picks, whys = [], []
+    for f in figs:
+        if not any(k and (k in low(f.get("who")) or low(f.get("who")) in k) for k in known):
+            picks.append(f)
+            whys.append(f"{f.get('who') or 'unknown person'} ({f.get('pose')}), not in the cast")
+    event = low((chunk.get("storyboard") or {}).get("event") or chunk.get("video_prompt") or chunk.get("visual"))
+    wanted = [w for w in POSES if w in event and w != "stand"]
+    for n in names:
+        copies = [f for f in figs if f not in picks and (low(n) in low(f.get("who")) or low(f.get("who")) in low(n))]
+        if len(copies) < 2:
+            continue
+        keep = next((f for f in copies if any(w in low(f.get("pose")) for w in wanted)), None) if wanted else None
+        if keep is None:  # no action pose to match: the stiff standing copy is usually the pasted reference
+            keep = next((f for f in copies if "stand" not in low(f.get("pose"))), copies[0])
+        for f in copies:
+            if f is not keep:
+                picks.append(f)
+                whys.append(f"second {n} ({f.get('pose')}); kept the one {keep.get('pose')}")
+    # more than 60 % of the frame is not a safe local removal
+    keep_idx = [k for k, f in enumerate(picks) if (f["box"][2] - f["box"][0]) * (f["box"][3] - f["box"][1]) <= 600_000]
+    picks, whys = [picks[k] for k in keep_idx], [whys[k] for k in keep_idx]
+    if not picks:
         return {}
-    box = [int(v) for v in pick["box"]]
-    if (box[2] - box[0]) * (box[3] - box[1]) > 600_000:  # more than 60 % of the frame: not a safe local removal
-        return {}
-    cx = (box[0] + box[2]) / 2
-    side = "on the left" if cx < 380 else "on the right" if cx > 620 else "in the middle"
-    who = pick.get("who") if low(pick.get("who")) not in ("", "unknown") else "person"
-    pose = str(pick.get("pose") or "").strip()
-    return {"box": box, "which": why[:120], "describe": f"the {pose + ' ' if pose and pose != 'other' else ''}{who} {side}"}
+
+    def _desc(f):
+        cx = (f["box"][0] + f["box"][2]) / 2
+        side = "on the left" if cx < 380 else "on the right" if cx > 620 else "in the middle"
+        who = f.get("who") if low(f.get("who")) not in ("", "unknown") else "person"
+        pose = str(f.get("pose") or "").strip()
+        return f"the {pose + ' ' if pose and pose != 'other' else ''}{who} {side}"
+    descs = [_desc(f) for f in picks]
+    describe = descs[0] if len(descs) == 1 else ", ".join(descs[:-1]) + " and " + descs[-1]
+    return {"box": [int(v) for v in picks[0]["box"]], "boxes": [[int(v) for v in f["box"]] for f in picks],
+            "count": len(picks), "which": "; ".join(whys)[:200], "describe": describe}

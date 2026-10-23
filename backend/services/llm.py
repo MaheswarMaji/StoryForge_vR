@@ -269,6 +269,8 @@ _CAST_METADATA_SCHEMA = {
 }
 
 _SCHEMAS = {
+    "frame-text": {"type": "object", "required": ["visual", "crowd"],
+                   "properties": {"visual": {"type": "string"}, "crowd": {"type": "boolean"}}},
     "script":          _SCRIPT_SCHEMA,
     "segment-script":  _SCRIPT_SCHEMA,
     "plan-cast":       _PLAN_CAST_SCHEMA,
@@ -315,7 +317,7 @@ _GEN_BOUNDS = {
 }
 
 
-CREATIVE_SESSIONS = {"script", "plan-cast", "director", "native-script", "asset-needs", "editor", "improve", "rewrite", "story-flow", "virality-critic"}  # editor: its edits overwrite the Hindi narration — qwen2.5:14b mistranslated (शपथ for curse)
+CREATIVE_SESSIONS = {"frame-text", "script", "plan-cast", "director", "native-script", "asset-needs", "editor", "improve", "rewrite", "story-flow", "virality-critic"}  # editor: its edits overwrite the Hindi narration — qwen2.5:14b mistranslated (शपथ for curse)
 # (layers, GB of weights per layer, MB of KV cache per layer per 1k context tokens)
 _MODEL_LAYERS = {"qwen2.5:32b": (64, 0.31, 4), "qwen2.5:14b": (48, 0.19, 4), "qwen2.5:72b": (80, 0.59, 4),
                  "deepseek-r1:32b": (64, 0.31, 4), "llama3.1:8b": (32, 0.15, 4), "gemma3:27b": (62, 0.28, 8),
@@ -331,23 +333,42 @@ async def _free_gpu_layers(model: str, num_ctx: int = 4096) -> int:
     try:
         from services import studio_local, studio_video
         if studio_local._GLOBAL.locked():
+            print("[llm] GPU busy with a studio job — CPU for this call", flush=True)
             return 0
         if _call_priority() >= 2:  # new scripts / background: leave the GPU to a video being rendered
             from db import db
             if await db.jobs.count_documents({"type": {"$in": ["produce", "auto_repair"]}, "status": "running"}, limit=1):
+                print("[llm] a render is running — background call stays on the CPU", flush=True)
                 return 0
         from services.studio_video import _read
         p = studio_video._paths()
-        if any((_read(f) or {}).get("status") in ("queued", "running", "retry_pending") for f in p["jobs"].glob("*.json")):
+        busy = [f.stem for f in p["jobs"].glob("*.json") if (_read(f) or {}).get("status") in ("queued", "running", "retry_pending")]
+        if busy:
+            print(f"[llm] studio queue busy ({busy[0][:40]}) — CPU for this call", flush=True)
             return 0
         free = int(subprocess.run(["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
                                   capture_output=True, text=True, timeout=15).stdout.split()[0])
-    except Exception:
+        # VRAM held by StoryForge's own GPU Ollama (a text model kept loaded between calls, or vision QC) is ours to
+        # reuse: counting it as used sent the next call of a batch to the CPU
+        try:
+            import httpx
+            async with httpx.AsyncClient(timeout=10) as c:
+                gurl = (os.environ.get("VISION_OLLAMA_URL") or "").rstrip("/")
+                if gurl:
+                    ps = (await c.get(f"{gurl}/api/ps")).json().get("models", [])
+                    free += sum(int(m.get("size_vram") or 0) for m in ps) >> 20
+        except Exception:
+            pass
+    except Exception as e:
+        print(f"[llm] GPU check failed ({type(e).__name__}: {str(e)[:120]}) — CPU for this call", flush=True)
         return 0
     layers, gb, kv_mb = _MODEL_LAYERS.get(model, (40, 0.3, 8))
     usable = (free - 2000) / 1024  # ~2 GB for compute buffers; the KV cache of each offloaded layer is counted below
     per_layer = gb + kv_mb * num_ctx / 1024 / 1024
-    return max(0, min(layers, int(usable / per_layer))) if usable > 4 else 0
+    n = max(0, min(layers, int(usable / per_layer))) if usable > 4 else 0
+    if not n:
+        print(f"[llm] only {free} MiB VRAM free — CPU for this call", flush=True)
+    return n
 
 
 def _ollama_num_thread() -> int:
@@ -528,6 +549,11 @@ async def _ollama_json(system: str, prompt: str, model: str = "",
     format_value = _schema_for(session, kind)
     gpu_layers = await _free_gpu_layers(_model, bounds["num_ctx"]) if creative else 0
     if gpu_layers:
+        # the shared :11434 server runs with CUDA_VISIBLE_DEVICES="" (other apps stay off the GPU), so num_gpu sent
+        # there was silently ignored and every "GPU" creative call ran on the contended CPU at 3-5 tok/s (found
+        # 2026-10-23). GPU calls go to StoryForge's own GPU Ollama.
+        base = (os.environ.get("VISION_OLLAMA_URL") or base).rstrip("/")
+    if gpu_layers:
         # Ollama reuses an already-loaded copy whatever num_gpu says: a CPU-resident copy (left by a call made while
         # the GPU was busy) kept gemma3 at 100% CPU next to an idle A2 (2026-10-22) — unload it first
         try:
@@ -541,7 +567,9 @@ async def _ollama_json(system: str, prompt: str, model: str = "",
         "model":       _model,
         "stream":      False,
         "format":      format_value,
-        "keep_alive":  0 if gpu_layers or creative else "10m",
+        # GPU: stay loaded between the calls of a batch (a 17 GB reload took ~100 s); studio_local.gpu() unloads it
+        # before any image/clip job. CPU creative copies are dropped at once (RAM).
+        "keep_alive":  "5m" if gpu_layers else 0 if creative else "10m",
         # gemma4/qwen3.x "thinking" would spend minutes of hidden tokens before the JSON; the gates judge the output
         **({"think": False} if _model.split(":")[0] in ("gemma4", "qwen3.5", "qwen3.6", "qwen3") else {}),
         "options":     {"num_gpu": gpu_layers, "num_thread": _ollama_num_thread(), **bounds,
@@ -564,7 +592,7 @@ async def _ollama_json(system: str, prompt: str, model: str = "",
     try:
         wait_elapsed = time.monotonic() - t0
         schema_note = " schema" if format_value != "json" else ""
-        print(f"[llm] -> ollama {_model} start kind={kind}{schema_note} "
+        print(f"[llm] -> ollama {_model} @{base.rsplit(':', 1)[-1]} start kind={kind}{schema_note} "
               f"(prompt≈{prompt_len} chars, num_ctx={bounds['num_ctx']}, "
               f"num_predict={bounds['num_predict']}, num_gpu={gpu_layers}, "
               f"waited {wait_elapsed:.1f}s for CPU slot)", flush=True)

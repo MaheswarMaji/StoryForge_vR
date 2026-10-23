@@ -762,9 +762,11 @@ async def frame_gate(ctx, i, chunk, frame: Path, setp=None) -> dict:
                     # fill invent fires and fallen soldiers with a visible seam (scene 3, 2026-10-22)
                     # Qwen-Image-Edit removes a figure cleanly by instruction on the whole still; its masked inpaint
                     # invented a stone wall in the hole (A/B 2026-10-23). The other figures and the setting are kept.
+                    if loc.get("count", 1) > 1:
+                        step = f"removed {loc['count']} extra figures in one edit ({loc['which'][:120]}) — rest of the still kept"
                     img = await studio_repair.edit(aid, i, frame, (
                         f"Remove {loc.get('describe') or 'the extra figure'} completely from the picture and paint the "
-                        "background where that figure was. Keep everything else exactly as it is: the other figures, their "
+                        "background where they were. Keep everything else exactly as it is: the other figures, their "
                         "faces, poses, costumes and held objects, the setting, the lighting and the painting style. Add "
                         "nothing new."), seed=3000 + i)
                     await _apply_repair(ctx, i, frame, img)
@@ -1266,6 +1268,17 @@ async def produce_video(story_id: str, setp, job_id=""):
         print(f"[pipeline] cast reconciled with the shot text for {story_id}: shots {fixed}", flush=True)
         story["script"]["chunks"][:len(chunks)] = chunks
         await set_story(script=story["script"])
+
+    # one frozen moment per still, fitting its framing (calibration 2026-10-23: 47 % of first-pass stills were
+    # collages / duplicates / extra people because clip-style shot text was drawn all at once) — services/frame_text.py
+    if not has_stills and os.environ.get("FRAME_TEXT", "1") == "1":
+        from services import frame_text
+        await setp(None, "Writing one still-image moment per scene")
+        done = await frame_text.apply(story, chunks)
+        if done:
+            print(f"[pipeline] frame text for {story_id}: {len(done)} scene(s)", flush=True)
+            story["script"]["chunks"][:len(chunks)] = chunks
+            await set_story(script=story["script"])
 
     # ── Pre-flight: guarantee chunks have cast keys and the roster exists ─
     # Parser-produced scripts arrive with cast-less chunks and a prose bible.

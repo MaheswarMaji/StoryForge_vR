@@ -130,7 +130,7 @@ async def _submit_batch(batch: list):
     async def _quiet(_text):
         return None
 
-    async with studio_local._GLOBAL:
+    async with studio_local.gpu():
         if not _read(job_file):
             await _release_comfy(_quiet)
             out.mkdir(parents=True, exist_ok=True)

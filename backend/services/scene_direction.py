@@ -57,7 +57,7 @@ def cast_chars(story: dict, chunk: dict) -> list:
 
 def allows_extras(chunk: dict, story: dict = None) -> bool:
     """Background figures are legitimate: a public setting, a crowd in the text, or a group character in the cast."""
-    if EXTRAS.search(f"{chunk.get('visual', '')} {chunk.get('video_prompt', '')}"):
+    if chunk.get("crowd") or EXTRAS.search(f"{chunk.get('visual', '')} {chunk.get('video_prompt', '')}"):
         return True
     return bool(story) and any(is_group(c) for c in cast_chars(story, chunk))
 

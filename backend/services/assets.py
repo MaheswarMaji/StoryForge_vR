@@ -374,7 +374,7 @@ async def render_now(owner: str, items: list, timeout_min: int = 60) -> dict:
     bid = f"sf_cast_{owner}_{hashlib.sha1(json.dumps(items, sort_keys=True).encode()).hexdigest()[:8]}"
     out = p["out"] / bid
     spec_file, job_file = p["specs"] / f"{bid}.spec.json", p["jobs"] / f"{bid}.json"
-    async with studio_local._GLOBAL:
+    async with studio_local.gpu():
         if not _read(job_file) and not (out / "assets.json").exists():
             await _release_comfy(None)
             spec_file.write_text(json.dumps({"out_dir": str(out), "items": items}, indent=2, ensure_ascii=False))

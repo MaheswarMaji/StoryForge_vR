@@ -48,7 +48,7 @@ async def apply(story_id: str, index: int, video: Path, audio: Path, note=None) 
         if note:
             await note(text)
 
-    async with studio_local._GLOBAL:
+    async with studio_local.gpu():
         job = _read(job_file)
         if not job and not (out / "lipsync.json").exists():
             await _release_comfy(_note)

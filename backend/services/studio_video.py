@@ -207,7 +207,7 @@ async def generate_clip(story_id: str, segment: int, frame: Path, prompt: str, o
 
     # The whole clip holds the image-batch lock: a FLUX batch and a Wan job never share the A2.
     await _note(f"Scene {segment + 1}: waiting for the studio GPU")
-    async with studio_local._GLOBAL:
+    async with studio_local.gpu():
         job = _read(job_file)
         if not job:
             if (out_dir / "clip.json").exists():
