@@ -2,6 +2,19 @@
 
 Things only you can do (dashboards, accounts, decisions). Tick them off as you go.
 
+## Production paused for calibration (2026-10-23)
+- [ ] **Resume production only when you say so.** Production is locked (`production_lock` in db.settings): no
+  render, script or library job starts and the autopilot does nothing. Claude unlocks it when you approve the
+  calibration results.
+- [ ] **Decide the CPU share of the other apps' Ollama servers.** Four llama-servers outside StoryForge (ports
+  11435, 11441, 11437, 11438 — running 1-16 days) use ~45 of the 64 cores; the load average reached 122. Every
+  StoryForge model that touches the CPU then runs at 2-5 tokens/s (a script took 2 h per attempt). Options:
+  pause/limit those apps while a video renders, cap their threads, or accept that StoryForge text runs only on
+  the GPU (being calibrated now).
+- [ ] **Gemini key is over quota** (429 "You exceeded your current quota") — the director/critic fall back to
+  local models. Top up or raise the quota if you want Gemini back in the loop.
+- [ ] **fal has no credit** — cloud clips fall back to the local GPU (owner decision 2026-10-22 stands).
+
 ## Blocking / risky
 - [ ] **Recreate the Caddyfile** at `/home/siddhesh/apps/storyforge/Caddyfile`. The running Caddy
   (port 18080) works from a config loaded before the file was deleted; any reboot or Caddy
