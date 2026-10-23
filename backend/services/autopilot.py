@@ -34,13 +34,13 @@ DEFAULTS = {"enabled": True, "videos_per_day": 3, "lengths": [300, 420, 240], "c
 def _clear_failed_stills(story_id: str) -> int:
     """The stills tool keeps a failed scene's attempt and never re-runs it ("retained job is not retried"); remove the
     attempts that produced no image so a retry draws them afresh. Finished scenes are kept."""
-    import shutil
     from pathlib import Path
+    from services import studio_local
     n = 0
-    for scene_rev in (Path.home() / "studio/projects").glob(f"storyforge_{story_id}*/stills_v*/run_*/scenes/*/r001"):
-        if not (scene_rev / "candidate.png").exists():
-            shutil.rmtree(scene_rev, ignore_errors=True)
-            n += 1
+    for run in (Path.home() / "studio/projects").glob(f"storyforge_{story_id}*/stills_v*/run_*"):
+        before = len(list(run.glob("scenes/*/*")))
+        studio_local._recover_interrupted(run, force=True)  # leaves a run with a live worker untouched
+        n += before - len(list(run.glob("scenes/*/*")))
     return n
 
 
@@ -185,6 +185,9 @@ async def tick() -> dict:
         err = f"{s.get('error') or ''} {s.get('stage') or ''}"
         if any(k in err for k in ("STUDIO_FAILED", "CUDA", "out of memory", "Comfy", "studio", "ProviderFailure", "POLL_TIMEOUT")) \
                 and not await db.jobs.count_documents({"type": "produce", "status": {"$in": ["queued", "running"]}}):
+            from services import studio_local
+            if studio_local.stills_alive(s["_id"]):
+                continue  # its stills batch is still drawing the other scenes — retry once it has ended
             await _free_gpu()
             cleared = _clear_failed_stills(s["_id"])
             await db.stories.update_one({"_id": s["_id"]}, {"$set": {"render_retried": True, "status": "rendering",

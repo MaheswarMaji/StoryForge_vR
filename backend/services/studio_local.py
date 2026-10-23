@@ -38,6 +38,13 @@ RELAUNCH_AFTER  = 120   # seconds before a finished launch can be reused
 
 _GLOBAL   = asyncio.Lock()   # worker rejects concurrent runs → serialise here
 _LAUNCHES: dict = {}
+_RETRIED: dict = {}           # launch key → automatic retries done (one per run per API process)
+RETRYABLE = ("comfy generation failed", "vram", "out of memory", "cuda", "timed out", "explicit recovery required",
+             "no live worker")
+
+
+def _retryable(error) -> bool:
+    return getattr(error, "code", "") == "STUDIO_FAILED" and any(k in str(error).lower() for k in RETRYABLE)
 
 
 # ──────────────────────────────────────── configuration ──────────────────────
@@ -501,6 +508,7 @@ class Launch:
     async def _run(self):
         try:
             async with _GLOBAL:
+                await _wait_gpu_clear()
                 self.log_path.parent.mkdir(parents=True, exist_ok=True)
                 with open(self.log_path, "ab") as log:
                     self.proc = await asyncio.create_subprocess_exec(
@@ -532,6 +540,23 @@ class Launch:
             return "\n".join(self.log_path.read_text(errors="replace").splitlines()[-lines:])
         except OSError:
             return ""
+
+
+async def _wait_gpu_clear(limit_s: int = 1800) -> None:
+    """The stills batch starts its own ComfyUI outside the studio queue, so a queue job already on the GPU (an idle-time
+    asset-library batch) would leave it without memory: 2026-10-23 a 4-image library batch on :8193 held 12.5 GB and
+    S001 died with "VRAM grow failed". Wait for running queue jobs to finish (library batches take minutes)."""
+    jobs = paths()[0] / "queue" / "jobs"
+    t0, said = time.monotonic(), False
+    while time.monotonic() - t0 < limit_s:
+        busy = [f.stem for f in jobs.glob("*.json") if (_read_json(f) or {}).get("status") == "running"]
+        if not busy:
+            return
+        if not said:
+            print(f"[studio_local] stills waiting for the GPU: studio queue job(s) {busy} running", flush=True)
+            said = True
+        await asyncio.sleep(10)
+    print("[studio_local] GPU wait limit reached; launching stills anyway", flush=True)
 
 
 def _launch(key, argv, cwd, log_path) -> Launch:
@@ -753,17 +778,27 @@ def _pid_alive(pid) -> bool:
         return False
 
 
-def _recover_interrupted(run_dir: Path) -> None:
+def stills_alive(story_id: str) -> bool:
+    """A stills worker of this story is still running (it may be drawing the remaining scenes of a failed render)."""
+    for jf in (paths()[0] / "projects").glob(f"storyforge_{_safe_id(story_id)}*/stills_v*/run_*/jobs/*.json"):
+        st = _read_json(jf) or {}
+        if any(_pid_alive(st.get(k)) for k in ("worker_pid", "supervisor_pid") if st.get(k)):
+            return True
+    return False
+
+
+def _recover_interrupted(run_dir: Path, force: bool = False) -> None:
     """A stills run whose worker died (an API restart or a crash mid-batch) is left INTERRUPTED and the supervisor then
     refuses to continue ("Explicit recovery required") — a restart at 11:4x on 2026-10-23 failed a whole render that
     way. When no worker of that run is alive: drop the stale job record + lock, the unfinished batch response and every
-    scene attempt without an image, so the relaunch redraws only what is missing. Finished stills are kept."""
+    scene attempt without an image, so the relaunch redraws only what is missing. Finished stills are kept.
+    force: a retry after failed scenes (a Comfy error is "retained, not retried") — any dead worker's record counts."""
     import shutil
     jobs = run_dir / "jobs"
     stale = False
     for jf in jobs.glob("*.json") if jobs.is_dir() else []:
-        st = _read_json(jf)
-        if st.get("status") in ("INTERRUPTED", "FAILED", "ERROR") and not any(
+        st = _read_json(jf) or {}
+        if (force or st.get("status") in ("INTERRUPTED", "FAILED", "ERROR")) and not any(
                 _pid_alive(st.get(k)) for k in ("worker_pid", "supervisor_pid") if st.get(k)):
             jf.unlink(missing_ok=True)
             jf.with_suffix(".lock").unlink(missing_ok=True)
@@ -771,7 +806,8 @@ def _recover_interrupted(run_dir: Path) -> None:
     if not stale:
         return
     for resp in run_dir.glob("*/response.json"):
-        if _read_json(resp).get("status") != "COMPLETE":
+        r = _read_json(resp) or {}
+        if r.get("status") != "COMPLETE" or r.get("errors"):
             resp.unlink(missing_ok=True)
     for attempt in (run_dir / "scenes").glob("*/*") if (run_dir / "scenes").is_dir() else []:
         if attempt.is_dir() and not (attempt / "candidate.png").exists():
@@ -886,7 +922,26 @@ async def generate_image(prompt, out_path, config, segment=None):
             await _record(story_id, sig, record_scene_id, segment, "running", run_dir.name, revision)
             _recover_interrupted(run_dir)
             launch = _launch(launch_key, argv, root, run_dir / "storyforge_worker.log")
-            output = await _wait_for(launch, response_path, scene_id, config, ctx)
+            try:
+                output = await _wait_for(launch, response_path, scene_id, config, ctx)
+            except ProviderFailure as error:
+                # self-heal once per run: a scene lost to a GPU/Comfy error (out of memory, a crashed ComfyUI) is kept
+                # by the worker as "retained, not retried" and failed the whole render (2026-10-23, S001 "VRAM grow
+                # failed"). Let the batch end, reset the failed attempts and draw them again; finished stills are kept.
+                if not _retryable(error) or _RETRIED.get(launch_key, 0) >= 1:
+                    raise
+                _RETRIED[launch_key] = _RETRIED.get(launch_key, 0) + 1
+                print(f"[studio_local] {scene_id} failed ({str(error)[:160]}); resetting the failed scenes and retrying once",
+                      flush=True)
+                try:
+                    await asyncio.wait_for(launch.done.wait(), 1800)
+                except asyncio.TimeoutError:
+                    launch.stop()
+                    await asyncio.wait_for(launch.done.wait(), 120)
+                _recover_interrupted(run_dir, force=True)
+                _LAUNCHES.pop(launch_key, None)
+                launch = _launch(launch_key, argv, root, run_dir / "storyforge_worker.log")
+                output = await _wait_for(launch, response_path, scene_id, config, ctx)
         if auxiliary == "character_sheet" and request["characters"]:
             output = _character_sheet_artifact(run_dir, request)
         await _deliver(output, out_path)

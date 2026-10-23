@@ -316,6 +316,14 @@ async def tick() -> dict:
                                                               "character_portrait"]}, "status": {"$in": ["queued", "running"]}})
     if active:
         return {"ingested": got, "submitted": None, "reason": f"{active} video job(s) active — videos first"}
+    # ...nor into the minutes between a failed/cancelled render and its retry (2026-10-23: a library batch started in
+    # that gap held 12.5 GB and the retried render's stills ran out of GPU memory)
+    from datetime import datetime, timedelta
+    recent = await db.jobs.count_documents({"type": {"$in": ["produce", "auto_repair", "segment_fix", "edit_request"]},
+                                            "finished_at": {"$gte": datetime.utcnow() - timedelta(
+                                                minutes=int(os.environ.get("ASSET_COOLDOWN_MIN", "20")))}})
+    if recent:
+        return {"ingested": got, "submitted": None, "reason": "video job finished recently — cool-down"}
     idle, why = gpu_idle()
     if not idle:
         return {"ingested": got, "submitted": None, "reason": why}
