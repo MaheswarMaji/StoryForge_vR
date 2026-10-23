@@ -189,7 +189,8 @@ async def _storyboard_poster(story_id, chunks, style, anchor, char_path, channel
 
 def _voice_kwargs(ctx, chunk) -> dict:
     channel, opts = ctx["channel"], ctx["opts"]
-    return dict(voice=opts["voice_spec"], speed=channel.get("voice_speed", 1.0), lang_hint=opts["lang"],
+    # a scene may carry its own voice (a character's line in a supplied screenplay: "edge:hi-IN-MadhurNeural@pitch=-12Hz,rate=-8%")
+    return dict(voice=chunk.get("voice") or opts["voice_spec"], speed=channel.get("voice_speed", 1.0), lang_hint=opts["lang"],
                 direction=f"{chunk.get('emotion') or 'storytelling'} emotion, {chunk.get('pace') or 'medium'} pace",
                 expressive=channel.get("expressive_voice", True))
 

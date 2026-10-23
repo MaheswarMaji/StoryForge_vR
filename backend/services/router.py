@@ -293,7 +293,7 @@ EDGE_TIMEOUT = float(os.environ.get("EDGE_TTS_TIMEOUT_SECONDS", "60"))
 def kokoro_for_edge(spec: str, lang: str) -> str:
     """The local voice of the same gender as an Edge voice (EDGE_VOICES: index 0 female, 1 male) — a narrator must
     not change gender mid-video when one scene falls back (Nahusha 2026-10-21: a male video got a female scene)."""
-    name = spec.split(":", 1)[1] if ":" in spec else spec
+    name = (spec.split(":", 1)[1] if ":" in spec else spec).split("@")[0]
     male = any(len(v) > 1 and v[1] == name for v in EDGE_VOICES.values())
     if lang == "hi":
         return "kokoro:hm_omega" if male else "kokoro:hf_alpha"
@@ -335,10 +335,17 @@ async def _edge(text: str, voice: str, lang: str, out_path: Path, speed: float =
     import edge_tts
     from services.media import ffprobe_duration
 
+    tweak = {}
+    if voice and "@" in voice:  # per-character colour: "hi-IN-MadhurNeural@pitch=-12Hz,rate=-8%"
+        voice, raw = voice.split("@", 1)
+        tweak = dict(kv.split("=", 1) for kv in raw.split(",") if "=" in kv)
     if not voice or "Neural" not in voice:
         voice = (EDGE_VOICES.get(lang) or EDGE_VOICES["en"])[0]
     rate = int(round((max(0.5, min(2.0, float(speed or 1.0))) - 1.0) * 100))
-    comm = edge_tts.Communicate(text[:3000], voice, rate=f"{rate:+d}%", boundary="WordBoundary")
+    if tweak.get("rate"):
+        rate += int(str(tweak["rate"]).rstrip("%"))
+    comm = edge_tts.Communicate(text[:3000], voice, rate=f"{rate:+d}%", pitch=tweak.get("pitch", "+0Hz"),
+                                boundary="WordBoundary")
     marks, tmp = [], out_path.with_name(out_path.stem + ".edge.mp3")
 
     async def run():

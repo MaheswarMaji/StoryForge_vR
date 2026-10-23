@@ -280,7 +280,11 @@ def _contract_characters(story):
 def build_request(story, channel, project_id, prefs_refs=None, allow_unresolved=False):
     from services import render_opts
     style=render_opts.art_style(story, channel)
-    if "9:16" not in style: style += ", vertical 9:16"
+    aspect=render_opts.resolve(story, channel).get("aspect") or "9:16"
+    size={"16:9": (1280, 720), "1:1": (1024, 1024)}.get(aspect, (720, 1280))
+    if aspect == "16:9":
+        style = style.replace(", vertical 9:16", "") + ", widescreen 16:9 cinematic frame"
+    elif "9:16" not in style: style += ", vertical 9:16"
     chunks=((story.get("script") or {}).get("chunks") or [])
     if not 1 <= len(chunks) <= MAX_SCENES:
         raise ProviderFailure("Supply 1..24 scenes; none will be silently dropped.", code="INVALID_REQUEST")
@@ -310,7 +314,7 @@ def build_request(story, channel, project_id, prefs_refs=None, allow_unresolved=
         from services import scene_direction, shots
         directed=f"{shots.with_shot(chunk, prompt.strip())} {scene_direction.direction(story, chunk)}".strip()
         scenes.append({"id":f"S{i+1:03d}","cast":cast,"image_prompt":directed[:2990]})
-    result={"project_id":project_id,"style":style,"characters":{k:d for k,_,d in chars},"scenes":scenes}
+    result={"project_id":project_id,"style":style,"characters":{k:d for k,_,d in chars},"scenes":scenes,"width":size[0],"height":size[1]}
     refs=_safe_references(prefs_refs or {},set(result['characters']))
     if len(refs)!=len(prefs_refs or {}):
         raise ProviderFailure("Invalid reference mapping: check IDs, allowed paths and files.",code="INVALID_REQUEST")

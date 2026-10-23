@@ -253,6 +253,13 @@ def _script_quality_issues(script: dict, target_seconds: int) -> dict:
     # Preaching padding (2026-10-23): Muchukunda ended with 8 and Garuda with 10 moralising lines in a row, labelled
     # "story"/"action" so the lesson count missed them — a minute of sermon where viewers leave. Allowed: the lesson
     # line(s), the call to follow, and one reflective line.
+    # spoken length (2026-10-23): a 5-min Muchukunda script had 287 words ≈ 120 s of narration; scene counts alone let it
+    # through and the duration gate would only have failed it after ~8 h of rendering. ~2.4 Hindi words/s (Edge Madhur).
+    words = sum(len(str(ch.get("voiceover") or "").split()) for ch in chunks if isinstance(ch, dict))
+    est = words / 2.4
+    if target_seconds and target_seconds >= 60 and est < 0.8 * target_seconds:
+        issues["narration_too_short"] = (round(est), int(target_seconds), words)
+
     # sentence fragments: a shot cut mid-sentence ("इंद्र के वरदान के अनुसार,") — Muchukunda 2026-10-23
     frags = [i for i, ch in enumerate(chunks) if isinstance(ch, dict) and str(ch.get("voiceover") or "").strip()
              and (str(ch.get("voiceover")).strip()[-1] in ",;:—-" or len(str(ch.get("voiceover")).split()) < 4)]
@@ -706,7 +713,8 @@ async def _run_script_job(job, setp):
     for k, why in (("wrong_script", "narration not in the language's own script"), ("no_lesson", "no lesson"),
                    ("too_many_lessons", "more than two lesson scenes"), ("offensive_terms", "slur / derogatory term"),
                    ("repetitive_visuals", "repetitive scene visuals"),
-                   ("sermon_padding", "preaching padding instead of story"), ("fragments", "unfinished sentences")):
+                   ("sermon_padding", "preaching padding instead of story"), ("fragments", "unfinished sentences"),
+                   ("narration_too_short", "narration far shorter than the target length")):
         if quality.get(k):
             blocking.append(why)
     cast_bad = [x for x in agents.cast_issues(characters) if "group" in x or "almost identically" in x]

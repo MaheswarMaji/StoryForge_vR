@@ -316,6 +316,11 @@ async def write_script(story: dict, channel: dict, target_seconds: int = 90,
         if "offensive_terms" in quality_nudge:
             lines.append("- The narration used a caste slur or derogatory community word. Rewrite those lines respectfully; "
                          "never use caste names as insults.")
+        if "narration_too_short" in quality_nudge:
+            est, tgt, words = quality_nudge["narration_too_short"]
+            lines.append(f"- The narration was only {words} words (about {est} s spoken) for a {tgt} s video. Write about "
+                         f"{int(tgt * 2.4)} words in total: each scene 20-30 words (one or two full sentences), and tell "
+                         "MORE of the story — more events, dialogue and detail, not more lessons.")
         if "sermon_padding" in quality_nudge:
             lines.append(f"- {len(quality_nudge['sermon_padding'])} scenes preached (\"this story teaches us…\", \"remember…\"). "
                          "Only the final lesson scene and the call to follow may do that; every other scene must SHOW an "

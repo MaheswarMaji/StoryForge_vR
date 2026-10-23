@@ -170,7 +170,11 @@ async def head(story_id: str, index: int, image: Path, box: list, char_portrait:
 
 
 async def scene(story_id: str, index: int, portraits: list, prompt: str, seed: int, note=None,
-                width: int = 720, height: int = 1280) -> Path:
+                width: int = 0, height: int = 0) -> Path:
+    if not (width and height):  # follow the video's canvas (16:9 productions draw 1280x720)
+        from services import media
+        cw, ch = media.canvas()
+        width, height = (1280, 720) if cw > ch else (1024, 1024) if cw == ch else (720, 1280)
     spec = {"mode": "scene", "portraits": [str(Path(p).resolve()) for p in portraits], "prompt": prompt, "seed": int(seed),
             "width": int(width), "height": int(height)}
     return await _run("scene", spec, story_id, index, note)
