@@ -346,6 +346,16 @@ async def self_heal(db):
     with no progress for HEAL_MINUTES gets ONE API restart (the job re-queues with the same id; cached stills/clips
     survive). If the same job stalls again, its story is set aside (needs_rework, reason recorded) and the job
     cancelled, so the one-at-a-time autopilot moves on to the next story. Every action goes to Telegram."""
+    # a story left "rendering" with no job behind it (a cancelled/killed job) is closed after 6 h — 8 such stories
+    # from September were still "rendering" on 2026-10-23
+    from datetime import timedelta
+    async for st in db.stories.find({"status": "rendering", "updated_at": {"$lt": _now() - timedelta(hours=6)}},
+                                    {"title_english": 1, "stage": 1}):
+        if not await db.jobs.count_documents({"ref_id": st["_id"], "status": {"$in": ["queued", "running"]}}):
+            await db.stories.update_one({"_id": st["_id"]}, {"$set": {
+                "status": "failed", "error": "render state orphaned: no job has been running for it for 6 h",
+                "stage": f"Orphaned at: {str(st.get('stage') or '')[:80]}"}})
+            await _event(db, "SELF_HEAL", f"closed orphaned render state of {st.get('title_english') or st['_id']}")
     for j in await db.jobs.find({"status": "running", "type": {"$in": ["produce", "auto_repair"]}}).to_list(10):
         idle = _mins(j.get("heartbeat_at") or j.get("started_at"))
         if idle < HEAL_MINUTES:

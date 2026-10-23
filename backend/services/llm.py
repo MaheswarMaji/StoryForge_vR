@@ -28,6 +28,7 @@ import asyncio
 import json
 import os
 import re
+import time
 from pathlib import Path
 
 # Cloud fallback model (used only when OLLAMA_BASE_URL is empty)
@@ -436,8 +437,63 @@ def _ollama_semaphore() -> _PrioritySlot:
     return _OLLAMA_SEM
 
 
+class RunawayGeneration(ValueError):
+    """The model fell into a loop (repeated block or endless whitespace) and was stopped early."""
+
+
+def _runaway(text: str) -> str:
+    """Why a still-streaming reply is a loop, or "". 2026-10-23: gemma3 script calls ran 1.3-2 h on the CPU to the
+    24k-token ceiling (110-130 KB, ~5x a real script) three times in a row before anyone saw the text."""
+    if len(text) < 3000:
+        return ""
+    if re.search(r"\s{400,}$", text[-2000:]):
+        return "endless whitespace"
+    probe = text[-300:]
+    if probe.strip() and text[-12000:].count(probe) >= 3:
+        return "the same 300-character block repeated 3 times"
+    return ""
+
+
+def _save_reply(kind: str, model: str, content: str, why: str) -> str:
+    d = Path(os.path.expanduser("~/logs/llm_runaway"))
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        f = d / f"{time.strftime('%Y%m%d_%H%M%S')}_{model.replace(':', '_')}_{kind}.txt"
+        f.write_text(f"# {why}\n{content}", encoding="utf-8")
+        return str(f)
+    except OSError:
+        return ""
+
+
+async def _stream_chat(client, url: str, payload: dict, kind: str) -> tuple:
+    """POST /api/chat streaming; returns (status, body) where body is the final message dict (content joined) or the
+    error text. Stops early with RunawayGeneration when the reply loops."""
+    parts, n, final = [], 0, {}
+    async with client.stream("POST", url, json={**payload, "stream": True}) as r:
+        if r.status_code != 200:
+            return r.status_code, (await r.aread()).decode(errors="replace")
+        async for line in r.aiter_lines():
+            if not line.strip():
+                continue
+            ev = json.loads(line)
+            piece = (ev.get("message") or {}).get("content") or ""
+            parts.append(piece)
+            n += len(piece)
+            if ev.get("done"):
+                final = ev
+                break
+            if n >= 3000 and n % 2000 < len(piece) + 1:
+                text = "".join(parts)
+                why = _runaway(text)
+                if why:
+                    path = _save_reply(kind, payload["model"], text, why)
+                    raise RunawayGeneration(f"generation loop stopped after {len(text)} chars: {why} (saved {path})")
+    final.setdefault("message", {})["content"] = "".join(parts)
+    return 200, final
+
+
 async def _ollama_json(system: str, prompt: str, model: str = "",
-                       kind: str = "default", session: str = "") -> dict:
+                       kind: str = "default", session: str = "", nudge: int = 0) -> dict:
     """One JSON chat completion via Ollama, with schema enforcement + cache."""
     import time
 
@@ -488,7 +544,10 @@ async def _ollama_json(system: str, prompt: str, model: str = "",
         "keep_alive":  0 if gpu_layers or creative else "10m",
         # gemma4/qwen3.x "thinking" would spend minutes of hidden tokens before the JSON; the gates judge the output
         **({"think": False} if _model.split(":")[0] in ("gemma4", "qwen3.5", "qwen3.6", "qwen3") else {}),
-        "options":     {"num_gpu": gpu_layers, "num_thread": _ollama_num_thread(), **bounds},
+        "options":     {"num_gpu": gpu_layers, "num_thread": _ollama_num_thread(), **bounds,
+                        # after a loop: discourage repetition and move off the deterministic path that looped
+                        **({"repeat_penalty": 1.15, "repeat_last_n": 512,
+                            "temperature": max(0.5, bounds.get("temperature", 0))} if nudge else {})},
         "messages": [
             {"role": "system", "content": system},
             {"role": "user",   "content": prompt},
@@ -512,31 +571,28 @@ async def _ollama_json(system: str, prompt: str, model: str = "",
         gen_t0 = time.monotonic()
         # long creative generations on CPU run for tens of minutes; a fixed 600 s timeout killed them (2026-10-22)
         timeout = max(600, int(bounds.get("num_predict", 2000)) / (8 if gpu_layers else 2) + 300)
+        # streamed so a loop is seen within minutes, not at the ceiling hours later
+        async def _go():
+            async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, read=600)) as client:
+                st, b = await _stream_chat(client, f"{base}/api/chat", payload, kind)
+                # Ollama builds without JSON Schema support in `format` answer 400 ("format"/"grammar"): fall back
+                # to "json" — the pipeline normalizers keep shape drift from breaking the run
+                if st == 400 and format_value != "json" and any(w in str(b)[:400].lower()
+                                                               for w in ("format", "schema", "grammar")):
+                    print("[llm] ollama rejected JSON schema — retrying with format=json", flush=True)
+                    payload["format"] = "json"
+                    st, b = await _stream_chat(client, f"{base}/api/chat", payload, kind)
+                if st != 200:
+                    raise RuntimeError(f"ollama HTTP {st}: {str(b)[:300]}")
+                return b
+
         if gpu_layers:  # the studio lock keeps clips/stills off the GPU while the text model uses it
             from services import studio_local
             async with studio_local._GLOBAL:
-                async with httpx.AsyncClient(timeout=timeout) as client:
-                    r = await client.post(f"{base}/api/chat", json=payload)
+                body = await _go()
         else:
-            async with httpx.AsyncClient(timeout=timeout) as client:
-                r = await client.post(f"{base}/api/chat", json=payload)
-
-        # Ollama builds that don't support JSON Schema in `format` return 400
-        # with a message about "format" or "grammar". Fall back to "json" and
-        # continue — the pipeline normalizers keep shape drift from breaking
-        # the run.
-        if r.status_code == 400 and format_value != "json":
-            body_low = r.text[:400].lower()
-            if any(w in body_low for w in ("format", "schema", "grammar")):
-                print("[llm] ollama rejected JSON schema — retrying with format=json",
-                      flush=True)
-                payload["format"] = "json"
-                async with httpx.AsyncClient(timeout=600) as client:
-                    r = await client.post(f"{base}/api/chat", json=payload)
-
+            body = await _go()
         elapsed = time.monotonic() - gen_t0
-        r.raise_for_status()
-        body = r.json()
         content = body["message"]["content"]
         eval_count = body.get("eval_count")
         eval_dur = body.get("eval_duration")
@@ -548,6 +604,7 @@ async def _ollama_json(system: str, prompt: str, model: str = "",
               f"{' **HIT num_predict CEILING — response may be truncated/incomplete JSON**' if truncated else ''})",
               flush=True)
         if truncated:
+            _save_reply(kind, _model, content, "hit num_predict ceiling")
             # Don't hand truncated content to parse_json — it will fail with a
             # confusing low-level error ("Unterminated string...") that looks like
             # a malformed-response bug rather than what it actually is: the model
@@ -672,14 +729,20 @@ async def ask_json(system: str, prompt: str, session: str = "job",
         _model = model or ("" if session in CREATIVE_SESSIONS and not vision
                            else _select_model(fast=fast, reasoning=reasoning, vision=vision))
         _kind = "vision" if vision else "reasoning" if reasoning else "fast" if fast else "default"
+        loops = 0
         for attempt in range(retries + 1):
             try:
                 return await _ollama_json(system, prompt, model=_model,
-                                          kind=_kind, session=session)
+                                          kind=_kind, session=session, nudge=loops)
             except Exception as exc:
                 last_err = exc
                 print(f"[llm] ollama {_model} attempt {attempt + 1}/{retries + 1}: "
-                      f"{str(exc)[:140]}", flush=True)
+                      f"{str(exc)[:200]}", flush=True)
+                if isinstance(exc, RunawayGeneration) or "num_predict ceiling" in str(exc):
+                    # the same settings loop again (3 identical 2-hour attempts, 2026-10-23): one nudged retry only
+                    loops += 1
+                    if loops > 1:
+                        break
                 if attempt < retries:
                     await asyncio.sleep(min(4.0, 1.5 ** attempt))
         from services.generation import redact
