@@ -745,6 +745,40 @@ def _character_sheet_artifact(run_dir: Path, request: dict) -> dict:
 
 # ───────────────────────────────────── public entry point ────────────────────
 
+def _pid_alive(pid) -> bool:
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def _recover_interrupted(run_dir: Path) -> None:
+    """A stills run whose worker died (an API restart or a crash mid-batch) is left INTERRUPTED and the supervisor then
+    refuses to continue ("Explicit recovery required") — a restart at 11:4x on 2026-10-23 failed a whole render that
+    way. When no worker of that run is alive: drop the stale job record + lock, the unfinished batch response and every
+    scene attempt without an image, so the relaunch redraws only what is missing. Finished stills are kept."""
+    import shutil
+    jobs = run_dir / "jobs"
+    stale = False
+    for jf in jobs.glob("*.json") if jobs.is_dir() else []:
+        st = _read_json(jf)
+        if st.get("status") in ("INTERRUPTED", "FAILED", "ERROR") and not any(
+                _pid_alive(st.get(k)) for k in ("worker_pid", "supervisor_pid") if st.get(k)):
+            jf.unlink(missing_ok=True)
+            jf.with_suffix(".lock").unlink(missing_ok=True)
+            stale = True
+    if not stale:
+        return
+    for resp in run_dir.glob("*/response.json"):
+        if _read_json(resp).get("status") != "COMPLETE":
+            resp.unlink(missing_ok=True)
+    for attempt in (run_dir / "scenes").glob("*/*") if (run_dir / "scenes").is_dir() else []:
+        if attempt.is_dir() and not (attempt / "candidate.png").exists():
+            shutil.rmtree(attempt, ignore_errors=True)
+    print(f"[studio_local] recovered interrupted stills run {run_dir.name}: stale job state cleared, unfinished scenes reset", flush=True)
+
+
 async def generate_image(prompt, out_path, config, segment=None):
     ok, message = check()
     if not ok:
@@ -850,6 +884,7 @@ async def generate_image(prompt, out_path, config, segment=None):
     try:
         if output is None:
             await _record(story_id, sig, record_scene_id, segment, "running", run_dir.name, revision)
+            _recover_interrupted(run_dir)
             launch = _launch(launch_key, argv, root, run_dir / "storyforge_worker.log")
             output = await _wait_for(launch, response_path, scene_id, config, ctx)
         if auxiliary == "character_sheet" and request["characters"]:
