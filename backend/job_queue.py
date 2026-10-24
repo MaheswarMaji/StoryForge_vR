@@ -78,8 +78,10 @@ async def production_locked() -> dict:
 
 async def _claim_next(idx: int):
     query = {"status": "queued"}
-    if await production_locked():
-        query["type"] = {"$nin": GENERATION_JOBS}
+    lock = await production_locked()
+    if lock:
+        # an owner-approved acceptance render may pass the lock (production_lock.allow = [story ids])
+        query["$or"] = [{"type": {"$nin": GENERATION_JOBS}}, {"ref_id": {"$in": list(lock.get("allow") or [])}}]
     return await db.jobs.find_one_and_update(
         query,
         {"$set": {"status": "running", "started_at": now(), "worker": f"worker-{idx}"}},
