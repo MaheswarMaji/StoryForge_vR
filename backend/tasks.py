@@ -268,11 +268,21 @@ def _script_quality_issues(script: dict, target_seconds: int) -> dict:
     preach = [i for i, ch in enumerate(chunks) if isinstance(ch, dict) and SERMON.search(str(ch.get("voiceover") or ""))]
     if len(preach) > 3:
         issues["sermon_padding"] = preach
+    # narration that talks ABOUT the video instead of telling the story is read aloud as is ("स्क्रीन काला पड़ गया",
+    # "कथाकार ने कहा", Latin "Hanuman" inside a Hindi line — staged local script 2026-10-24)
+    meta = [i for i, ch in enumerate(chunks) if isinstance(ch, dict) and (
+        META.search(str(ch.get("voiceover") or ""))
+        or (_re.search(r"[\u0900-\u097F]", str(ch.get("voiceover") or ""))
+            and _re.search(r"\b[A-Za-z]{3,}\b", str(ch.get("voiceover") or ""))))]
+    if meta:
+        issues["meta_narration"] = meta
 
     return issues
 
 
 import re as _re
+META = _re.compile(r"(स्क्रीन|कैमरा|फ्रेम|दृश्य रूप से|कथाकार|नैरेटर|दर्शकों को|वीडियो में|इस वीडियो|"
+                   r"screen|camera|narrator|viewers|this video)", _re.I)
 SERMON = _re.compile(r"(सिखा(ती|ता|ते)|सीख|शिक्षा|संदेश|याद (रखें|दिलाती|दिलाता|करें)|हमें .{0,60}(चाहिए|सिखाती)|"
                      r"कथा का सार|कहानी का सार|सच्चा .{0,25}(वही|है)|सच्ची .{0,25}(वही|है)|कमेंट|फॉलो|सब्सक्राइब|"
                      r"हम सब|हमारे जीवन|अपने जीवन|teaches us|lesson|moral of|subscribe|follow us)", _re.I)
@@ -707,7 +717,7 @@ async def _run_script_job(job, setp):
     # ── Targeted fix before the blocking gates (2026-10-23): extra lessons, a preaching tail, a repeated line or a
     # fragment are rewritten scene by scene instead of losing the whole script (the local writer kept adding lessons
     # and topics were dropped) ──
-    if {"too_many_lessons", "sermon_padding", "duplicate_voiceovers", "fragments"} & set(quality):
+    if {"too_many_lessons", "sermon_padding", "duplicate_voiceovers", "fragments", "meta_narration"} & set(quality):
         try:
             from pipeline import _auto_fix_script
             tmp = {**story, "_id": story_id, "script": script, "characters": characters}
@@ -731,6 +741,7 @@ async def _run_script_job(job, setp):
                    ("too_many_lessons", "more than two lesson scenes"), ("offensive_terms", "slur / derogatory term"),
                    ("repetitive_visuals", "repetitive scene visuals"),
                    ("sermon_padding", "preaching padding instead of story"), ("fragments", "unfinished sentences"),
+                   ("meta_narration", "narration about the video/screen/narrator instead of the story"),
                    ("narration_too_short", "narration far shorter than the target length")):
         if quality.get(k):
             blocking.append(why)

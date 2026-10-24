@@ -162,7 +162,7 @@ Now write scenes {start + 1}-{start + len(part)} — exactly {len(part)} scenes,
   pose, action, setting, light; name characters, do not describe their faces.
 - "beat" and "cast" exactly as in the outline; {shots.prompt_menu()}; {sfx.prompt_menu()}; "emotion"; "music_mood".
 Visual style: {render_opts.art_style(story, channel)}. Return JSON only: {{"chunks": [...]}}"""
-        got = []
+        got, best = [], None
         for attempt in range(2):
             data = await ask_json("You write vivid, faithful Hindi narration for mythology videos. JSON only.", sprompt,
                                   session="script-section", retries=1)
@@ -170,9 +170,14 @@ Visual style: {render_opts.art_style(story, channel)}. Return JSON only: {{"chun
             issues = section_issues(got, len(part), earlier)
             print(f"[script] section {start + 1}-{start + len(part)} attempt {attempt + 1}: {len(got)} scenes, "
                   f"{issues or 'ok'}", flush=True)
+            # keep the best attempt with the right count: a retry that returned 15 scenes restarted the story and its
+            # first 8 replaced a usable section (2026-10-24)
+            if len(got) == len(part) and (best is None or len(issues) < best[0]):
+                best = (len(issues), got)
             if not issues:
                 break
             sprompt += "\n\nYour previous answer broke these rules: " + "; ".join(issues) + ". Write it again."
+        got = best[1] if best else got
         for k, c in enumerate(got[:len(part)]):  # the outline decides beat and cast
             c["beat"], c["cast"] = part[k].get("beat"), [x for x in part[k].get("cast") or [] if x in roster_ids or not roster_ids]
         chunks.extend(got[:len(part)])

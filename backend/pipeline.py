@@ -1868,6 +1868,9 @@ async def _auto_fix_script(story_id, story, set_story, setp):
         spans.append((b, b, f"Scene {b + 1} repeated scene {a + 1}; tell the next event of the story instead."))
     for i in q.get("fragments") or []:
         spans.append((i, i, f"Scene {i + 1} was an unfinished sentence; tell that moment in one or two complete sentences."))
+    for i in q.get("meta_narration") or []:
+        spans.append((i, i, f"Scene {i + 1} talked about the screen, camera, narrator or viewers, or mixed in English words; "
+                            "tell that moment of the story itself, entirely in Hindi."))
     if not spans:
         return
     merged = []
