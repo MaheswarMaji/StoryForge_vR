@@ -15,7 +15,7 @@ import re
 
 # fits the A2 whole (16 tok/s); gemma4:26b only partly fitted and crawled at 0.2-3 tok/s (calibration 2026-10-24)
 MODEL = os.environ.get("FRAME_TEXT_MODEL", "gemma3:12b")
-VERSION = "ft4"
+VERSION = "ft5"
 
 PROMPT = """You turn a film shot description into ONE still image description for an image generator.
 Rules:
@@ -50,6 +50,10 @@ SCHEMA = {"type": "object", "required": ["visual", "crowd"],
 
 def framing(chunk: dict) -> str:
     shot = str(chunk.get("shot") or "").lower()
+    if shot in ("close", "extreme_close") and len(chunk.get("cast") or []) >= 2:
+        # two faces in a close-up became collages (two giant faces + a third element, bench 2026-10-24); a medium
+        # two-shot keeps both readable
+        return "medium"
     if shot == "extreme_close":
         return "extreme close-up"
     if shot == "close":

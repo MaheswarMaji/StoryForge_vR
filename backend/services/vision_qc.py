@@ -468,6 +468,40 @@ EXTRA_SCHEMA = {"type": "object", "required": ["figures"], "properties": {"figur
 POSES = ("kneel", "bow", "sit", "lie", "lying", "walk", "run", "fight", "meditat", "pray", "stand", "fly", "ride", "dance", "sleep")
 
 
+def _protect_cast(story: dict, chunk: dict, frame: Path, figs: list) -> set:
+    """ids of the figures that are the best DINOv2 match for each cast member's portrait (never removed)."""
+    import tempfile
+    from PIL import Image
+    from services import likeness, scene_direction, studio_repair
+    out = set()
+    try:
+        cast = scene_direction.cast_chars(story, chunk)
+        ports = {c.get("id"): studio_repair.portrait(story.get("_id", ""), c.get("id"), story) for c in cast}
+        ports = {k: v for k, v in ports.items() if v}
+        if not ports or not figs:
+            return out
+        im = Image.open(frame).convert("RGB")
+        W, H = im.size
+        vecs = []
+        with tempfile.TemporaryDirectory() as td:
+            for n, f in enumerate(figs):
+                x1, y1, x2, y2 = [int(v) for v in f["box"]]
+                crop = im.crop((x1 * W // 1000, y1 * H // 1000, max(x1 * W // 1000 + 8, x2 * W // 1000),
+                                max(y1 * H // 1000 + 8, y2 * H // 1000)))
+                cp = Path(td) / f"f{n}.png"
+                crop.save(cp)
+                vecs.append(likeness.embed(cp))
+            for cid, pp in ports.items():
+                pv = likeness.embed(pp)
+                sims = [float(v @ pv) for v in vecs]
+                best = max(range(len(sims)), key=lambda k: sims[k])
+                out.add(id(figs[best]))
+                print(f"[vision_qc] {cid} is figure {best + 1}/{len(figs)} (likeness {sims[best]:.2f}) — protected", flush=True)
+    except Exception as e:
+        print(f"[vision_qc] cast protection unavailable ({type(e).__name__}: {str(e)[:120]})", flush=True)
+    return out
+
+
 async def locate_extra(story: dict, chunk: dict, frame: Path) -> dict:
     """Whole-body box (0-1000) of the figure to REMOVE from a still with an extra or duplicated character, so the repair
     can inpaint just that region (owner 2026-10-22: correct only what is defective). The vision model only DESCRIBES
@@ -506,6 +540,12 @@ async def locate_extra(story: dict, chunk: dict, frame: Path) -> dict:
             if f is not keep:
                 picks.append(f)
                 whys.append(f"second {n} ({f.get('pose')}); kept the one {keep.get('pose')}")
+    # never remove a cast member: the 8B labels real characters "unknown" (ladder bench 2026-10-24 removed Muchukunda,
+    # Kalayavana and the only Krishna from 3 of 10 stills). Each figure is matched to the cast portraits with DINOv2;
+    # the best match of every cast member is protected.
+    protected = _protect_cast(story, chunk, frame, figs)
+    keep_idx = [k for k, f in enumerate(picks) if id(f) not in protected]
+    picks, whys = [picks[k] for k in keep_idx], [whys[k] for k in keep_idx]
     # more than 60 % of the frame is not a safe local removal
     keep_idx = [k for k, f in enumerate(picks) if (f["box"][2] - f["box"][0]) * (f["box"][3] - f["box"][1]) <= 600_000]
     picks, whys = [picks[k] for k in keep_idx], [whys[k] for k in keep_idx]

@@ -780,12 +780,23 @@ async def frame_gate(ctx, i, chunk, frame: Path, setp=None) -> dict:
                     # invented a stone wall in the hole (A/B 2026-10-23). The other figures and the setting are kept.
                     if loc.get("count", 1) > 1:
                         step = f"removed {loc['count']} extra figures in one edit ({loc['which'][:120]}) — rest of the still kept"
+                    backup = frame.read_bytes()
                     img = await studio_repair.edit(aid, i, frame, (
                         f"Remove {loc.get('describe') or 'the extra figure'} completely from the picture and paint the "
                         "background where they were. Keep everything else exactly as it is: the other figures, their "
                         "faces, poses, costumes and held objects, the setting, the lighting and the painting style. Add "
                         "nothing new."), seed=3000 + i)
                     await _apply_repair(ctx, i, frame, img)
+                    # a removal must leave every cast member: fewer figures than the cast means it took a real
+                    # character (bench 2026-10-24: Krishna erased from his own scene and the count check approved it)
+                    from services import scene_direction as _sd
+                    humans = [c for c in _sd.cast_chars(story, chunk) if not _sd.is_animal(c)]
+                    after = await vision_qc.frame_check(story, chunk, frame)
+                    n_after = len(after.get("figures") or [])
+                    if humans and n_after < len(humans):
+                        frame.write_bytes(backup)
+                        step = f"removal reverted — it left {n_after} figure(s) for a cast of {len(humans)}"
+                        removals = 2  # do not try the same removal again; go to the re-render rungs
             if step is None and heads < HEAD_REPAIRS and studio_repair.available():
                 heads += 1
                 where = await vision_qc.locate_impugned(story, frame, qc.get("counts") or {})

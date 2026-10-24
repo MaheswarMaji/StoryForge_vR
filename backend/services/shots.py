@@ -20,6 +20,8 @@ SHOTS = {
     "dutch": "Dutch angle, tilted horizon for tension",
 }
 
+SHOT_KEYS = list(SHOTS)
+
 # movement → (clip-model wording, Ken Burns/parallax fallback)
 CAMERAS = {
     "zoom_in": ("a steady cinematic push-in", "zoom_in"),
@@ -34,6 +36,7 @@ CAMERAS = {
     "handheld": ("a subtle handheld documentary feel", "static"),
     "static": ("a locked-off camera", "static"),
 }
+CAMERA_KEYS = list(CAMERAS)
 # cameras that can reveal space outside the approved still (new people/props appear at the edge on strong clip models)
 REVEALING = {"pan_left", "pan_right", "zoom_out", "tilt_up", "tilt_down", "orbit", "crane_up", "dolly_follow"}
 

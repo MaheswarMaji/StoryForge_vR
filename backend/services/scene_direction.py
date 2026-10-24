@@ -62,6 +62,38 @@ def allows_extras(chunk: dict, story: dict = None) -> bool:
     return bool(story) and any(is_group(c) for c in cast_chars(story, chunk))
 
 
+POSES = (("lying asleep", r"sleep|asleep|slumber|\blies\b|lying|reclin|rests (peacefully|on|upon)|resting (peacefully|on)"), ("kneeling", r"kneel"), ("bowing", r"\bbow"),
+         ("sitting", r"\bsits?\b|sitting|seated"))
+
+
+def pose_of(c: dict, text: str, others: list = ()) -> str:
+    """The pose the frame text gives this character when it is far from the standing reference portrait. With only
+    "(once)" Qwen drew the standing reference AND a sleeping man — Muchukunda twice (bench 2026-10-24, 3 scenes)."""
+    words = [w for w in re.findall(r"[\w-]+", str(c.get("name") or "").lower()) if w not in ("king", "lord", "queen", "sage")]
+    low = str(text or "").lower()
+    for w in words or [str(c.get("name") or "").lower()]:
+        for m in re.finditer(rf"\b{re.escape(w)}\b", low):
+            clause = re.split(r"[.;]", low[m.start():])[0][:90]
+            # the clause ends where another character is named ("Kalayavana raises a foot over the sleeping King
+            # Muchukunda" — the sleeping belongs to Muchukunda)
+            other_words = [x for o in others for x in re.findall(r"[\w-]+", str(o).lower())
+                           if x not in ("king", "lord", "queen", "sage") and x not in words]
+            cut = min([clause.find(x, len(w)) for x in other_words if clause.find(x, len(w)) > 0] or [len(clause)])
+            clause = clause[:cut]
+            if cut < 90:  # drop the other character's own modifiers: "... over [the sleeping king] Muchukunda"
+                art = re.search(r"\b(the|a|an|his|her)\b[\w ]{0,30}$", clause)
+                clause = clause[:art.start()] if art else clause
+            before = re.split(r"[.;,]", low[max(0, m.start() - 40):m.start()])[-1]
+            for x in other_words:  # only modifiers directly in front of this name, not another character's verb
+                if x in before:
+                    before = before[before.rfind(x) + len(x):]
+            before = (re.search(r"\b(the|a|an)\b[\w ]*$", before) or re.search(r"$", before)).group(0)
+            for name, rx in POSES:
+                if re.search(rx, clause) or re.search(rf"({rx})[\w ]{{0,25}}$", before):
+                    return name
+    return ""
+
+
 def direction(story: dict, chunk: dict) -> str:
     """'Exactly 3 characters: Ganesha on the left — elephant head …; Parvati in the centre — …. No other people.'"""
     chars = cast_chars(story, chunk)
@@ -76,7 +108,13 @@ def direction(story: dict, chunk: dict) -> str:
     pos = POSITIONS.get(len(chars)) or [f"position {k + 1} from the left" for k in range(len(chars))]
     # identity is short here: the per-character reference images carry the faces; long repeated descriptions buried
     # the action and the staging (2026-10-22)
-    parts = [f"{c.get('name')}{'' if staged else ' ' + pos[k]} (once) — {signature(c, 120)}" for k, c in enumerate(chars)]
+    framed = bool(chunk.get("frame_text") and chunk.get("image_prompt"))
+    names_all = [x.get("name") for x in chars]
+    poses = [pose_of(c, chunk["image_prompt"], [n for n in names_all if n != c.get("name")]) if framed else ""
+             for c in chars]
+    parts = [f"{c.get('name')}{'' if staged or framed else ' ' + pos[k]}"
+             f"{' — ' + poses[k] + ', the only ' + str(c.get('name')) + ' in the picture' if poses[k] else ' (once)'}"
+             f" — {signature(c, 120)}" for k, c in enumerate(chars)]
     head = (f"Exactly {len(chars)} character{'s' if len(chars) > 1 else ''}: " if not allows_extras(chunk)
             else f"Main character{'s' if len(chars) > 1 else ''}: ")
     tail = "" if allows_extras(chunk) else " Nobody else in the picture."

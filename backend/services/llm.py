@@ -105,6 +105,8 @@ _CHARACTER_SCHEMA = {
     },
 }
 
+from services import shots as _shots  # noqa: E402  (closed shot / camera vocabularies for the script schema)
+
 _SCRIPT_SCHEMA = {
     "type": "object",
     "required": ["chunks"],
@@ -115,17 +117,21 @@ _SCRIPT_SCHEMA = {
             "items": {
                 "type": "object",
                 "required": ["beat", "voiceover", "visual", "cast"],
+                # closed vocabularies and length caps: an open "music_mood" string ran into an endless
+                # "suspenseful_horror_..._to_create_a_sense_of_..." chain until the 24k-token ceiling — the 1-2 h
+                # runaway script attempts (captured 2026-10-24, ~/logs/llm_runaway). The grammar now cannot loop.
                 "properties": {
-                    "beat":         {"type": "string"},
-                    "voiceover":    {"type": "string", "minLength": 1},
-                    "visual":       {"type": "string", "minLength": 10},
-                    "video_prompt": {"type": "string"},
-                    "camera":       {"type": "string"},
-                    "shot":         {"type": "string"},
-                    "sfx":          {"type": "array", "items": {"type": "string"}},
-                    "emotion":      {"type": "string"},
-                    "music_mood":   {"type": "string"},
-                    "cast":         {"type": "array", "items": {"type": "string"}},
+                    "beat":         {"type": "string", "enum": ["hook", "story", "action", "twist", "climax", "lesson"]},
+                    "voiceover":    {"type": "string", "minLength": 1, "maxLength": 420},
+                    "visual":       {"type": "string", "minLength": 10, "maxLength": 600},
+                    "video_prompt": {"type": "string", "maxLength": 800},
+                    "camera":       {"type": "string", "enum": _shots.CAMERA_KEYS},
+                    "shot":         {"type": "string", "enum": _shots.SHOT_KEYS},
+                    "sfx":          {"type": "array", "maxItems": 4, "items": {"type": "string", "maxLength": 40}},
+                    "emotion":      {"type": "string", "maxLength": 30},
+                    "music_mood":   {"type": "string", "enum": ["devotional", "suspense", "horror", "moral", "action",
+                                                                "sad", "happy"]},  # services/media.MOODS
+                    "cast":         {"type": "array", "maxItems": 4, "items": {"type": "string", "maxLength": 40}},
                 },
             },
         },
@@ -546,7 +552,11 @@ async def _ollama_json(system: str, prompt: str, model: str = "",
 
     # Content-addressed cache
     from services.llm_cache import get as _cache_get, put as _cache_put
-    cached = await _cache_get(_model, system, prompt, kind)
+    # the schema is part of the answer: a reply cached under an older schema (e.g. the open music_mood that looped)
+    # must not be served after the schema changes
+    import hashlib as _hl
+    ckind = f"{kind}|{_hl.sha256(json.dumps(_schema_for(session, kind), sort_keys=True).encode()).hexdigest()[:12]}"
+    cached = await _cache_get(_model, system, prompt, ckind)
     if cached is not None:
         print(f"[llm] <- ollama {_model} cache hit kind={kind}", flush=True)
         return cached
@@ -651,7 +661,7 @@ async def _ollama_json(system: str, prompt: str, model: str = "",
                 "this is a budget problem, not an Ollama/connectivity issue."
             )
         result = parse_json(content)
-        await _cache_put(_model, system, prompt, kind, result)
+        await _cache_put(_model, system, prompt, ckind, result)
         return result
     finally:
         sem.release()
