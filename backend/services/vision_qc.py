@@ -28,7 +28,7 @@ import httpx
 MODEL = os.environ.get("VISION_QC_MODEL", "qwen3-vl:8b-instruct")
 TIMEOUT = float(os.environ.get("VISION_QC_TIMEOUT_SECONDS", "900"))
 RULES_VERSION = "r2"  # deterministic rules only (group/animal/public-setting aware since 2026-10-21): re-judges cached descriptions
-VERSION = "v8"  # v8 (2026-10-22): ≤6 described figures + background group (crowded scenes overflowed the reply)  # v7 (2026-10-21): per-scene figure count + arms rule. Bump to invalidate cached verdicts when the prompts change
+VERSION = "v9"  # v9 (2026-10-24): duplicate-copy check in crowd scenes (DINOv2). v8 (2026-10-22): ≤6 described figures + background group (crowded scenes overflowed the reply)  # v7 (2026-10-21): per-scene figure count + arms rule. Bump to invalidate cached verdicts when the prompts change
 
 
 def enabled() -> bool:
@@ -232,6 +232,11 @@ async def frame_check(story: dict, chunk: dict, frame: Path) -> dict:
     counts = await head_counts(frame, _count_kinds(story))
     issues = list(dict.fromkeys(head_rule_issues(story, figs) + count_rule_issues(story, counts)
                                 + scene_rule_issues(story, chunk, figs, counts)))
+    from services import scene_direction as _sd
+    if not issues and _sd.allows_extras(chunk, story) and _sd.cast_chars(story, chunk):
+        # crowd scenes switch the figure count off, and a second copy of a cast member hid among the extras (a second
+        # Krishna in the city gate, a crownless second Indra on the battlefield — bench 2026-10-24)
+        issues += await duplicate_issues(story, chunk, frame)
     result = {"ok": not issues, "issues": issues, "advisory": advisory[:4], "figures": figs, "counts": counts,
               "mapping": out.get("mapping") or []}
     side.write_text(json.dumps({"key": k, "result": result}, ensure_ascii=False))
@@ -513,6 +518,36 @@ def cast_similarity(story: dict, chunk: dict, frame: Path, figs: list) -> dict:
     return {cid: [round(float(v @ likeness.embed(pp)), 3) for v in vecs] for cid, pp in ports.items()}
 
 
+DUP_SIM = float(os.environ.get("DUP_LIKENESS_MIN", "0.55"))
+
+
+def assign_copies(sims: dict) -> dict:
+    """{cast id: [figure indexes]} — a figure is a copy of X when X is its best-matching cast portrait and the DINOv2
+    similarity is >= DUP_SIM. Calibrated on 12 bench stills: 3/3 duplicated scenes caught (two Krishnas 0.63/0.61 and
+    0.67/0.67, a second Indra 0.61), 0 false alarms on 9 clean ones incl. crowds; best-match keeps Muchukunda (0.68 to
+    himself, 0.65 to Indra) from counting as a second Indra."""
+    out = {}
+    ids = list(sims)
+    n = len(next(iter(sims.values()))) if sims else 0
+    for f in range(n):
+        best = max(ids, key=lambda c: sims[c][f])
+        if sims[best][f] >= DUP_SIM:
+            out.setdefault(best, []).append(f)
+    return out
+
+
+async def duplicate_issues(story: dict, chunk: dict, frame: Path) -> list:
+    try:
+        figs = await figure_boxes(story, chunk, frame)
+        copies = assign_copies(cast_similarity(story, chunk, frame, figs))
+    except Exception as e:
+        print(f"[vision_qc] duplicate check unavailable ({type(e).__name__}: {str(e)[:100]})", flush=True)
+        return []
+    names = {c.get("id"): c.get("name") for c in story.get("characters") or []}
+    return [f"{names.get(cid, cid)} appears {len(ix)} times — a duplicated character appeared" for cid, ix in copies.items()
+            if len(ix) > 1]
+
+
 def _protect_cast(story: dict, chunk: dict, frame: Path, figs: list) -> set:
     """ids of the figures that are the best DINOv2 match for each cast member's portrait (never removed)."""
     import tempfile
@@ -556,6 +591,25 @@ async def locate_extra(story: dict, chunk: dict, frame: Path) -> dict:
     cast = scene_direction.cast_chars(story, chunk)
     names = [str(c.get("name") or "") for c in cast]
     figs = await figure_boxes(story, chunk, frame)
+    if scene_direction.allows_extras(chunk, story):
+        # a crowd is allowed here: only the extra COPIES of a cast member go, never the crowd (the best match stays)
+        sims = cast_similarity(story, chunk, frame, figs)
+        drop = []
+        for cid, ix in assign_copies(sims).items():
+            if len(ix) > 1:
+                keep = max(ix, key=lambda f: sims[cid][f])
+                drop += [f for f in ix if f != keep]
+        if not drop:
+            return {}
+        picks = [figs[f] for f in drop]
+        descs = []
+        for f in picks:
+            cx = (f["box"][0] + f["box"][2]) / 2
+            side = "on the left" if cx < 380 else "on the right" if cx > 620 else "in the middle"
+            descs.append(f"the second {f.get('who') or 'copy'} {side}")
+        return {"box": [int(v) for v in picks[0]["box"]], "boxes": [[int(v) for v in f["box"]] for f in picks],
+                "count": len(picks), "which": "duplicate copy of a cast member (crowd kept)",
+                "describe": " and ".join(descs)}
     low = lambda x: str(x or "").strip().lower()
     known = {low(n) for n in names}
     # EVERY figure to remove in one edit (2026-10-23: one removal per round, two rounds, could never clear a procession
