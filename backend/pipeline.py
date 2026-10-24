@@ -1672,6 +1672,11 @@ async def quality_gate(story_id: str, content_block: bool = False, allow_repair:
         upd.update(status="needs_rework", stage=f"Quality gate failed: {why[:300]}")
     await db.stories.update_one({"_id": story_id}, {"$set": upd})
     print(f"[pipeline] quality gate {story_id}: {'PASS' if rep['ok'] else 'FAIL'} {rep['score']}/100 {rep['blocking']}", flush=True)
+    try:  # every video's stage-by-stage numbers, compared with the calibrated levels (services/quality_record)
+        from services import quality_record
+        await quality_record.record(await _load_story(story_id), rep)
+    except Exception as e:
+        print(f"[pipeline] quality record skipped: {str(e)[:160]}", flush=True)
     return rep
 
 
