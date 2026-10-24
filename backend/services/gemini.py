@@ -92,6 +92,11 @@ async def chat_text(prompt: str, system: str = None) -> str:
 
 
 async def chat_json(system: str, prompt: str, session: str = "job", retries: int = 2):
+    # the same key serves the scripts: news / comment triage only within the non-story share of the daily quota
+    # (services/director: STORY_SESSIONS keep the rest — owner 2026-10-24)
+    from services import director
+    if not await director._count_call(story=session in director.STORY_SESSIONS):
+        raise RuntimeError("gemini quota reserved for scripts today (non-story share used) — use the local model")
     last = None
     for attempt in range(retries + 1):
         try:

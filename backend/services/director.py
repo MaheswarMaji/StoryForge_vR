@@ -32,11 +32,36 @@ SYSTEM = ("You are an experienced film director and storyboard artist for short,
 
 
 # ---------- model access (bounded, logged, with fallback) ----------
-async def _count_call() -> bool:
-    day = datetime.utcnow().strftime("%Y-%m-%d")
-    doc = await db.settings.find_one_and_update({"key": "director_usage"}, {"$inc": {f"calls.{day}": 1}},
-                                                upsert=True, return_document=True)
-    return int(((doc or {}).get("calls") or {}).get(day, 0)) <= DAILY_CAP
+# Gemini's quota is reserved for the story (owner 2026-10-24: "use the Gemini daily limit for the script"). On render
+# days ~180 storyboard / dailies calls went first and Google refused the key after 28 calls on 2026-10-23, so the script
+# fell back to the weak local writer. Story work may use the whole cap; everything else only a small share.
+STORY_SESSIONS = {"script", "plan-cast", "rewrite", "native-script", "editor", "virality-critic", "story-flow",
+                  "script-outline", "script-section", "improve"}
+OTHER_CAP = int(os.environ.get("DIRECTOR_OTHER_DAILY", "40"))
+
+
+def _quota_day() -> str:
+    """Google's free-tier day resets at midnight Pacific (~07:00-08:00 UTC)."""
+    from datetime import timedelta
+    return (datetime.utcnow() - timedelta(hours=8)).strftime("%Y-%m-%d")
+
+
+async def _count_call(story: bool = True) -> bool:
+    day = _quota_day()
+    doc = await db.settings.find_one({"key": "director_usage"}) or {}
+    if (doc.get("exhausted") or "") == day:
+        return False  # Google said the daily quota is used up — every further call would only be refused
+    used = int((doc.get("calls") or {}).get(day, 0))
+    if used >= (DAILY_CAP if story else OTHER_CAP):
+        return False
+    await db.settings.update_one({"key": "director_usage"}, {"$inc": {f"calls.{day}": 1}}, upsert=True)
+    return True
+
+
+async def _mark_exhausted(err: str):
+    if any(k in err for k in ("PerDay", "per day", "perDay", "daily", "RESOURCE_EXHAUSTED")) and "429" in err:
+        await db.settings.update_one({"key": "director_usage"}, {"$set": {"exhausted": _quota_day()}}, upsert=True)
+        print(f"[director] Gemini daily quota exhausted — local models until Google resets it", flush=True)
 
 
 async def _gemini(system: str, prompt: str, images: list = None) -> dict:
@@ -101,6 +126,8 @@ async def _paced_gemini(system: str, prompt: str, images: list = None) -> dict:
             return await _gemini(system, prompt, images)
         except Exception as e:
             last = e
+            if "429" in str(e) and any(k in str(e) for k in ("PerDay", "per day", "perDay")):
+                break  # the daily quota is gone: retries would only be refused (and counted)
             # transient network errors are retried too: the Tailscale resolver drops lookups now and then
             # ("Name or service not known" ×8 on 2026-10-22)
             if not any(c in f"{type(e).__name__} {e}" for c in ("429", "503", "500", "high demand", "RESOURCE_EXHAUSTED",
@@ -115,10 +142,11 @@ async def ask(prompt: str, images: list = None, schema: dict = None, system: str
     """Director call: Gemini (paced, patient back-off) when enabled and under the daily cap; else the local models —
     unless require_cloud, for creative work where a local fallback produced unusable output (2026-10-22: 9-scene
     Hinglish scripts for 7-minute targets, look-alike casts): then CloudUnavailable, and the caller defers."""
-    if MODE == "gemini" and await _count_call():
+    if MODE == "gemini" and await _count_call(story=local_session in STORY_SESSIONS and not images):
         try:
             return await _paced_gemini(system or SYSTEM, prompt, images)
         except Exception as e:
+            await _mark_exhausted(str(e))
             defer = require_cloud and (not local or not _local_creative_ok(images))
             print(f"[director] gemini unavailable ({type(e).__name__}: {str(e)[:120]})"
                   + (" — deferring" if defer else " — local model"), flush=True)
