@@ -1,0 +1,10 @@
+[Unit]
+Description=StoryForge calibration bench (stills): real production stages on fixed fixtures vs calibrated levels; yields to renders
+
+[Service]
+Type=oneshot
+Nice=5
+WorkingDirectory=/home/siddhesh/apps/storyforge/backend
+Environment=PATH=/home/siddhesh/studio/runtime/miniforge/envs/storyforge/bin:/home/siddhesh/studio/bin:/usr/local/bin:/usr/bin
+ExecStart=/bin/bash -c 'exec /home/siddhesh/studio/runtime/miniforge/envs/storyforge/bin/python -u tools/calibration_bench.py stills >> /home/siddhesh/logs/storyforge-bench.log 2>&1'
+TimeoutStartSec=14400

@@ -1,0 +1,9 @@
+[Unit]
+Description=Nightly stills calibration bench (skips itself while a render is active)
+
+[Timer]
+OnCalendar=*-*-* 02:30:00
+Persistent=false
+
+[Install]
+WantedBy=timers.target
