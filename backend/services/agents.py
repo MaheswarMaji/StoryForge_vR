@@ -81,6 +81,23 @@ STORY_SYSTEM = (
     "You always respond with valid JSON only."
 )
 
+# The writer is told what virality v2 (services/virality.py) scores — Gemini scripts scored 55-58 mostly on parts it
+# was never asked for: no viewer question / sign-off (engagement 2/10), sentences split across scenes (fragments cap),
+# feelings told instead of shown (emotion 5/10), weak payoff (calibration 2026-10-24).
+VIRALITY_RUBRIC = """HOW THIS SCRIPT IS SCORED (aim for 85+/100):
+- Hook (20): scene 1 opens with a shocking question or moment within 8 seconds and names the famous deity/hero.
+- Retention (25): the whole episode in order, no filler; a re-hook about every 6 scenes (a new question, "लेकिन…",
+  "तभी अचानक…", a reveal) so viewers keep watching; scenes of 6-10 seconds.
+- Emotion & stakes (15): SHOW feelings through dialogue, action and physical detail ("उसकी आवाज़ काँप उठी", a direct line of
+  speech) instead of naming them ("he was sad"); make clear who wants what and what is at risk.
+- Payoff (10): a genuine reversal the viewer did not expect, and a vivid, satisfying climax and resolution.
+- Topic (10): bring out the lesser-known, surprising details of the episode, not only the familiar summary.
+- Engagement (10): the last scene asks the viewers one question to answer in the comments (e.g. "आप होते तो क्या करते? कमेंट में
+  बताइए") and ends with a devotional sign-off (e.g. "जय श्री कृष्ण"); one or two lessons that touch the viewer's own life.
+- Every scene's narration is one or two COMPLETE sentences — never split a sentence or a line of dialogue across scenes
+  (each scene is voiced separately). No narration about the screen, camera, narrator or video.
+- Titles: curious, with the famous name, under 70 characters."""
+
 SCRIPT_SYSTEM = (
     "You are a viral video scriptwriter for Indian mythology and folk story channels. You master the retention "
     "structure Hook > Story > Twist > Climax > Action > Lesson, and write gripping, emotional, visually vivid "
@@ -374,6 +391,8 @@ STORY JSON:
 {json.dumps(story_view, ensure_ascii=False, default=str)}
 {roster_block}{reject_block}{nudge_block}
 
+{VIRALITY_RUBRIC}
+
 REQUIREMENTS:
 - EXACTLY {n_chunks} chunks of ~10 seconds each (total ≈ {target_seconds}s; may run ±15%).
 - Across the chunks, cover ALL SIX beats in order: hook (first chunk), story, twist, climax, action, lesson. The story beats get almost all chunks (a long video tells the WHOLE episode in rich detail: setting, characters' motives, rising conflict, turns, climax, aftermath). End with 1-2 "lesson" chunks (the last ones) delivering one or two DISTINCT, clear lessons drawn from the story; the final chunk ends with the CTA woven naturally. Hook is only chunk 1.
@@ -408,7 +427,7 @@ Return ONLY valid JSON."""
                 raise
             from services import script_staged
             data = await script_staged.write(story, channel, target_seconds, roster, narration_language(lang),
-                                             nudge=nudge_block)
+                                             nudge=nudge_block + "\n\n" + VIRALITY_RUBRIC)
     else:
         data = await ask_json(SCRIPT_SYSTEM, prompt, session="script")
     data = normalize_script(data, story)
@@ -797,21 +816,38 @@ async def story_flow_check(story: dict) -> dict:
     narrates — and code judges: event numbers must move forward (back = out_of_order; an event returning after others =
     repeated; an event no scene tells = missing). Asked to judge directly, the local model called the broken Muchukunda
     script fine. {"ok", "problems": [{type, scenes (1-based), detail}], "events", "tags"}."""
+    import hashlib
     from services import director
+    from db import db
     chunks = (story.get("script") or {}).get("chunks") or []
-    ev = await director.ask(f"""SOURCE STORY:
-{str(story.get('source_text') or '')[:3000]}
+    # stability (2026-10-24): three runs on the same unchanged script gave ok / 1 problem / 3 problems — mostly because
+    # the source's event list came out differently each time. The events are extracted once per source and cached;
+    # the scene labelling runs twice and only problems found in BOTH runs count.
+    src = str(story.get("source_text") or "")[:3000]
+    key = hashlib.sha256(src.encode()).hexdigest()[:16]
+    cached = (story.get("flow_events") or {}) if isinstance(story.get("flow_events"), dict) else {}
+    if cached.get("key") == key and len(cached.get("events") or []) >= 3:
+        events = cached["events"]
+    else:
+        ev = await director.ask(f"""SOURCE STORY:
+{src}
 
-List the 6-10 key events of this story in the order they happen, each as a short English phrase (max 8 words).
+List the 8-16 key events of this story in the order they happen, each as a short English phrase (max 8 words).
+When something happens several times (three boons, three tests, a repeated pursuit), list EACH occurrence as its own event
+("Yama grants the first boon", "Yama grants the second boon") — they are steps of the story, not repeats.
 Return ONLY JSON: {{"events": ["...", "..."]}}""", system="You extract story structure precisely. JSON only.",
-                            schema={"type": "object", "required": ["events"], "properties": {"events": {"type": "array", "items": {"type": "string"}}}},
-                            local_session="story-flow")
-    events = [str(e).strip() for e in ev.get("events") or [] if str(e).strip()][:12]
+                                schema={"type": "object", "required": ["events"], "properties": {"events": {"type": "array", "items": {"type": "string"}}}},
+                                local_session="story-flow")
+        events = [str(e).strip() for e in ev.get("events") or [] if str(e).strip()][:16]
+        if len(events) >= 3 and story.get("_id"):
+            await db.stories.update_one({"_id": story["_id"]}, {"$set": {"flow_events": {"key": key, "events": events}}})
     if len(events) < 3:
         return {"ok": True, "problems": [], "skipped": "could not extract the source's events"}
     numbered = "\n".join(f"{k + 1}. {e}" for k, e in enumerate(events))
     lines = "\n".join(f"{i + 1}. {c.get('voiceover', '')}" for i, c in enumerate(chunks))
-    tg = await director.ask(f"""KEY EVENTS (numbered, in story order):
+    runs = []
+    for _ in range(2):
+        tg = await director.ask(f"""KEY EVENTS (numbered, in story order):
 {numbered}
 
 SCENES (narration, in the order the video plays):
@@ -819,12 +855,21 @@ SCENES (narration, in the order the video plays):
 
 For EVERY scene give the number of the key event it narrates, or 0 if it narrates none of them (an opening question,
 general commentary, a lesson or a call to follow). Return ONLY JSON: {{"tags": [one integer per scene, {len(chunks)} in total]}}""",
-                            system="You label scenes precisely. JSON only.",
-                            schema={"type": "object", "required": ["tags"], "properties": {"tags": {"type": "array", "items": {"type": "integer"}}}},
-                            local_session="story-flow")
-    tags = [int(t) if str(t).lstrip("-").isdigit() else 0 for t in tg.get("tags") or []]
-    if len(tags) != len(chunks):
-        return {"ok": True, "problems": [], "skipped": f"labels for {len(tags)} of {len(chunks)} scenes", "events": events}
+                                system="You label scenes precisely. JSON only.",
+                                schema={"type": "object", "required": ["tags"], "properties": {"tags": {"type": "array", "items": {"type": "integer"}}}},
+                                local_session="story-flow")
+        t_ = [int(t) if str(t).lstrip("-").isdigit() else 0 for t in tg.get("tags") or []]
+        if len(t_) == len(chunks):
+            runs.append(t_)
+    if not runs:
+        return {"ok": True, "problems": [], "skipped": "scene labels unreadable", "events": events}
+    found = [_flow_problems(t_, events) for t_ in runs]
+    sig = lambda p: (p["type"], tuple(p["scenes"]))
+    agreed = [p for p in found[0] if len(found) == 1 or sig(p) in {sig(q) for q in found[1]}]
+    return {"ok": not agreed, "problems": agreed, "events": events, "tags": runs[0], "runs": len(runs)}
+
+
+def _flow_problems(tags: list, events: list) -> list:
     probs, seen_max, last_scene = [], 0, {}
     for i, t in enumerate(tags):
         if not 1 <= t <= len(events):
@@ -840,4 +885,4 @@ general commentary, a lesson or a call to follow). Return ONLY JSON: {{"tags": [
     for k, e in enumerate(events):
         if k + 1 not in told and k not in (0, len(events) - 1):  # middle events must be told; first/last may be implied
             probs.append({"type": "missing", "scenes": [], "detail": f"never tells '{e}'"})
-    return {"ok": not probs, "problems": probs[:12], "events": events, "tags": tags}
+    return probs[:12]

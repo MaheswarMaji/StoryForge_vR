@@ -64,7 +64,12 @@ async def _mark_exhausted(err: str):
         print(f"[director] Gemini daily quota exhausted — local models until Google resets it", flush=True)
 
 
-async def _gemini(system: str, prompt: str, images: list = None) -> dict:
+# judgements must give the same answer twice: at 0.4 the storyline check passed the owner's package at 21:30 and failed
+# the unchanged script at 23:10 (2026-10-24). Checks run at temperature 0; writing keeps 0.4.
+JUDGE_SESSIONS = {"story-flow", "virality-critic"}
+
+
+async def _gemini(system: str, prompt: str, images: list = None, temperature: float = 0.4) -> dict:
     from services import gemini
     if not gemini.gemini_key():
         raise RuntimeError("no Gemini key")
@@ -72,7 +77,7 @@ async def _gemini(system: str, prompt: str, images: list = None) -> dict:
     for p in images or []:
         parts.append({"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(_jpeg(p)).decode()}})
     body = {"system_instruction": {"parts": [{"text": system}]}, "contents": [{"role": "user", "parts": parts}],
-            "generationConfig": {"temperature": 0.4, "responseMimeType": "application/json", "maxOutputTokens": 60000}}
+            "generationConfig": {"temperature": temperature, "responseMimeType": "application/json", "maxOutputTokens": 60000}}
     import asyncio
     last = ""
     # a 30-48 scene script takes Gemini several minutes; 120 s read timeouts showed up as "gemini unavailable ()"
@@ -110,7 +115,7 @@ _LAST_CALL = [0.0]
 MIN_INTERVAL = float(os.environ.get("DIRECTOR_MIN_INTERVAL_S", "6"))   # ≤ ~10 calls/min: bursts tripped Gemini's 429s
 
 
-async def _paced_gemini(system: str, prompt: str, images: list = None) -> dict:
+async def _paced_gemini(system: str, prompt: str, images: list = None, temperature: float = 0.4) -> dict:
     """Gemini with pacing and patient 429/503 back-off (15 s, 45 s, 120 s) before giving up."""
     import asyncio
     import time
@@ -123,7 +128,7 @@ async def _paced_gemini(system: str, prompt: str, images: list = None) -> dict:
             await asyncio.sleep(gap)
         _LAST_CALL[0] = time.monotonic()
         try:
-            return await _gemini(system, prompt, images)
+            return await _gemini(system, prompt, images, temperature)
         except Exception as e:
             last = e
             if "429" in str(e) and any(k in str(e) for k in ("PerDay", "per day", "perDay")):
@@ -144,7 +149,8 @@ async def ask(prompt: str, images: list = None, schema: dict = None, system: str
     Hinglish scripts for 7-minute targets, look-alike casts): then CloudUnavailable, and the caller defers."""
     if MODE == "gemini" and await _count_call(story=local_session in STORY_SESSIONS and not images):
         try:
-            return await _paced_gemini(system or SYSTEM, prompt, images)
+            return await _paced_gemini(system or SYSTEM, prompt, images,
+                                       temperature=0.0 if local_session in JUDGE_SESSIONS else 0.4)
         except Exception as e:
             await _mark_exhausted(str(e))
             defer = require_cloud and (not local or not _local_creative_ok(images))
