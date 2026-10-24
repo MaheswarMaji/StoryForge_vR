@@ -76,12 +76,39 @@ async def production_locked() -> dict:
     return doc if doc.get("locked") else {}
 
 
+# owner 2026-10-25: "activate all background services, let them run parallelly as second priority to calibration".
+# production_lock.background = True: calibration (the allow-listed stories) keeps absolute priority; background work
+# (autopilot videos, asset library) renders only while NO calibration story is unfinished — still one render at a time.
+# Script writing (CPU / Gemini, no GPU) may run alongside.
+CALIBRATION_DONE = ["in_review", "needs_rework", "approved", "published", "failed", "script_failed"]
+BACKGROUND_PARALLEL = ["script", "script_segment"]
+
+
+async def calibration_pending(lock: dict = None) -> bool:
+    lock = lock if lock is not None else await production_locked()
+    allow = list((lock or {}).get("allow") or [])
+    return bool(allow) and await db.stories.count_documents({"_id": {"$in": allow}, "status": {"$nin": CALIBRATION_DONE}}) > 0
+
+
+async def background_allowed() -> bool:
+    """Background services may act: production unlocked, or locked in background mode (calibration first)."""
+    lock = await production_locked()
+    return not lock or bool(lock.get("background"))
+
+
 async def _claim_next(idx: int):
     query = {"status": "queued"}
     lock = await production_locked()
     if lock:
         # an owner-approved acceptance render may pass the lock (production_lock.allow = [story ids])
-        query["$or"] = [{"type": {"$nin": GENERATION_JOBS}}, {"ref_id": {"$in": list(lock.get("allow") or [])}}]
+        allowed = [{"type": {"$nin": GENERATION_JOBS}}, {"ref_id": {"$in": list(lock.get("allow") or [])}}]
+        if lock.get("background"):
+            if await calibration_pending(lock):
+                allowed.append({"type": {"$in": BACKGROUND_PARALLEL}})  # scripts only: no GPU while calibrating
+            else:
+                allowed = None  # calibration finished: background renders run (one at a time via the autopilot)
+        if allowed:
+            query["$or"] = allowed
     return await db.jobs.find_one_and_update(
         query,
         {"$set": {"status": "running", "started_at": now(), "worker": f"worker-{idx}"}},

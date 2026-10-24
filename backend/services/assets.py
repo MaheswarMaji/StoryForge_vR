@@ -306,9 +306,11 @@ async def cutout_harvested(limit: int = 6) -> int:
 async def tick() -> dict:
     got = await ingest()
     await cutout_harvested()
-    from job_queue import production_locked
-    if await paused() or await production_locked():
+    from job_queue import background_allowed, calibration_pending
+    if await paused() or not await background_allowed():
         return {"ingested": got, "submitted": None, "reason": "paused"}
+    if await calibration_pending():
+        return {"ingested": got, "submitted": None, "reason": "calibration render pending — calibration first"}
     if await db.asset_batches.count_documents({"status": "submitted"}):
         return {"ingested": got, "submitted": None, "reason": "batch pending"}
     # videos first: a StoryForge render has CPU phases (QC, director, editor) between its GPU jobs — never squeeze a

@@ -164,8 +164,8 @@ async def _create_story(cfg: dict, topic: dict, length: int = 0) -> str:
 async def tick() -> dict:
     from job_queue import enqueue
     cfg = await settings()
-    from job_queue import production_locked
-    if await production_locked():
+    from job_queue import background_allowed
+    if not await background_allowed():
         return {"reason": "production locked (pipeline calibration)"}
     if not cfg["enabled"]:
         return {"reason": "autopilot disabled"}
