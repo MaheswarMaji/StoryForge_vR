@@ -1,4 +1,5 @@
 import json
+import os
 
 from services.llm import (ask_json, ask_json_fast, ask_json_reasoning,
                           estimate_llm_cost, pick_creative_model)
@@ -397,7 +398,17 @@ Return ONLY valid JSON."""
         # long-form (3-4 min, ~21 scenes): the director's model writes faster and better Hindi than the local 14B on
         # CPU, whose output cap would cut a 21-scene script mid-way; local stays the fallback (director.ask)
         from services import director
-        data = await director.ask(prompt, system=SCRIPT_SYSTEM, local_session="script", require_cloud=True)
+        try:
+            # the cloud model writes it in one reply; locally a one-reply long script collapsed (story told in 11 of
+            # 32 scenes, then filler and a second climax — 2026-10-24), so the local path writes it in checked stages
+            data = await director.ask(prompt, system=SCRIPT_SYSTEM, local_session="script", require_cloud=True,
+                                      local=os.environ.get("SF_STAGED_SCRIPT", "1") == "0")
+        except director.CloudUnavailable:
+            if os.environ.get("SF_STAGED_SCRIPT", "1") == "0" or not director._local_creative_ok(None):
+                raise
+            from services import script_staged
+            data = await script_staged.write(story, channel, target_seconds, roster, narration_language(lang),
+                                             nudge=nudge_block)
     else:
         data = await ask_json(SCRIPT_SYSTEM, prompt, session="script")
     data = normalize_script(data, story)

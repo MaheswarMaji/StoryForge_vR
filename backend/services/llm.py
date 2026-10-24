@@ -275,6 +275,15 @@ _CAST_METADATA_SCHEMA = {
 }
 
 _SCHEMAS = {
+    # staged long-script writer (services/script_staged): outline count/order are checked in code
+    "script-outline": {"type": "object", "required": ["title_hindi", "title_english", "scenes"], "properties": {
+        "title_hindi": {"type": "string", "maxLength": 120}, "title_english": {"type": "string", "maxLength": 90},
+        "scenes": {"type": "array", "minItems": 3, "maxItems": 60, "items": {
+            "type": "object", "required": ["beat", "event", "cast"], "properties": {
+                "beat": {"type": "string", "enum": ["hook", "story", "action", "twist", "climax", "lesson"]},
+                "event": {"type": "string", "maxLength": 170},
+                "cast": {"type": "array", "maxItems": 4, "items": {"type": "string", "maxLength": 40}}}}}}},
+    "script-section": _SCRIPT_SCHEMA,
     "frame-text": {"type": "object", "required": ["visual", "crowd"],
                    "properties": {"visual": {"type": "string"}, "crowd": {"type": "boolean"}}},
     "script":          _SCRIPT_SCHEMA,
@@ -323,7 +332,7 @@ _GEN_BOUNDS = {
 }
 
 
-CREATIVE_SESSIONS = {"frame-text", "script", "plan-cast", "director", "native-script", "asset-needs", "editor", "improve", "rewrite", "story-flow", "virality-critic"}  # editor: its edits overwrite the Hindi narration — qwen2.5:14b mistranslated (शपथ for curse)
+CREATIVE_SESSIONS = {"frame-text", "script-outline", "script-section", "script", "plan-cast", "director", "native-script", "asset-needs", "editor", "improve", "rewrite", "story-flow", "virality-critic"}  # editor: its edits overwrite the Hindi narration — qwen2.5:14b mistranslated (शपथ for curse)
 # (layers, GB of weights per layer, MB of KV cache per layer per 1k context tokens)
 _MODEL_LAYERS = {"gemma3:12b": (49, 0.165, 1.4),  # measured 2026-10-24: 9.1 GB @4k ctx, 10.9 GB @32k
                  "qwen2.5:32b": (64, 0.31, 4), "qwen2.5:14b": (48, 0.19, 4), "qwen2.5:72b": (80, 0.59, 4),

@@ -111,7 +111,7 @@ async def _paced_gemini(system: str, prompt: str, images: list = None) -> dict:
 
 
 async def ask(prompt: str, images: list = None, schema: dict = None, system: str = None, local_session: str = "director",
-              require_cloud: bool = False) -> dict:
+              require_cloud: bool = False, local: bool = True) -> dict:
     """Director call: Gemini (paced, patient back-off) when enabled and under the daily cap; else the local models —
     unless require_cloud, for creative work where a local fallback produced unusable output (2026-10-22: 9-scene
     Hinglish scripts for 7-minute targets, look-alike casts): then CloudUnavailable, and the caller defers."""
@@ -119,12 +119,12 @@ async def ask(prompt: str, images: list = None, schema: dict = None, system: str
         try:
             return await _paced_gemini(system or SYSTEM, prompt, images)
         except Exception as e:
-            defer = require_cloud and not _local_creative_ok(images)
+            defer = require_cloud and (not local or not _local_creative_ok(images))
             print(f"[director] gemini unavailable ({type(e).__name__}: {str(e)[:120]})"
                   + (" — deferring" if defer else " — local model"), flush=True)
-            if require_cloud and not _local_creative_ok(images):
+            if defer:
                 raise CloudUnavailable(str(e)[:200])
-    elif require_cloud and not _local_creative_ok(images):
+    elif require_cloud and (not local or not _local_creative_ok(images)):
         raise CloudUnavailable("director model off or over its daily cap")
     if images:
         from services import vision_qc

@@ -462,10 +462,55 @@ async def locate_impugned(story: dict, frame: Path, counts: dict) -> dict:
     return {"character": match, "box": box, "kinds": kinds, "reason": out.get("reason", "")}
 
 
-EXTRA_SCHEMA = {"type": "object", "required": ["figures"], "properties": {"figures": {"type": "array", "items": {
+# bounded: on a crowd scene an open list ran past the token cap and the half-written JSON crashed the repair (2026-10-24)
+EXTRA_SCHEMA = {"type": "object", "required": ["figures"], "properties": {"figures": {"type": "array", "maxItems": 8, "items": {
     "type": "object", "required": ["who", "pose", "box"], "properties": {
-        "who": {"type": "string"}, "pose": {"type": "string"}, "box": {"type": "array", "items": {"type": "integer"}}}}}}}
+        "who": {"type": "string", "maxLength": 40}, "pose": {"type": "string", "maxLength": 20},
+        "box": {"type": "array", "minItems": 4, "maxItems": 4, "items": {"type": "integer"}}}}}}}
 POSES = ("kneel", "bow", "sit", "lie", "lying", "walk", "run", "fight", "meditat", "pray", "stand", "fly", "ride", "dance", "sleep")
+
+
+async def figure_boxes(story: dict, chunk: dict, frame: Path) -> list:
+    """Every person in the still: {who, pose, box [x1,y1,x2,y2] 0-1000} (the vision model describes, code decides)."""
+    from services import scene_direction
+    cast = scene_direction.cast_chars(story, chunk)
+    listing = "\n".join(f"- {c.get('name')}: {scene_direction.signature(c, 140)}" for c in cast) or "- (none)"
+    prompt = (f"Characters that may appear:\n{listing}\n\nList EVERY person in this picture, background ones included. For each "
+              "give: who — the matching name from the list, or 'unknown'; pose — one word (standing, kneeling, bowing, sitting, "
+              "lying, walking, fighting, meditating, flying, other); box — the whole body head to feet as [x1, y1, x2, y2] in "
+              "0-1000 normalized coordinates. A character drawn twice is listed twice. At most 8 people, the largest "
+              "first (a crowd in the background is not listed person by person).")
+    try:
+        out = await _ask([frame], "You locate and describe people in images precisely.", prompt, EXTRA_SCHEMA, max_tokens=700)
+    except ValueError as e:  # an unreadable reply means "no boxes", never a crashed repair
+        print(f"[vision_qc] figure boxes unreadable ({str(e)[:100]})", flush=True)
+        return []
+    return [f for f in out.get("figures") or [] if isinstance(f, dict) and len(f.get("box") or []) == 4
+            and 0 <= f["box"][0] < f["box"][2] <= 1000 and 0 <= f["box"][1] < f["box"][3] <= 1000]
+
+
+def cast_similarity(story: dict, chunk: dict, frame: Path, figs: list) -> dict:
+    """{cast id: [DINOv2 similarity of each figure crop to that character's portrait]}."""
+    import tempfile
+    from PIL import Image
+    from services import likeness, scene_direction, studio_repair
+    cast = scene_direction.cast_chars(story, chunk)
+    ports = {c.get("id"): studio_repair.portrait(story.get("_id", ""), c.get("id"), story) for c in cast}
+    ports = {k: v for k, v in ports.items() if v}
+    if not ports or not figs:
+        return {}
+    im = Image.open(frame).convert("RGB")
+    W, H = im.size
+    vecs = []
+    with tempfile.TemporaryDirectory() as td:
+        for n, f in enumerate(figs):
+            x1, y1, x2, y2 = [int(v) for v in f["box"]]
+            crop = im.crop((x1 * W // 1000, y1 * H // 1000, max(x1 * W // 1000 + 8, x2 * W // 1000),
+                            max(y1 * H // 1000 + 8, y2 * H // 1000)))
+            cp = Path(td) / f"f{n}.png"
+            crop.save(cp)
+            vecs.append(likeness.embed(cp))
+    return {cid: [round(float(v @ likeness.embed(pp)), 3) for v in vecs] for cid, pp in ports.items()}
 
 
 def _protect_cast(story: dict, chunk: dict, frame: Path, figs: list) -> set:
@@ -510,14 +555,7 @@ async def locate_extra(story: dict, chunk: dict, frame: Path) -> dict:
     from services import scene_direction
     cast = scene_direction.cast_chars(story, chunk)
     names = [str(c.get("name") or "") for c in cast]
-    listing = "\n".join(f"- {c.get('name')}: {scene_direction.signature(c, 140)}" for c in cast) or "- (none)"
-    prompt = (f"Characters that may appear:\n{listing}\n\nList EVERY person in this picture, background ones included. For each "
-              "give: who — the matching name from the list, or 'unknown'; pose — one word (standing, kneeling, bowing, sitting, "
-              "lying, walking, fighting, meditating, flying, other); box — the whole body head to feet as [x1, y1, x2, y2] in "
-              "0-1000 normalized coordinates. A character drawn twice is listed twice.")
-    out = await _ask([frame], "You locate and describe people in images precisely.", prompt, EXTRA_SCHEMA, max_tokens=400)
-    figs = [f for f in out.get("figures") or [] if isinstance(f, dict) and len(f.get("box") or []) == 4
-            and 0 <= f["box"][0] < f["box"][2] <= 1000 and 0 <= f["box"][1] < f["box"][3] <= 1000]
+    figs = await figure_boxes(story, chunk, frame)
     low = lambda x: str(x or "").strip().lower()
     known = {low(n) for n in names}
     # EVERY figure to remove in one edit (2026-10-23: one removal per round, two rounds, could never clear a procession

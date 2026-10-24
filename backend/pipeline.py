@@ -712,10 +712,11 @@ def _safe_prompt(ctx, chunk, c: dict) -> str:
     """Last rung: a medium close-up of the scene's main character alone — the composition the stills bench drew clean
     almost every time (2026-10-24). Less staging, but never an extra, duplicated or collaged figure."""
     from services import vision_qc
-    mood = re.sub(r"\s+", " ", str(chunk.get("image_prompt") or chunk.get("visual") or ""))[:220]
+    # only the emotion: the scene text brought its runners and crowds back into the safe shot (bench scene 8)
+    mood = re.sub(r"[^\w ,-]", "", str(chunk.get("emotion") or "intense"))[:40]
     return (f"{ctx['style']}\nMedium close-up of {c.get('name')} alone, from the chest up, one single figure in one "
             f"single image: {str(c.get('description', ''))[:300]} {vision_qc.identity_anchor(ctx['story'], c)}. "
-            f"Expression and light fitting this moment: {mood}. Nobody else in the picture, no second copy, no panels.")
+            f"Expression: {mood}. Plain softly lit background. Nobody else in the picture, no second copy, no panels.")
 
 
 async def _apply_repair(ctx, i, frame: Path, new_image: Path):

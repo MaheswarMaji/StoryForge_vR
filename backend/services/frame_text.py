@@ -73,7 +73,8 @@ MOTION = re.compile(r"\b(run|runs|running|ran|walk|walks|walking|stride|strides|
 LIMBS = re.compile(r"\b(feet|foot|legs|full[- ]body|head to toe|crowd|army|soldiers)\b")
 SEQUENCE = re.compile(r"\b(then|afterwards|after that|before \w+ing|until|slowly (lies|sits|rises|stands)|begins? to|starts? to)\b|"
                       r", and (then )?\w+s\b")
-PANELS = re.compile(r"\b(montage|time-?lapse|split[- ]screen|panels?|sequence of|series of|two suns|several moments)\b")
+PANELS = re.compile(r"\b(montage|time-?lapse|split[- ]screen|panels?|sequence of|series of|two suns|twin suns|double "
+                    r"(sun|sunset|sunrise)|suns rise|several moments)\b")
 
 
 def violations(fr: str, visual: str, n_cast: int) -> list:
