@@ -91,6 +91,8 @@ function PipelineTracker({ story, stageIdx, onStop }) {
   );
 }
 
+const VIRAL_MAX = { hook: 20, retention: 25, emotion: 15, payoff: 10, topic: 10, packaging: 10, engagement: 10 };
+
 function EditorLog({ script }) {
   const vs = script.viral_score || {};
   return (
@@ -111,15 +113,23 @@ function EditorLog({ script }) {
       </ul>
       {vs.total != null && (
         <div className="mt-4 flex flex-wrap gap-2">
-          {Object.entries(vs).filter(([k]) => !["total", "verdict", "notes"].includes(k)).map(([k, v]) => (
-            <div key={k} className="rounded-lg bg-black/30 px-3 py-1.5 text-center">
-              <div className="font-mono2 text-sm font-semibold text-amber-300">{v}</div>
+          {/* virality v2 keeps its parts under "components" (with caps / evidence beside them); the older editor
+              estimate had flat numbers — only numbers are ever rendered (objects crashed the page, 2026-10-25) */}
+          {Object.entries(vs.components || vs).filter(([k, v]) => !["total", "verdict", "notes"].includes(k) && typeof v === "number").map(([k, v]) => (
+            <div key={k} title={typeof vs.evidence?.[k] === "string" ? vs.evidence[k] : undefined} className="rounded-lg bg-black/30 px-3 py-1.5 text-center">
+              <div className="font-mono2 text-sm font-semibold text-amber-300">{v}{VIRAL_MAX[k] ? <span className="text-slate-500">/{VIRAL_MAX[k]}</span> : null}</div>
               <div className="text-[9px] uppercase tracking-wide text-slate-500">{k}</div>
             </div>
           ))}
+          {vs.caps && Object.keys(vs.caps).length > 0 && (
+            <div className="rounded-lg bg-rose-950/40 px-3 py-1.5 text-center ring-1 ring-rose-500/30">
+              <div className="font-mono2 text-xs font-semibold text-rose-300">{Object.entries(vs.caps).map(([k, c]) => `${k.replace(/_/g, " ")} ≤${c}`).join(", ")}</div>
+              <div className="text-[9px] uppercase tracking-wide text-rose-400">capped by</div>
+            </div>
+          )}
           <div className="rounded-lg bg-amber-500/15 px-3 py-1.5 text-center ring-1 ring-amber-500/40">
             <div className="font-mono2 text-sm font-bold text-amber-300">{vs.total}</div>
-            <div className="text-[9px] uppercase tracking-wide text-amber-500">total</div>
+            <div className="text-[9px] uppercase tracking-wide text-amber-500">total{vs.version ? " · target 85" : ""}</div>
           </div>
         </div>
       )}
