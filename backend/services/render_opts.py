@@ -49,7 +49,9 @@ def sanitize(patch: dict) -> dict:
 def resolve(story: dict, channel: dict = None) -> dict:
     """Effective settings: story.render over DEFAULTS, with voice/language falling back to the channel."""
     channel = channel or {}
-    opts = {**DEFAULTS, **sanitize(story.get("render") or {})}
+    # a channel default sits between the global defaults and the story's own choice (owner 2026-10-25:
+    # GD_Shrimad_Katha long videos 16:9 for YouTube; its teaser Shorts set 9:16 on the story)
+    opts = {**DEFAULTS, **sanitize(channel.get("render_defaults") or {}), **sanitize(story.get("render") or {})}
     opts["voice_spec"] = opts["voice"] or channel.get("voice", "")
     opts["lang"] = opts["language"] or channel.get("language", "hi") or "hi"
     return opts
