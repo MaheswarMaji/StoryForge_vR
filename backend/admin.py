@@ -305,3 +305,66 @@ async def remove_access(email: str, request: Request):
     n = (await db.user_sessions.delete_many({"email": email})).deleted_count
     print(f"[access] {admin.get('email')} removed {email} ({n} sessions revoked)", flush=True)
     return await _access_state()
+
+
+# ---------- shared video library (owner 2026-10-25): the admin's approved videos for other allowed accounts ----------
+class ShareBody(BaseModel):
+    email: str
+
+
+async def _user_by_email(email: str) -> dict:
+    from auth import normalize_email
+    u = await db.users.find_one({"email": normalize_email(email)}, {"_id": 0, "user_id": 1, "email": 1, "name": 1})
+    if not u:
+        raise HTTPException(404, "no StoryForge account with that email — the person must sign in once first")
+    return u
+
+
+async def _shared_state():
+    doc = await db.settings.find_one({"key": "shared_library"}) or {}
+    ids = doc.get("user_ids") or []
+    users = [u async for u in db.users.find({"user_id": {"$in": ids}}, {"_id": 0, "user_id": 1, "email": 1, "name": 1})]
+    return {"accounts": users}
+
+
+@admin_router.get("/shared-library")
+async def get_shared(request: Request):
+    await verify_admin(request)
+    return await _shared_state()
+
+
+@admin_router.post("/shared-library")
+async def grant_shared(body: ShareBody, request: Request):
+    admin = await verify_admin(request)
+    u = await _user_by_email(body.email)
+    await db.settings.update_one({"key": "shared_library"}, {"$addToSet": {"user_ids": u["user_id"]},
+                                                            "$set": {"updated_at": datetime.now(timezone.utc),
+                                                                     "updated_by": admin.get("email")}}, upsert=True)
+    print(f"[shared] {admin.get('email')} shared the video library with {u['email']}", flush=True)
+    return await _shared_state()
+
+
+@admin_router.delete("/shared-library/{email}")
+async def revoke_shared(email: str, request: Request):
+    await verify_admin(request)
+    u = await _user_by_email(email)
+    await db.settings.update_one({"key": "shared_library"}, {"$pull": {"user_ids": u["user_id"]}})
+    return await _shared_state()
+
+
+class UserYouTubeAppBody(BaseModel):
+    client_id: str
+    client_secret: str = None
+
+
+@admin_router.put("/users/{email}/youtube-app")
+async def set_user_youtube_app(email: str, body: UserYouTubeAppBody, request: Request):
+    """Admin sets an account's own Google OAuth client (its own Google Cloud project) for linking its channel."""
+    from services import social_accounts
+    await verify_admin(request)
+    u = await _user_by_email(email)
+    cid = body.client_id.strip()
+    if not cid.endswith(".apps.googleusercontent.com"):
+        raise HTTPException(400, "a Google OAuth client ID ends with .apps.googleusercontent.com")
+    await social_accounts.set_youtube_app(u["user_id"], cid, body.client_secret)
+    return {"email": u["email"], **social_accounts.public(await social_accounts.load(u["user_id"]))}

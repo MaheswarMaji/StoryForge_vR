@@ -25,9 +25,30 @@ async def load(user_id: str) -> dict:
 
 
 def creds_from(doc: dict) -> dict:
-    yt, ig = doc.get("youtube") or {}, doc.get("instagram") or {}
+    yt, ig, app = doc.get("youtube") or {}, doc.get("instagram") or {}, doc.get("youtube_app") or {}
     return {"yt_refresh": yt.get("refresh_token", ""),
-            "ig_token": ig.get("access_token", ""), "ig_user": ig.get("user_id", "")}
+            "ig_token": ig.get("access_token", ""), "ig_user": ig.get("user_id", ""),
+            "yt_client_id": app.get("client_id", ""), "yt_client_secret": app.get("client_secret", "")}
+
+
+def app_of(doc: dict) -> dict:
+    """The account's own Google OAuth client (or {} → the app-wide one), in services.social.yt_app form."""
+    app = (doc or {}).get("youtube_app") or {}
+    return {"yt_client_id": app.get("client_id", ""), "yt_client_secret": app.get("client_secret", "")}
+
+
+async def set_youtube_app(user_id: str, client_id: str, client_secret: str = None):
+    """Store an account's own Google OAuth client. Changing the client invalidates the old channel link (a refresh
+    token only works with the client that issued it), so the link is cleared and must be made again."""
+    doc = await load(user_id)
+    old = (doc.get("youtube_app") or {})
+    app = {"client_id": client_id.strip(), "client_secret": (client_secret if client_secret is not None
+                                                            else old.get("client_secret", "")).strip(),
+           "updated_at": _now()}
+    upd = {"$set": {"youtube_app": app, "updated_at": _now()}}
+    if old.get("client_id") != app["client_id"]:
+        upd["$unset"] = {"youtube": ""}
+    await db.social_accounts.update_one({"_id": user_id}, upd, upsert=True)
 
 
 async def bind_owner(user_id: str):
@@ -38,7 +59,10 @@ async def bind_owner(user_id: str):
 def public(doc: dict) -> dict:
     """Connection status without any secret values."""
     yt, ig = doc.get("youtube") or {}, doc.get("instagram") or {}
+    app = doc.get("youtube_app") or {}
     return {
+        "youtube_app": {"own_client": bool(app.get("client_id")), "client_id": app.get("client_id", ""),
+                        "has_secret": bool(app.get("client_secret"))},
         "youtube": {"connected": bool(yt.get("refresh_token")), "channel_id": yt.get("channel_id", ""),
                     "title": yt.get("title", ""), "connected_at": yt.get("connected_at")},
         "instagram": {"connected": bool(ig.get("access_token") and ig.get("user_id")),

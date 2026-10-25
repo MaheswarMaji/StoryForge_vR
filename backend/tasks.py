@@ -997,7 +997,7 @@ async def run_publish_job(job, setp):
     await setp(30, f"Uploading to {platform}")
     if platform == "youtube":
         if not social.cred_status()["youtube"]:
-            raise RuntimeError("The story owner's YouTube channel is not connected — "
+            raise RuntimeError("The publishing account's YouTube channel is not connected — "
                                "connect it in Settings → Integrations")
         thumb = MEDIA_ROOT / "thumbs" / f"{story_id}.jpg"
         result = await _aio.to_thread(
@@ -1019,10 +1019,15 @@ async def run_publish_job(job, setp):
     else:
         raise RuntimeError(f"unknown platform {platform}")
 
-    await db.stories.update_one({"_id": story_id}, {"$set": {
-        f"publish.{platform}": {**result, "published_at": utcnow().isoformat()},
-        "status": "published", "stage": f"Published to {platform}",
-        "updated_at": utcnow()}})
+    publisher = (job.get("payload") or {}).get("publisher_id")
+    if publisher:  # a shared video on another account's channel: recorded per publisher, the owner's status untouched
+        await db.stories.update_one({"_id": story_id}, {"$set": {
+            f"publish_by.{publisher}.{platform}": {**result, "published_at": utcnow().isoformat()}}})
+    else:
+        await db.stories.update_one({"_id": story_id}, {"$set": {
+            f"publish.{platform}": {**result, "published_at": utcnow().isoformat()},
+            "status": "published", "stage": f"Published to {platform}",
+            "updated_at": utcnow()}})
     await setp(95, f"Published to {platform}")
 
 

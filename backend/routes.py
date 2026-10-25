@@ -1020,7 +1020,13 @@ async def social_credentials(request: Request):
     """The signed-in account's own YouTube / Instagram link status (no secrets)."""
     from services import social, social_accounts
     uid = await optional_user_id(request)
-    return {**social.cred_status(), "accounts": social_accounts.public(await social_accounts.load(uid))}
+    doc = await social_accounts.load(uid)
+    tok = social.bind(social_accounts.creds_from(doc))   # the account's own Google client counts as "set up"
+    try:
+        st = social.cred_status()
+    finally:
+        social.unbind(tok)
+    return {**st, "accounts": social_accounts.public(doc)}
 
 
 @router.delete("/social/youtube")
@@ -1227,13 +1233,97 @@ async def yt_auth_url(request: Request):
     """Google consent URL for the signed-in account to link ITS OWN YouTube channel."""
     from services import social, social_accounts
     uid = await _require_uid(request)
-    if not social.cred_status()["youtube_oauth_setup"]:
-        raise HTTPException(400, "YOUTUBE_CLIENT_ID / YOUTUBE_CLIENT_SECRET missing in backend/.env")
+    app = social_accounts.app_of(await social_accounts.load(uid))   # the account's own Google client, if any
+    if app["yt_client_id"] and not app["yt_client_secret"]:
+        raise HTTPException(400, "This account's own Google OAuth client has no client secret yet — add it in "
+                                 "Settings → Integrations (Google Cloud Console → Credentials → the client → Client secret)")
+    if not all(social.yt_app(app)):
+        raise HTTPException(400, "No Google OAuth client: set this account's own client (Settings → Integrations) "
+                                 "or YOUTUBE_CLIENT_ID / YOUTUBE_CLIENT_SECRET in backend/.env")
     base = (os.environ.get("PUBLIC_BASE_URL") or os.environ.get("REACT_APP_BACKEND_URL") or "").rstrip("/")
     state = await social_accounts.new_oauth_state(uid)
-    return {"auth_url": social.youtube_auth_url(f"{base}/api/oauth/callback", state),
+    return {"auth_url": social.youtube_auth_url(f"{base}/api/oauth/callback", state, app),
             "redirect_uri": f"{base}/api/oauth/callback",
             "note": "Add this redirect URI in Google Cloud Console > Credentials > your OAuth client, then open auth_url, approve, and the refresh token is saved automatically"}
+
+
+class YouTubeAppBody(BaseModel):
+    client_id: str
+    client_secret: Optional[str] = None
+
+
+@router.put("/social/youtube-app")
+async def set_own_youtube_app(body: YouTubeAppBody, request: Request):
+    """The signed-in account links its channel through ITS OWN Google OAuth client (its Google Cloud project)."""
+    from services import social_accounts
+    uid = await _require_uid(request)
+    cid = body.client_id.strip()
+    if not cid.endswith(".apps.googleusercontent.com"):
+        raise HTTPException(400, "a Google OAuth client ID ends with .apps.googleusercontent.com")
+    await social_accounts.set_youtube_app(uid, cid, body.client_secret)
+    return social_accounts.public(await social_accounts.load(uid))
+
+
+@router.delete("/social/youtube-app")
+async def clear_own_youtube_app(request: Request):
+    from services import social_accounts
+    uid = await _require_uid(request)
+    await db.social_accounts.update_one({"_id": uid}, {"$unset": {"youtube_app": "", "youtube": ""}})
+    return social_accounts.public(await social_accounts.load(uid))
+
+
+# ---------- shared library: the admin's approved videos, published by other accounts to THEIR channels ----------
+SHARED_KEY = "shared_library"
+
+
+async def _shared_grant(uid: str) -> bool:
+    doc = await db.settings.find_one({"key": SHARED_KEY}) or {}
+    return uid in (doc.get("user_ids") or [])
+
+
+async def _admin_owner_ids() -> list:
+    from auth import admin_emails
+    return [u["user_id"] async for u in db.users.find({"$or": [{"role": "admin"}, {"email": {"$in": list(admin_emails())}}]},
+                                                      {"user_id": 1}) if u.get("user_id")]
+
+
+@router.get("/shared/videos")
+async def shared_videos(request: Request):
+    """Approved videos made in the admin account, for accounts the admin has granted access (owner 2026-10-25)."""
+    uid = await _require_uid(request)
+    if not await _shared_grant(uid):
+        return {"granted": False, "videos": []}
+    out = []
+    async for s in db.stories.find({"owner_id": {"$in": await _admin_owner_ids()}, "status": {"$in": ["approved", "published"]},
+                                    "media.final": {"$exists": True}},
+                                   {"title_english": 1, "title_hindi": 1, "metadata": 1, "media.final": 1, "media.thumbnail": 1,
+                                    "media.duration_sec": 1, "media.aspect": 1, "publish_by": 1, "updated_at": 1}
+                                   ).sort("updated_at", -1).limit(200):
+        out.append({"id": s["_id"], "title": (s.get("metadata") or {}).get("title") or s.get("title_english") or s.get("title_hindi"),
+                    "final": (s.get("media") or {}).get("final"), "thumbnail": (s.get("media") or {}).get("thumbnail"),
+                    "duration_sec": (s.get("media") or {}).get("duration_sec"), "aspect": (s.get("media") or {}).get("aspect"),
+                    "published": ((s.get("publish_by") or {}).get(uid) or {})})
+    return {"granted": True, "videos": out}
+
+
+@router.post("/shared/videos/{story_id}/publish")
+async def publish_shared(story_id: str, body: PublishBody, request: Request):
+    """Publish a shared admin video to the CALLER's own linked channel (never the admin's)."""
+    from services import social_accounts
+    uid = await _require_uid(request)
+    if not await _shared_grant(uid):
+        raise HTTPException(403, "the admin has not shared the video library with this account")
+    s = await db.stories.find_one({"_id": story_id, "owner_id": {"$in": await _admin_owner_ids()},
+                                   "status": {"$in": ["approved", "published"]}}, {"_id": 1})
+    if not s:
+        raise HTTPException(404, "video not found or not approved")
+    if body.platform not in ("youtube", "instagram"):
+        raise HTTPException(400, "platform must be youtube|instagram")
+    if not social_accounts.public(await social_accounts.load(uid))[body.platform]["connected"]:
+        raise HTTPException(400, f"Connect your {platform_label(body.platform)} account in Settings → Integrations first")
+    job_id = await enqueue("publish", story_id, f"Publish (shared) to {platform_label(body.platform)}",
+                           payload={"platform": body.platform, "publisher_id": uid})
+    return {"job_id": job_id}
 
 
 @router.get("/oauth/callback")
@@ -1249,8 +1339,9 @@ async def oauth_callback(code: str = None, error: str = None, state: str = ""):
                             "start again from Settings → Integrations.</h3>", status_code=400)
     base = (os.environ.get("PUBLIC_BASE_URL") or os.environ.get("REACT_APP_BACKEND_URL") or "").rstrip("/")
     try:
-        refresh = await asyncio.to_thread(social.youtube_exchange_code, code, f"{base}/api/oauth/callback")
-        tok = social.bind({"yt_refresh": refresh})
+        app = social_accounts.app_of(await social_accounts.load(uid))
+        refresh = await asyncio.to_thread(social.youtube_exchange_code, code, f"{base}/api/oauth/callback", app)
+        tok = social.bind({"yt_refresh": refresh, **app})
         try:
             channel = await asyncio.to_thread(social.yt_channel_info)
         finally:

@@ -9,6 +9,7 @@ import {
 import { toast } from "sonner";
 import AdminWallet from "@/components/AdminWallet";
 import AdminAccess from "@/components/AdminAccess";
+import AdminShared from "@/components/AdminShared";
 import MusicLibrary from "@/components/MusicLibrary";
 import SoundLibrary from "@/components/SoundLibrary";
 import SystemHealth from "@/components/SystemHealth";
@@ -311,6 +312,7 @@ export default function AdminPage() {
       <SystemHealth />
 
       <AdminAccess />
+      <AdminShared />
 
       <AdminWallet />
 

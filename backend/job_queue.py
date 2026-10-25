@@ -156,7 +156,8 @@ async def _execute_job(job, idx):
     keys_token = _keys.set_active(owner_vals)
     # Publishing / replies act on the story owner's own channel & account.
     from services import social as _social, social_accounts as _social_accounts
-    social_token = await _social_accounts.bind_owner(owner_id)
+    # a shared video is published to the PUBLISHER's own channel, never the admin owner's (owner 2026-10-25)
+    social_token = await _social_accounts.bind_owner((job.get("payload") or {}).get("publisher_id") or owner_id)
 
     try:
         HEARTBEAT["active"] += 1

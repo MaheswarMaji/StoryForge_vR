@@ -14,7 +14,17 @@ import httpx
 
 IG_GRAPH_HOSTS = ("https://graph.instagram.com", "https://graph.facebook.com/v21.0")
 
-_EMPTY = {"yt_refresh": "", "ig_token": "", "ig_user": ""}
+_EMPTY = {"yt_refresh": "", "ig_token": "", "ig_user": "", "yt_client_id": "", "yt_client_secret": ""}
+
+
+def yt_app(override: dict = None) -> tuple:
+    """(client_id, client_secret) of the Google OAuth app: an account's own OAuth client when it has one (owner
+    2026-10-25: gokuldham1811's channel is linked through its own Google Cloud client), else the app-wide
+    YOUTUBE_CLIENT_ID / SECRET. A refresh token only works with the client that issued it."""
+    c = override if override is not None else _active.get()
+    if (c.get("yt_client_id") or "").strip() and (c.get("yt_client_secret") or "").strip():
+        return c["yt_client_id"].strip(), c["yt_client_secret"].strip()
+    return os.environ.get("YOUTUBE_CLIENT_ID", "").strip(), os.environ.get("YOUTUBE_CLIENT_SECRET", "").strip()
 _active: ContextVar = ContextVar("social_creds", default=_EMPTY)
 
 
@@ -44,7 +54,7 @@ def _ig() -> tuple:
 
 def cred_status():
     c = _active.get()
-    oauth_setup = all(os.environ.get(k, "").strip() for k in ("YOUTUBE_CLIENT_ID", "YOUTUBE_CLIENT_SECRET"))
+    oauth_setup = all(yt_app())
     return {
         "youtube": oauth_setup and bool(c["yt_refresh"]),
         "youtube_oauth_setup": oauth_setup,
@@ -65,9 +75,9 @@ def ig_validate(token: str, user_id: str) -> str:
     raise RuntimeError(f"token rejected by Instagram Graph API ({last})")
 
 
-def youtube_auth_url(redirect_uri: str, state: str = "") -> str:
+def youtube_auth_url(redirect_uri: str, state: str = "", app: dict = None) -> str:
     from urllib.parse import quote
-    cid = os.environ["YOUTUBE_CLIENT_ID"].strip()
+    cid = yt_app(app)[0]
     return ("https://accounts.google.com/o/oauth2/v2/auth"
             f"?client_id={cid}&redirect_uri={quote(redirect_uri)}&response_type=code"
             f"&state={quote(state)}"
@@ -76,12 +86,13 @@ def youtube_auth_url(redirect_uri: str, state: str = "") -> str:
             "&access_type=offline&prompt=consent&include_granted_scopes=true")
 
 
-def youtube_exchange_code(code: str, redirect_uri: str) -> str:
+def youtube_exchange_code(code: str, redirect_uri: str, app: dict = None) -> str:
     """Exchange an OAuth code for the authorising account's refresh token (returned, not stored)."""
+    cid, secret = yt_app(app)
     with httpx.Client(timeout=60) as client:
         r = client.post("https://oauth2.googleapis.com/token", data={
-            "code": code, "client_id": os.environ["YOUTUBE_CLIENT_ID"].strip(),
-            "client_secret": os.environ["YOUTUBE_CLIENT_SECRET"].strip(),
+            "code": code, "client_id": cid,
+            "client_secret": secret,
             "redirect_uri": redirect_uri, "grant_type": "authorization_code"})
         r.raise_for_status()
         tok = r.json()
@@ -97,8 +108,8 @@ def _yt_client(scopes=None):
     creds = Credentials(
         token=None,
         refresh_token=_yt_refresh(),
-        client_id=os.environ["YOUTUBE_CLIENT_ID"].strip(),
-        client_secret=os.environ["YOUTUBE_CLIENT_SECRET"].strip(),
+        client_id=yt_app()[0],
+        client_secret=yt_app()[1],
         token_uri="https://oauth2.googleapis.com/token",
         scopes=scopes or ["https://www.googleapis.com/auth/youtube.force-ssl"],
     )
@@ -299,8 +310,8 @@ def yt_analytics_28d(days: int = 28) -> dict:
 
     creds = Credentials(
         token=None, refresh_token=_yt_refresh(),
-        client_id=os.environ["YOUTUBE_CLIENT_ID"].strip(),
-        client_secret=os.environ["YOUTUBE_CLIENT_SECRET"].strip(),
+        client_id=yt_app()[0],
+        client_secret=yt_app()[1],
         token_uri="https://oauth2.googleapis.com/token", scopes=[YT_ANALYTICS_SCOPE])
     yt = build("youtubeAnalytics", "v2", credentials=creds)
     end = datetime.now(_tz.utc).date()

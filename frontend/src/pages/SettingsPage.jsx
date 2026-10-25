@@ -185,6 +185,51 @@ function InstagramCard({ ig, refreshIg }) {
   );
 }
 
+// An account may link its channel through its OWN Google OAuth client (its own Google Cloud project) instead of the
+// server's shared one. The redirect URI to register on that client is shown here.
+function OwnGoogleClient({ creds, refreshCreds }) {
+  const app = creds?.accounts?.youtube_app || {};
+  const [open, setOpen] = useState(false);
+  const [cid, setCid] = useState("");
+  const [secret, setSecret] = useState("");
+  const [busy, setBusy] = useState(false);
+  useEffect(() => { if (app.client_id) setCid(app.client_id); }, [app.client_id]);
+  const redirect = `${window.location.origin}/api/oauth/callback`;
+  const save = async () => {
+    setBusy(true);
+    try {
+      await api.put("/social/youtube-app", { client_id: cid.trim(), client_secret: secret.trim() || null });
+      toast.success("Google OAuth client saved — now connect your channel");
+      setSecret(""); await refreshCreds();
+    } catch (e) { toast.error(e?.response?.data?.detail || "Save failed"); } finally { setBusy(false); }
+  };
+  const remove = async () => {
+    if (!window.confirm("Use the server's shared Google client again? Your channel link will be removed.")) return;
+    setBusy(true);
+    try { await api.delete("/social/youtube-app"); setCid(""); await refreshCreds(); } finally { setBusy(false); }
+  };
+  return (
+    <div data-testid="own-google-client" className="mt-4 rounded-xl border border-slate-700/60 bg-black/20 p-3 text-xs text-slate-400">
+      <button type="button" onClick={() => setOpen(!open)} className="flex w-full items-center justify-between text-left text-slate-300">
+        <span>Own Google OAuth client {app.own_client ? <span className="text-emerald-300">· in use{app.has_secret ? "" : " (secret missing)"}</span> : <span className="text-slate-500">· optional</span>}</span>
+        <span className="text-slate-500">{open ? "hide" : "show"}</span>
+      </button>
+      {open && (
+        <div className="mt-3 space-y-2">
+          <p>Use your own Google Cloud OAuth client instead of the server's. In Google Cloud Console → Credentials → your OAuth client, add this <span className="text-slate-200">Authorised redirect URI</span>:</p>
+          <code className="block select-all rounded bg-black/40 px-2 py-1 text-amber-200">{redirect}</code>
+          <Input data-testid="own-client-id" placeholder="Client ID (…apps.googleusercontent.com)" value={cid} onChange={(e) => setCid(e.target.value)} className="bg-black/40" />
+          <Input data-testid="own-client-secret" type="password" placeholder={app.has_secret ? "Client secret (saved — enter to replace)" : "Client secret"} value={secret} onChange={(e) => setSecret(e.target.value)} className="bg-black/40" />
+          <div className="flex gap-2">
+            <Button size="sm" disabled={busy || !cid.trim()} onClick={save} className="bg-amber-500 text-black hover:bg-amber-400">Save client</Button>
+            {app.own_client && <Button size="sm" variant="outline" disabled={busy} onClick={remove} className="border-slate-600 text-slate-300">Use server client</Button>}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function YouTubeCard({ creds, refreshCreds }) {
   const yt = creds?.accounts?.youtube || {};
   const [busy, setBusy] = useState(false);
@@ -224,10 +269,11 @@ function YouTubeCard({ creds, refreshCreds }) {
               <Youtube className="mr-1.5 h-4 w-4" /> Connect my YouTube channel
             </Button>
           ) : (
-            <p className="text-amber-300">YouTube connect isn't set up on this server yet (the admin must add YOUTUBE_CLIENT_ID / SECRET).</p>
+            <p className="text-amber-300">YouTube connect isn't set up yet — add your own Google OAuth client below, or ask the admin to set the server's.</p>
           )}
         </div>
       )}
+      <OwnGoogleClient creds={creds} refreshCreds={refreshCreds} />
     </div>
   );
 }
