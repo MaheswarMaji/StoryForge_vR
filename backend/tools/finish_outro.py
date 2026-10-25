@@ -1,6 +1,6 @@
 """Re-make the ending of a finished video with the current channel name, the channel tagline (spoken + card) and a
 fresh end card — for videos rendered before the tagline existed or before a channel rename (owner 2026-10-25:
-"end each video with a tag line"; channel renamed to GD_Shimad_Katha). The original is kept as <id>_before_outro.mp4.
+"end each video with a tag line"; channel renamed to GD_Shrimad_Katha). The original is kept as <id>_before_outro.mp4.
 
   tools/finish_outro.py <story_id> [<story_id> ...]
 """
