@@ -124,7 +124,16 @@ def analyse(story: dict) -> dict:
         if vsd.get("critic_ok") is False:  # the critic's reply was not usable: report, do not block on a non-score
             checks.append(_check("viral_score", True, f"{vs}/100 (critic unavailable — measured parts only)", blocking=False))
         else:
-            checks.append(_check("viral_score", vs >= vmin, f"{vs}/100 (virality {vsd.get('version', 'editor estimate')}, needs {vmin})"))
+            # owner 2026-10-25: "try to reach 85 but do not set 85 as a rigid limit" — 85 is the target the tuning rounds
+            # aim for; only a clearly weak script (below VIRAL_FLOOR, where the score's own defect caps sit) blocks
+            floor = int(os.environ.get("VIRAL_FLOOR", "60"))
+            if vs >= vmin:
+                checks.append(_check("viral_score", True, f"{vs}/100 (virality {vsd.get('version', '')}, target {vmin} reached)"))
+            elif vs >= floor:
+                checks.append(_check("viral_score", False, f"{vs}/100 — below the {vmin} target, above the {floor} floor",
+                                     blocking=False))
+            else:
+                checks.append(_check("viral_score", False, f"{vs}/100 — below the {floor} floor (target {vmin})"))
     ed = (story.get("script") or {}).get("editor") or {}
     if "factual_ok" in ed:
         checks.append(_check("fact_check", ed.get("factual_ok") is not False,

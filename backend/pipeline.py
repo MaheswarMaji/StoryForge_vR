@@ -1647,6 +1647,15 @@ async def quality_gate(story_id: str, content_block: bool = False, allow_repair:
     from job_queue import enqueue
     from services import video_qc
     story = await _load_story(story_id)
+    if not (story.get("script") or {}).get("viral_score") and (story.get("script") or {}).get("chunks"):
+        # every video gets a virality v2 score — the owner's Muchukunda package finished without one (2026-10-25)
+        try:
+            from services import virality
+            v = await virality.score(story, (story.get("script") or {}).get("flow"))
+            await db.stories.update_one({"_id": story_id}, {"$set": {"script.viral_score": v}})
+            story = await _load_story(story_id)
+        except Exception as e:
+            print(f"[pipeline] virality score unavailable for {story_id}: {str(e)[:160]}", flush=True)
     try:
         rep = await video_qc.run(story)
     except Exception as e:
