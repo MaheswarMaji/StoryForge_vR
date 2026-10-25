@@ -69,7 +69,9 @@ async def pick(story_id: str, mood: str, choice: str = "auto"):
             return p, None
         choice = "auto"
     if choice == "auto":
-        tracks = [t for t in list_tracks(mood) if t["license"]]
+        from services import licensing
+        tracks = [t for t in list_tracks(mood) if t["license"]
+                  and (not licensing.free_only() or licensing.needs_no_credit(t["license"]))]
         if tracks:  # stable per story, varied across stories
             t = tracks[int(hashlib.sha1(story_id.encode()).hexdigest(), 16) % len(tracks)]
             p = _resolve_lib(t["id"])

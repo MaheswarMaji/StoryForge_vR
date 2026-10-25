@@ -1156,6 +1156,27 @@ async def _assemble_video(ctx, setp):
     return main, mixed, final
 
 
+def compact_credits(music: str, sfx: list, stock_credit: str = "") -> str:
+    """One licence-compliant credit line from the CC BY music / sound / stock attributions ('' when none needed)."""
+    parts = []
+    m = re.search(r'"([^"]+)" by ([^(,]+?)\s*(\(([^)]+)\))?,', music or "")
+    if m:
+        parts.append(f'music "{m.group(1)}" by {m.group(2).strip()}' + (f" ({m.group(4)})" if m.group(4) else ""))
+    elif music:
+        parts.append(music.rstrip("."))
+    authors = []
+    for s_ in sfx or []:
+        a = re.search(r" by (.+?), CC BY", s_)
+        if a and a.group(1).strip() not in authors:
+            authors.append(a.group(1).strip())
+    if authors:
+        parts.append("sound effects by " + ", ".join(authors[:-1]) + (" & " if len(authors) > 1 else "") + authors[-1]
+                     + " via Wikimedia Commons")
+    if stock_credit:
+        parts.append(stock_credit.rstrip("."))
+    return ("Credits (CC BY): " + "; ".join(parts) + ".") if parts else ""
+
+
 DEFAULT_TAGLINE = "भगवत्प्राप्ति की ओर बढ़ते रहिए, भगवान की दिव्य कथाओं, गुणगान और कीर्तन से जुड़े रहिए। राधे राधे! 🙏🌸"
 
 
@@ -1286,6 +1307,8 @@ async def produce_video(story_id: str, setp, job_id=""):
     disk_guard()
     story = await _load_story(story_id)
     channel = await _load_channel(story)
+    from services import licensing
+    licensing.set_for(channel)  # attribution-free channel: no credited music / sounds
     mode = story.get("mode") or (channel.get("mode") or "slide")
     if mode == "stitch":
         return await produce_stitch(story_id, setp, job_id)
@@ -1450,18 +1473,17 @@ async def produce_video(story_id: str, setp, job_id=""):
     await setp(86, "Thumbnail")
     await set_story(stage="Thumbnail")
     await _thumbnail(story, channel, ctx, meta if isinstance(meta, dict) else {}, char_path)
-    credits = []
+    stock_credit = ""
     if mode == "stock":
         from services import stock
-        credits.append(stock.attribution(ctx["stock_picks"]))
-    credits.append(((story.get("media") or {}).get("music") or {}).get("attribution", ""))
+        stock_credit = stock.attribution(ctx["stock_picks"])
+    music_credit = ((story.get("media") or {}).get("music") or {}).get("attribution", "")
     sfx_credits = ((await db.stories.find_one({"_id": story["_id"]}, {"media.sfx": 1}) or {}).get("media") or {}).get("sfx") or {}
-    if sfx_credits.get("credits"):
-        credits.append("Sound effects: " + "; ".join(sfx_credits["credits"]))
-    if isinstance(meta, dict):
-        for credit in filter(None, credits):  # licence-required credit lines (CC-BY music, stock authors)
-            if credit not in (meta.get("description") or ""):
-                meta["description"] = ((meta.get("description") or "") + "\n\n" + credit).strip()
+    line = compact_credits(music_credit, sfx_credits.get("credits") or [], stock_credit)
+    if isinstance(meta, dict) and line and line not in (meta.get("description") or ""):
+        # licence-required credits as ONE line (owner 2026-10-25: the long per-sound block cluttered the description);
+        # an attribution-free channel uses no credited material, so this stays empty
+        meta["description"] = ((meta.get("description") or "") + "\n\n" + line).strip()
 
     audio_urls.sort(key=lambda t: t[0])
     frame_urls.sort(key=lambda t: t[0])
@@ -1544,6 +1566,8 @@ async def regenerate_segment(story_id: str, index: int, setp, kind: str = "all",
     from services.generation import generation_context
     story = await _load_story(story_id)
     channel = await _load_channel(story)
+    from services import licensing
+    licensing.set_for(channel)  # attribution-free channel: no credited music / sounds
     chunks = (story.get("script") or {}).get("chunks") or []
     if index < 0 or index >= len(chunks):
         raise RuntimeError("invalid segment index")
@@ -2280,6 +2304,8 @@ async def produce_stitch(story_id: str, setp, job_id=""):
     disk_guard()
     story = await _load_story(story_id)
     channel = await _load_channel(story)
+    from services import licensing
+    licensing.set_for(channel)  # attribution-free channel: no credited music / sounds
     script = story.get("script") or {}
     chunks = script.get("chunks") or []
     if not chunks:

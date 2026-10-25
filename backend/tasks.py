@@ -986,10 +986,9 @@ async def run_publish_job(job, setp):
 
     meta = story.get("metadata", {})
     title = meta.get("title") or story.get("title_english") or story.get("title_hindi", "Story")
+    # AI disclosure is YouTube's "altered or synthetic content" upload flag (services/social.yt_upload), not
+    # description text (owner 2026-10-25)
     desc = meta.get("description", "")
-    desc = desc + ("\n\nThis video uses stock footage and an AI-generated voice-over."
-                   if story.get("mode") == "stock" else
-                   "\n\nThis video contains AI-generated visuals and voice-over.")
     tags = meta.get("hashtags", [])
     channel = await db.channels.find_one({"_id": story["channel_id"]})
     base = os.environ.get("PUBLIC_BASE_URL") or ""

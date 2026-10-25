@@ -182,8 +182,18 @@ def _load(path: Path) -> np.ndarray:
 
 
 def library_files(tag: str) -> list:
+    import json
+    from services import licensing
     d = LIBRARY / tag
-    return sorted(p for p in d.glob("*") if p.suffix.lower() in (".wav", ".mp3", ".ogg", ".flac", ".m4a")) if d.exists() else []
+    files = sorted(p for p in d.glob("*") if p.suffix.lower() in (".wav", ".mp3", ".ogg", ".flac", ".m4a")) if d.exists() else []
+    if licensing.free_only():  # attribution-free channel: public-domain / CC0 sounds only
+        def _lic(p):
+            try:
+                return json.loads((d / f"{p.name}.json").read_text()).get("license", "")
+            except (OSError, ValueError):
+                return ""
+        files = [p for p in files if licensing.needs_no_credit(_lic(p))]
+    return files
 
 
 def sound(tag: str, seed: int) -> tuple:

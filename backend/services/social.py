@@ -124,7 +124,9 @@ def yt_upload(video_path: Path, title: str, description: str, tags, is_kids: boo
     body = {
         "snippet": {"title": title[:100], "description": description[:4900],
                     "tags": [t for t in tags if t][:25], "categoryId": "24"},
-        "status": {"privacyStatus": privacy, "selfDeclaredMadeForKids": bool(is_kids)},
+        # YouTube's own "altered or synthetic content" disclosure (owner 2026-10-25: no disclosure text in the
+        # description) — the flag YouTube enforces for realistic AI-generated video
+        "status": {"privacyStatus": privacy, "selfDeclaredMadeForKids": bool(is_kids), "containsSyntheticMedia": True},
     }
     media = MediaFileUpload(str(video_path), chunksize=8 * 1024 * 1024, resumable=True, mimetype="video/mp4")
     req = yt.videos().insert(part="snippet,status", body=body, media_body=media)
