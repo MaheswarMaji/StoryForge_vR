@@ -1148,8 +1148,8 @@ async def _assemble_video(ctx, setp):
 
     end_clip = await _end_card(channel, aid)
     final = MEDIA_ROOT / "final" / f"{aid}.mp4"
-    tag = await _tagline_clip(story, channel, ctx["opts"], aid)
-    await media.concat_clips([mixed] + ([tag] if tag else []) + [end_clip], final)
+    ending = await _ending_clips(story, channel, ctx["opts"], aid)
+    await media.concat_clips([mixed] + ending + [end_clip], final)
     return main, mixed, final
 
 
@@ -1172,6 +1172,34 @@ def compact_credits(music: str, sfx: list, stock_credit: str = "") -> str:
     if stock_credit:
         parts.append(stock_credit.rstrip("."))
     return ("Credits (CC BY): " + "; ".join(parts) + ".") if parts else ""
+
+
+async def _ending_clips(story, channel, opts, aid) -> list:
+    """Clips between the story and the end card: a teaser Short's spoken "full story on the channel" card, then the
+    owner's tagline. The final gate skips this designed ending (media.outro_sec)."""
+    out = []
+    if story.get("teaser_of"):
+        from services import router, shorts
+        key = hashlib.sha256(f"{shorts.TEASER_CTA}|{opts.get('voice_spec')}|{media.canvas()}".encode()).hexdigest()[:10]
+        cta = MEDIA_ROOT / "tmp" / f"{aid}-cta-{key}.mp4"
+        try:
+            if not cta.exists():
+                audio = MEDIA_ROOT / "tmp" / f"{aid}-cta-{key}.wav"
+                await router.tts(shorts.TEASER_CTA, opts["voice_spec"], opts["lang"], audio,
+                                 direction="suspense emotion, medium pace", expressive=True)
+                png = MEDIA_ROOT / "tmp" / f"{aid}-cta-{key}.png"
+                await asyncio.to_thread(media.render_tagline_card, shorts.TEASER_CTA + " ▶", png)
+                await media.make_voiced_card_clip(png, audio, cta)
+            out.append(cta)
+        except Exception as e:
+            print(f"[pipeline] teaser CTA card failed for {aid}: {str(e)[:200]}", flush=True)
+    tag = await _tagline_clip(story, channel, opts, aid)
+    if tag:
+        out.append(tag)
+    if out:
+        await db.stories.update_one({"_id": aid}, {"$set": {
+            "media.outro_sec": round(sum(media.ffprobe_duration(c) for c in out) + 3.2, 1)}})
+    return out
 
 
 async def _end_card(channel, aid) -> Path:
@@ -1718,7 +1746,7 @@ async def quality_gate(story_id: str, content_block: bool = False, allow_repair:
     from job_queue import enqueue
     from services import video_qc
     story = await _load_story(story_id)
-    if not (story.get("script") or {}).get("viral_score") and (story.get("script") or {}).get("chunks"):
+    if not story.get("teaser_of") and not (story.get("script") or {}).get("viral_score") and (story.get("script") or {}).get("chunks"):
         # every video gets a virality v2 score — the owner's Muchukunda package finished without one (2026-10-25)
         try:
             from services import virality
@@ -1954,8 +1982,8 @@ async def _restitch(story, channel, aid, chunks):
     await _music_mix(story, channel, opts, main, mixed)
     end_clip = await _end_card(channel, aid)
     final = MEDIA_ROOT / "final" / f"{aid}.mp4"
-    tag = await _tagline_clip(story, channel, opts, aid)
-    await media.concat_clips([mixed] + ([tag] if tag else []) + [end_clip], final)
+    ending = await _ending_clips(story, channel, opts, aid)
+    await media.concat_clips([mixed] + ending + [end_clip], final)
     for inter in (main, mixed):  # intermediates are rebuildable
         Path(inter).unlink(missing_ok=True)
     return final
@@ -2331,12 +2359,12 @@ async def _stitch_assemble(ctx, clips, setp):
     final = MEDIA_ROOT / "final" / f"{aid}.mp4"
     if script.get("endcard", True):
         end_clip = await _end_card(channel, aid)
-        tag = await _tagline_clip(story, channel, ctx["opts"], aid)
-        await media.concat_clips([mixed] + ([tag] if tag else []) + [end_clip], final)
+        ending = await _ending_clips(story, channel, ctx["opts"], aid)
+        await media.concat_clips([mixed] + ending + [end_clip], final)
     else:
-        tag = await _tagline_clip(story, channel, ctx["opts"], aid)
-        if tag:
-            await media.concat_clips([mixed, tag], final)
+        ending = await _ending_clips(story, channel, ctx["opts"], aid)
+        if ending:
+            await media.concat_clips([mixed] + ending, final)
         elif mixed != final:
             shutil.copyfile(mixed, final)
 

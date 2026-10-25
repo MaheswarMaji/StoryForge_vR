@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useParams } from "react-router-dom";
+import { Link, useParams } from "react-router-dom";
 import { Play, RefreshCw, Download, CheckCircle2, XCircle, AlertTriangle, Loader2, Wand2, Sparkles, TrendingUp, Clapperboard, Square } from "lucide-react";
 import { api, usePoll, useChannels, MEDIA } from "@/lib/api";
 import { reservedNote, toastApiError, walletChanged } from "@/lib/wallet";
@@ -504,6 +504,10 @@ export default function StoryDetailPage() {
 
   const act = async (fn) => { setBusy(true); try { await fn(); refresh(); } catch (e) { toastApiError(e); } finally { setBusy(false); } };
   const includeSegment = (i, included) => act(() => api.patch(`/stories/${id}/segments/${i}/include`, { included }));
+  const makeShort = () => {
+    if (!window.confirm("Make a 60-90 s 9:16 teaser of this video for YouTube Shorts / Instagram Reels? Its frames are redrawn in 9:16 (about 1-2 GPU hours).")) return;
+    act(() => api.post(`/stories/${id}/shorts`).then((r) => toast.success(`Short queued: segments ${r.data.segments[0]}-${r.data.segments.at(-1)}, ~${r.data.seconds}s`)));
+  };
   const recompile = () => {
     const n = ((story?.script?.chunks) || []).filter((c) => c.excluded).length;
     if (!window.confirm(`Re-compile the video${n ? ` without ${n} excluded segment(s)` : ""}? It goes back to review.`)) return;
@@ -624,6 +628,11 @@ export default function StoryDetailPage() {
                 <span className="text-amber-300">{chunks.filter((c) => c.excluded).length} excluded</span>
                 <Button data-testid="recompile-button" size="sm" disabled={busy} onClick={recompile}
                   className="ml-auto bg-amber-500 font-semibold text-[#090A0F] hover:bg-amber-400">Re-compile video</Button>
+                {!story.teaser_of && (story.short_id
+                  ? <Link to={`/stories/${story.short_id}`} className="rounded-md border border-violet-500/40 px-3 py-1.5 text-violet-300 hover:bg-violet-500/10">Open 9:16 Short</Link>
+                  : <Button data-testid="make-short-button" size="sm" variant="outline" disabled={busy} onClick={makeShort}
+                      className="border-violet-500/40 text-violet-300 hover:bg-violet-500/10">Make 9:16 Short</Button>)}
+                {story.teaser_of && <Link to={`/stories/${story.teaser_of}`} className="text-violet-300 underline">full video</Link>}
               </div>
             )}
             {chunks.map((c, i) => (

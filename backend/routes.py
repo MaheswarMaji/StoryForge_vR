@@ -356,6 +356,28 @@ async def regen_segment(story_id: str, index: int, request: Request, body: Optio
     return {"job_id": job_id}
 
 
+@router.post("/stories/{story_id}/shorts")
+async def make_short(story_id: str, request: Request):
+    """A 60-90 s 9:16 teaser of this video, frames redrawn natively in 9:16 (services/shorts)."""
+    from services import shorts
+    s = await _owned_story(request, story_id)
+    if not (s.get("media") or {}).get("final"):
+        raise HTTPException(400, "render the video first")
+    if s.get("teaser_of"):
+        raise HTTPException(400, "this is already a Short")
+    try:
+        out = await shorts.create(story_id)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    tid = out["short_id"]
+    lock = await db.settings.find_one({"key": "production_lock"}) or {}
+    if lock.get("locked"):  # an owner-started Short passes the calibration lock
+        await db.settings.update_one({"key": "production_lock"}, {"$addToSet": {"allow": tid}})
+    await db.stories.update_one({"_id": tid}, {"$set": {"status": "rendering", "stage": "Queued (9:16 Short)"}})
+    out["job_id"] = await enqueue("produce", tid, f"9:16 Short: {s.get('title_english') or story_id}")
+    return out
+
+
 class IncludeBody(BaseModel):
     included: bool
 
