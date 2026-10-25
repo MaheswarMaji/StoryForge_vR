@@ -5,6 +5,7 @@ import math
 import os
 import re
 import shutil
+import time
 from pathlib import Path
 
 from db import db
@@ -1145,11 +1146,7 @@ async def _assemble_video(ctx, setp):
     mixed = MEDIA_ROOT / "final" / f"{aid}_mix.mp4"
     await _music_mix(story, channel, ctx["opts"], main, mixed)
 
-    end_png = MEDIA_ROOT / "tmp" / f"{aid}-end.png"
-    await asyncio.to_thread(media.render_endcard, channel.get("name", "StoryForge"),
-                            channel.get("cta_text", "Subscribe for more stories"), end_png)
-    end_clip = MEDIA_ROOT / "tmp" / f"{aid}-end.mp4"
-    await media.make_endcard_clip(end_png, end_clip)
+    end_clip = await _end_card(channel, aid)
     final = MEDIA_ROOT / "final" / f"{aid}.mp4"
     tag = await _tagline_clip(story, channel, ctx["opts"], aid)
     await media.concat_clips([mixed] + ([tag] if tag else []) + [end_clip], final)
@@ -1175,6 +1172,20 @@ def compact_credits(music: str, sfx: list, stock_credit: str = "") -> str:
     if stock_credit:
         parts.append(stock_credit.rstrip("."))
     return ("Credits (CC BY): " + "; ".join(parts) + ".") if parts else ""
+
+
+async def _end_card(channel, aid) -> Path:
+    """The channel end card, cached by channel name + CTA + frame size — a reused card kept the old channel name after
+    the rename to GD_Shrimad_Katha (Garuda re-compile, 2026-10-25)."""
+    name = channel.get("name", "StoryForge")
+    cta = channel.get("cta_text", "Subscribe for more stories")
+    key = hashlib.sha256(f"{name}|{cta}|{media.canvas()}".encode()).hexdigest()[:10]
+    end_clip = MEDIA_ROOT / "tmp" / f"{aid}-end-{key}.mp4"
+    if not end_clip.exists():
+        end_png = MEDIA_ROOT / "tmp" / f"{aid}-end-{key}.png"
+        await asyncio.to_thread(media.render_endcard, name, cta, end_png)
+        await media.make_endcard_clip(end_png, end_clip)
+    return end_clip
 
 
 DEFAULT_TAGLINE = "भगवत्प्राप्ति की ओर बढ़ते रहिए, भगवान की दिव्य कथाओं, गुणगान और कीर्तन से जुड़े रहिए। राधे राधे! 🙏🌸"
@@ -1525,7 +1536,7 @@ async def produce_video(story_id: str, setp, job_id=""):
         "qa": qa if isinstance(qa, dict) else {},
         "metadata": meta if isinstance(meta, dict) else {},
         "render_state": render_state,
-        "media.final": f"/api/media/final/{story_id}.mp4",
+        "media.final": f"/api/media/final/{story_id}.mp4?v={int(time.time())}",   # a rebuilt video gets a new URL
         "media.duration_sec": round(media.ffprobe_duration(final), 1),
         "media.char_sheet": f"/api/media/char/{story_id}.png" if char_path else "",
         "media.audio": [u for _, u in audio_urls],
@@ -1926,6 +1937,7 @@ async def recompile(story_id: str, setp):
     thumb = MEDIA_ROOT / "thumbs" / f"{story_id}.jpg"
     await media.run_ffmpeg("ffmpeg", "-y", "-ss", "0.5", "-i", str(final), "-frames:v", "1", "-q:v", "3", str(thumb))
     await db.stories.update_one({"_id": story_id}, {"$set": {
+        "media.final": f"/api/media/final/{story_id}.mp4?v={int(time.time())}",   # browsers fetch the new cut
         "media.duration_sec": round(media.ffprobe_duration(final), 1), "media.recompiled_at": utcnow().isoformat(),
         "media.excluded": [i for i, c in enumerate(chunks) if (c or {}).get("excluded")],
         "status": "in_review", "stage": "Re-compiled — awaiting review"}})
@@ -1940,12 +1952,7 @@ async def _restitch(story, channel, aid, chunks):
     await media.concat_clips(clips, main, transition=_transition(opts), grade=_grade(opts))
     mixed = MEDIA_ROOT / "final" / f"{aid}_mix.mp4"
     await _music_mix(story, channel, opts, main, mixed)
-    end_clip = MEDIA_ROOT / "tmp" / f"{aid}-end.mp4"
-    if not end_clip.exists() or media._media_size(end_clip) != media.canvas():
-        end_png = MEDIA_ROOT / "tmp" / f"{aid}-end.png"
-        await asyncio.to_thread(media.render_endcard, channel.get("name", "StoryForge"),
-                                channel.get("cta_text", "Subscribe"), end_png)
-        await media.make_endcard_clip(end_png, end_clip)
+    end_clip = await _end_card(channel, aid)
     final = MEDIA_ROOT / "final" / f"{aid}.mp4"
     tag = await _tagline_clip(story, channel, opts, aid)
     await media.concat_clips([mixed] + ([tag] if tag else []) + [end_clip], final)
@@ -2323,12 +2330,7 @@ async def _stitch_assemble(ctx, clips, setp):
 
     final = MEDIA_ROOT / "final" / f"{aid}.mp4"
     if script.get("endcard", True):
-        end_clip = MEDIA_ROOT / "tmp" / f"{aid}-end.mp4"
-        if not end_clip.exists():
-            end_png = MEDIA_ROOT / "tmp" / f"{aid}-end.png"
-            await asyncio.to_thread(media.render_endcard, channel.get("name", "StoryForge"),
-                                    channel.get("cta_text", "Subscribe for more"), end_png)
-            await media.make_endcard_clip(end_png, end_clip)
+        end_clip = await _end_card(channel, aid)
         tag = await _tagline_clip(story, channel, ctx["opts"], aid)
         await media.concat_clips([mixed] + ([tag] if tag else []) + [end_clip], final)
     else:

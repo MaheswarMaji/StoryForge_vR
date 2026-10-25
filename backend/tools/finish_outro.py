@@ -38,13 +38,13 @@ async def finish(sid: str):
     await media.run_ffmpeg("ffmpeg", "-y", "-i", str(orig), "-t", f"{d - END_CARD_S:.3f}", "-c:v", "libx264", "-preset",
                            "medium", "-crf", "18", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-ar", "44100",
                            "-ac", "2", "-r", str(media.FPS), str(body))
-    end_png, end_clip = tmp / f"{sid}-end.png", tmp / f"{sid}-end.mp4"
-    await asyncio.to_thread(media.render_endcard, ch.get("name", "StoryForge"), ch.get("cta_text", "Subscribe"), end_png)
-    await media.make_endcard_clip(end_png, end_clip)
+    end_clip = await pipeline._end_card(ch, sid)
     tag = await pipeline._tagline_clip(s, ch, opts, sid)
     await media.concat_clips([body] + ([tag] if tag else []) + [end_clip], final)
     dur = round(media.ffprobe_duration(final), 1)
+    import time
     await db.stories.update_one({"_id": sid}, {"$set": {"media.duration_sec": dur, "media.tagline": bool(tag),
+                                                      "media.final": f"/api/media/final/{sid}.mp4?v={int(time.time())}",
                                                       "media.outro_channel": ch.get("name")}})
     print(f"{sid}: {round(d, 1)}s → {dur}s, channel '{ch.get('name')}', tagline {'yes' if tag else 'NO'}", flush=True)
 
