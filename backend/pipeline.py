@@ -1151,8 +1151,39 @@ async def _assemble_video(ctx, setp):
     end_clip = MEDIA_ROOT / "tmp" / f"{aid}-end.mp4"
     await media.make_endcard_clip(end_png, end_clip)
     final = MEDIA_ROOT / "final" / f"{aid}.mp4"
-    await media.concat_clips([mixed, end_clip], final)
+    tag = await _tagline_clip(story, channel, ctx["opts"], aid)
+    await media.concat_clips([mixed] + ([tag] if tag else []) + [end_clip], final)
     return main, mixed, final
+
+
+DEFAULT_TAGLINE = "भगवत्प्राप्ति की ओर बढ़ते रहिए, भगवान की दिव्य कथाओं, गुणगान और कीर्तन से जुड़े रहिए। राधे राधे! 🙏🌸"
+
+
+async def _tagline_clip(story, channel, opts, aid) -> Path | None:
+    """Every video ends with the owner's tagline (2026-10-25), spoken by the video's narrator over a devotional card,
+    before the end card. Channel field "tagline" overrides VIDEO_TAGLINE; "-" turns it off."""
+    import re as _re
+    from services import router
+    text = str(channel.get("tagline") or os.environ.get("VIDEO_TAGLINE") or DEFAULT_TAGLINE).strip()
+    if not text or text == "-":
+        return None
+    spoken = _re.sub(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F]", "", text).strip()
+    key = hashlib.sha256(f"{text}|{opts.get('voice_spec')}|{media.canvas()}".encode()).hexdigest()[:10]
+    clip = MEDIA_ROOT / "tmp" / f"{aid}-tagline-{key}.mp4"
+    if clip.exists():
+        return clip
+    try:
+        audio = MEDIA_ROOT / "tmp" / f"{aid}-tagline-{key}.wav"
+        await router.tts(spoken, opts["voice_spec"], opts["lang"], audio,
+                         direction="devotional emotion, slow pace", expressive=True,
+                         speed=min(1.0, float(channel.get("voice_speed", 1.0))))
+        png = MEDIA_ROOT / "tmp" / f"{aid}-tagline-{key}.png"
+        await asyncio.to_thread(media.render_tagline_card, text, png)
+        await media.make_voiced_card_clip(png, audio, clip)
+        return clip
+    except Exception as e:  # a missing tagline must not lose the video; it is reported
+        print(f"[pipeline] tagline clip failed for {aid}: {str(e)[:200]}", flush=True)
+        return None
 
 
 SCENE_DISSOLVE = float(os.environ.get("SCENE_DISSOLVE_S", "0.25"))
@@ -1831,7 +1862,8 @@ async def _restitch(story, channel, aid, chunks):
                                 channel.get("cta_text", "Subscribe"), end_png)
         await media.make_endcard_clip(end_png, end_clip)
     final = MEDIA_ROOT / "final" / f"{aid}.mp4"
-    await media.concat_clips([mixed, end_clip], final)
+    tag = await _tagline_clip(story, channel, opts, aid)
+    await media.concat_clips([mixed] + ([tag] if tag else []) + [end_clip], final)
     for inter in (main, mixed):  # intermediates are rebuildable
         Path(inter).unlink(missing_ok=True)
     return final
@@ -2212,9 +2244,14 @@ async def _stitch_assemble(ctx, clips, setp):
             await asyncio.to_thread(media.render_endcard, channel.get("name", "StoryForge"),
                                     channel.get("cta_text", "Subscribe for more"), end_png)
             await media.make_endcard_clip(end_png, end_clip)
-        await media.concat_clips([mixed, end_clip], final)
-    elif mixed != final:
-        shutil.copyfile(mixed, final)
+        tag = await _tagline_clip(story, channel, ctx["opts"], aid)
+        await media.concat_clips([mixed] + ([tag] if tag else []) + [end_clip], final)
+    else:
+        tag = await _tagline_clip(story, channel, ctx["opts"], aid)
+        if tag:
+            await media.concat_clips([mixed, tag], final)
+        elif mixed != final:
+            shutil.copyfile(mixed, final)
 
     await setp(85, "Thumbnail & metadata")
     thumb = MEDIA_ROOT / "thumbs" / f"{aid}.jpg"

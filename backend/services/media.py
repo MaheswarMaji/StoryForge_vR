@@ -730,7 +730,8 @@ def render_endcard(channel_name: str, cta: str, out_png: Path):
     for yy in range(H):
         k = yy / H
         d.line([(0, yy), (W, yy)], fill=(int(9 + 24 * k), int(10 + 18 * k), int(15 + 40 * k)))
-    d.rounded_rectangle([70, cy - 340, W - 70, cy + 340], radius=48, outline=(245, 158, 11), width=6)
+    bh = min(340, int(H * 0.40))   # the box fits a 16:9 frame too (the button sat on its border at 1280x720/1920x1080)
+    d.rounded_rectangle([70, cy - bh, W - 70, cy + bh], radius=48, outline=(245, 158, 11), width=6)
     serif = None
     for p in ["/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf",
               "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"]:
@@ -738,14 +739,69 @@ def render_endcard(channel_name: str, cta: str, out_png: Path):
             serif = ImageFont.truetype(p, 74)
             break
     body = font_for_text(channel_name + cta, 44)
-    d.text((W // 2, cy - 160), channel_name, font=serif or body, fill=(251, 191, 36), anchor="mm")
-    d.text((W // 2, cy - 30), "─" * 14, font=body, fill=(245, 158, 11, 120), anchor="mm")
-    d.text((W // 2, cy + 80), cta[:90], font=body, fill=(248, 250, 252), anchor="mm")
-    d.rounded_rectangle([W // 2 - 240, cy + 260, W // 2 + 240, cy + 380], radius=60, fill=(245, 158, 11))
-    d.text((W // 2, cy + 318), "SUBSCRIBE", font=serif or body, fill=(9, 10, 15), anchor="mm")
+    k = bh / 340
+    d.text((W // 2, cy - int(200 * k)), channel_name, font=serif or body, fill=(251, 191, 36), anchor="mm")
+    d.text((W // 2, cy - int(85 * k)), "─" * 14, font=body, fill=(245, 158, 11, 120), anchor="mm")
+    d.text((W // 2, cy + int(20 * k)), cta[:90], font=body, fill=(248, 250, 252), anchor="mm")
+    d.rounded_rectangle([W // 2 - 240, cy + bh - 150, W // 2 + 240, cy + bh - 40], radius=55, fill=(245, 158, 11))
+    d.text((W // 2, cy + bh - 95), "SUBSCRIBE", font=serif or body, fill=(9, 10, 15), anchor="mm")
     out_png.parent.mkdir(parents=True, exist_ok=True)
     img.save(out_png)
     return out_png
+
+
+EMOJI_FONT = "/usr/share/fonts/google-noto-emoji/NotoEmoji-Regular.ttf"
+
+
+def render_tagline_card(text: str, out_png: Path):
+    """The closing tagline card every video ends with (owner 2026-10-25): devotional saffron-to-maroon gradient, the
+    Devanagari line wrapped in the centre, emojis drawn from Noto Emoji in gold underneath."""
+    import re as _re
+    W, H = canvas()
+    img = Image.new("RGB", (W, H))
+    d = ImageDraw.Draw(img)
+    for yy in range(H):
+        k = yy / H
+        d.line([(0, yy), (W, yy)], fill=(int(120 - 70 * k), int(40 - 25 * k), int(10 + 10 * k)))
+    emo = "".join(ch for ch in text if ord(ch) > 0x2700 and ch != "\uFE0F")
+    words = _re.sub(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F]", "", text).split()
+    size = max(34, min(64, int(W / 18)))
+    font = font_for_text(" ".join(words), size)
+    lines, cur = [], ""
+    for w in words:
+        t = (cur + " " + w).strip()
+        if d.textlength(t, font=font) > W * 0.82 and cur:
+            lines.append(cur)
+            cur = w
+        else:
+            cur = t
+    if cur:
+        lines.append(cur)
+    lh = int(size * 1.55)
+    top = H // 2 - (len(lines) * lh) // 2 - (lh // 2 if emo else 0)
+    pad = int(size * 0.9)
+    d.rounded_rectangle([int(W * 0.06), top - pad, int(W * 0.94), top + len(lines) * lh + (lh if emo else 0) + pad // 2],
+                        radius=40, outline=(245, 190, 60), width=4)
+    for k, ln in enumerate(lines):
+        d.text((W // 2, top + k * lh + lh // 2), ln, font=font, fill=(255, 244, 214), anchor="mm",
+               stroke_width=2, stroke_fill=(60, 20, 5))
+    if emo and Path(EMOJI_FONT).exists():
+        ef = ImageFont.truetype(EMOJI_FONT, int(size * 1.2))
+        d.text((W // 2, top + len(lines) * lh + lh // 2), " ".join(emo), font=ef, fill=(250, 200, 70), anchor="mm")
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    img.save(out_png)
+    return out_png
+
+
+async def make_voiced_card_clip(img_png: Path, audio: Path, out: Path, tail: float = 0.9):
+    """A still card for as long as its narration lasts (+ a short tail), fading in and out."""
+    dur = (ffprobe_duration(audio) or 4.0) + tail
+    await run_ffmpeg(
+        "ffmpeg", "-y", "-loop", "1", "-framerate", str(FPS), "-i", str(img_png), "-i", str(audio),
+        "-t", f"{dur:.2f}", "-vf", f"fade=t=in:st=0:d=0.4,fade=t=out:st={max(0, dur - 0.5):.2f}:d=0.45",
+        "-af", f"apad,afade=t=in:st=0:d=0.1,afade=t=out:st={max(0, dur - 0.4):.2f}:d=0.35",
+        "-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2", "-r", str(FPS), str(out))
 
 
 async def make_endcard_clip(img_png: Path, out: Path, seconds: float = 3.2):
