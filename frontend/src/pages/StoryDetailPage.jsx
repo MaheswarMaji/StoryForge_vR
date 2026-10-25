@@ -276,11 +276,19 @@ function CharacterPanel({ story, media, busy, onSave }) {
   );
 }
 
-function SegmentRow({ chunk, i, media, editing, drafts, setDraft, regen, busy, storyId, isClip }) {
+function SegmentRow({ chunk, i, media, editing, drafts, setDraft, regen, busy, storyId, isClip, onInclude, canInclude }) {
   const bm = beatMeta(chunk.beat);
+  const included = !chunk.excluded;
   return (
-    <div key={chunk.chunk_id ?? `seg-${i}`} data-testid={`story-beat-${chunk.beat}`} className={`rise rounded-2xl border p-5 ${bm.cls}`}>
+    <div key={chunk.chunk_id ?? `seg-${i}`} data-testid={`story-beat-${chunk.beat}`} className={`rise rounded-2xl border p-5 ${bm.cls} ${included ? "" : "opacity-45"}`}>
       <div className="mb-3 flex flex-wrap items-center gap-2">
+        {canInclude && (
+          <label data-testid={`segment-include-${i}`} title={included ? "Included in the video — untick to leave this segment out" : "Left out — tick to include it again"}
+            className="flex cursor-pointer items-center gap-1.5 rounded-md bg-black/40 px-2 py-1 text-[11px] text-slate-300">
+            <input type="checkbox" checked={included} disabled={busy} onChange={(e) => onInclude(i, e.target.checked)} className="h-3.5 w-3.5 accent-amber-500" />
+            {included ? "include" : "excluded"}
+          </label>
+        )}
         <Badge className={`${bm.text} border ${bm.border} bg-black/30 text-[11px] font-semibold uppercase tracking-wider`}>{bm.label}</Badge>
         <span className="font-mono2 text-[11px] text-slate-400">segment {i + 1} · ~10s · {bm.hint}</span>
         <span className="ml-auto flex items-center gap-2">
@@ -495,6 +503,12 @@ export default function StoryDetailPage() {
   const hasVideo = !!media.final;
 
   const act = async (fn) => { setBusy(true); try { await fn(); refresh(); } catch (e) { toastApiError(e); } finally { setBusy(false); } };
+  const includeSegment = (i, included) => act(() => api.patch(`/stories/${id}/segments/${i}/include`, { included }));
+  const recompile = () => {
+    const n = ((story?.script?.chunks) || []).filter((c) => c.excluded).length;
+    if (!window.confirm(`Re-compile the video${n ? ` without ${n} excluded segment(s)` : ""}? It goes back to review.`)) return;
+    act(() => api.post(`/stories/${id}/recompile`).then(() => toast.success("Re-compile queued — the video will be ready for review in a few minutes")));
+  };
   const genScript = () => act(() => api.post(`/stories/${id}/script`).then(() => toast.success("Script generation queued")));
   const produce = () => act(() => api.post(`/stories/${id}/produce`).then((r) => {
     walletChanged();
@@ -604,9 +618,18 @@ export default function StoryDetailPage() {
                 )
               )}
             </div>
+            {hasVideo && story.status !== "rendering" && (
+              <div data-testid="recompile-bar" className="flex flex-wrap items-center gap-3 rounded-xl border border-amber-500/20 bg-black/30 px-4 py-2.5 text-xs text-slate-300">
+                <span>Untick a segment's box to leave it out, then re-compile — the existing clips are re-joined, nothing is regenerated.</span>
+                <span className="text-amber-300">{chunks.filter((c) => c.excluded).length} excluded</span>
+                <Button data-testid="recompile-button" size="sm" disabled={busy} onClick={recompile}
+                  className="ml-auto bg-amber-500 font-semibold text-[#090A0F] hover:bg-amber-400">Re-compile video</Button>
+              </div>
+            )}
             {chunks.map((c, i) => (
               <SegmentRow key={c.chunk_id ?? `seg-${i}`} chunk={c} i={i} media={media}
-                editing={editing} drafts={drafts} setDraft={setDraft} regen={regen} busy={busy || story.status === 'rendering'} storyId={id} isClip={story.mode === "clip"} />
+                editing={editing} drafts={drafts} setDraft={setDraft} regen={regen} busy={busy || story.status === 'rendering'} storyId={id} isClip={story.mode === "clip"}
+                canInclude={hasVideo && story.status !== "rendering"} onInclude={includeSegment} />
             ))}
           </div>
         </>

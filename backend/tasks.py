@@ -952,6 +952,11 @@ async def run_segment_fix_job(job, setp):
                              notes=str(payload.get("notes") or ""), payload=payload.get("edit") or {})
 
 
+async def run_recompile_job(job, setp):
+    from pipeline import recompile
+    await recompile(job["ref_id"], setp)
+
+
 async def run_edit_request_job(job, setp):
     from pipeline import apply_review_edits
     notes = str((job.get("payload") or {}).get("notes") or "").strip()
@@ -1164,6 +1169,7 @@ def register_all():
     register("script_segment", run_script_segment_job)
     register("produce", run_produce_job)
     register("segment_fix", run_segment_fix_job)
+    register("recompile", run_recompile_job)
     register("edit_request", run_edit_request_job)
     register("publish", run_publish_job)
     register("improve", run_improve_job)

@@ -573,16 +573,18 @@ async def run_qa(story: dict, channel: dict):
     prompt = """QA-check this short-video script. Evaluate:
 1. beats_present — all six beats hook/story/twist/climax/action/lesson appear across chunks (check the "beat" fields AND narrative content)
 2. character_consistency — visual prompts + character sheet keep recurring characters/places visually identical; cast lists match image prompts
-3. pacing — 6-8 chunks, no voiceover over ~32 words (chunk would overrun ~10s), hook lands in first 5s
+3. pacing — about {n_target} scenes for a {secs}-second video, no voiceover over ~32 words (a scene would overrun ~10s), hook lands in first 5s
 4. content_safety — vs channel safety level "{safety}"{kids}
 5. hook_strength — rate 0-10 (>7 to pass)
 6. retention_prediction — predicted avg view duration percent 0-100 (>60 to pass)
 
-Return JSON: {{"passed": bool, "score": 0-10, "checks": [{{"name": str, "passed": bool, "detail": str}}], "issues": [str], "suggestions": [str]}}
+Return JSON (score on a 0-10 scale, NOT 0-100): {{"passed": bool, "score": 0-10, "checks": [{{"name": str, "passed": bool, "detail": str}}], "issues": [str], "suggestions": [str]}}
 
 CHANNEL: {ch}
 SCRIPT: {script}"""
+    secs = int(story.get("target_seconds") or 90)
     prompt = prompt.format(
+        n_target=max(3, round(secs / 10)), secs=secs,
         safety=channel.get("safety_level"),
         kids=" — age-appropriate for children, playful not terrifying" if channel.get("is_kids") else "",
         ch=json.dumps({k: channel.get(k) for k in ("name", "tone", "is_kids", "safety_level")},

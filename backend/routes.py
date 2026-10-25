@@ -356,6 +356,34 @@ async def regen_segment(story_id: str, index: int, request: Request, body: Optio
     return {"job_id": job_id}
 
 
+class IncludeBody(BaseModel):
+    included: bool
+
+
+@router.patch("/stories/{story_id}/segments/{index}/include")
+async def include_segment(story_id: str, index: int, body: IncludeBody, request: Request):
+    """Tick / untick a segment for the next re-compile (no media is touched)."""
+    s = await _owned_story(request, story_id)
+    chunks = (s.get("script") or {}).get("chunks") or []
+    if index < 0 or index >= len(chunks):
+        raise HTTPException(400, "invalid segment index")
+    await db.stories.update_one({"_id": story_id}, {"$set": {f"script.chunks.{index}.excluded": not body.included}})
+    n_ex = sum(1 for i, c in enumerate(chunks) if (c.get("excluded") if i != index else not body.included))
+    return {"index": index, "included": body.included, "excluded_count": n_ex}
+
+
+@router.post("/stories/{story_id}/recompile")
+async def recompile_story(story_id: str, request: Request):
+    """Rebuild the final video from the existing segment clips, without the excluded segments."""
+    s = await _owned_story(request, story_id)
+    if not (MEDIA_ROOT / "clips" / story_id).exists():
+        raise HTTPException(400, "this story has no rendered segments yet")
+    if await db.jobs.count_documents({"ref_id": story_id, "status": {"$in": ["queued", "running"]}}):
+        raise HTTPException(409, "a job for this story is already running — try again when it has finished")
+    job_id = await enqueue("recompile", story_id, f"Re-compile: {s.get('title_english') or story_id}")
+    return {"job_id": job_id}
+
+
 class SceneEditBody(BaseModel):
     voiceover: Optional[str] = None
     visual: Optional[str] = None

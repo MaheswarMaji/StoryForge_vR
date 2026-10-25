@@ -1138,7 +1138,7 @@ async def _assemble_video(ctx, setp):
 
     await setp(62, "Stitching")
     await set_story_async(aid, stage="Stitching")
-    clips = sorted((MEDIA_ROOT / "clips" / aid).glob("*.mp4"))
+    clips = _included_clips(aid, (story.get("script") or {}).get("chunks") or [])
     main = MEDIA_ROOT / "final" / f"{aid}_main.mp4"
     await media.concat_clips(clips, main, transition=_transition(ctx["opts"]), grade=_grade(ctx["opts"]))
 
@@ -1894,9 +1894,47 @@ async def _edit_frame(ctx, i, chunk, frame: Path, payload: dict, setp=None):
     await db.stories.update_one({"_id": story["_id"]}, {"$push": {f"media.image_edits.{i}": edits}})
 
 
+def _included_clips(aid: str, chunks: list) -> list:
+    """Segment clips in order, without the segments the owner excluded (chunk "excluded": true — owner 2026-10-25:
+    a box on each segment to include / exclude it and re-compile the video)."""
+    out = []
+    for p in sorted((MEDIA_ROOT / "clips" / aid).glob("*.mp4")):
+        i = int(p.stem) if p.stem.isdigit() else -1
+        if 0 <= i < len(chunks) and (chunks[i] or {}).get("excluded"):
+            continue
+        out.append(p)
+    return out
+
+
+async def recompile(story_id: str, setp):
+    """Rebuild the final video from the existing segment clips (nothing is regenerated), honouring excluded segments;
+    the video goes back to review and through the final gate."""
+    story = await _load_story(story_id)
+    channel = await _load_channel(story)
+    from services import licensing
+    licensing.set_for(channel)
+    opts = render_opts.resolve(story, channel)
+    media.set_canvas(opts["aspect"])
+    chunks = (story.get("script") or {}).get("chunks") or []
+    keep = [i for i, c in enumerate(chunks) if not (c or {}).get("excluded")]
+    if not keep:
+        raise RuntimeError("every segment is excluded — include at least one")
+    await set_story_async(story_id, status="rendering", stage=f"Re-compiling from {len(keep)} of {len(chunks)} segments")
+    await setp(20, f"Re-compiling {len(keep)} of {len(chunks)} segments")
+    final = await _restitch(story, channel, story_id, chunks)
+    await setp(80, "Thumbnail")
+    thumb = MEDIA_ROOT / "thumbs" / f"{story_id}.jpg"
+    await media.run_ffmpeg("ffmpeg", "-y", "-ss", "0.5", "-i", str(final), "-frames:v", "1", "-q:v", "3", str(thumb))
+    await db.stories.update_one({"_id": story_id}, {"$set": {
+        "media.duration_sec": round(media.ffprobe_duration(final), 1), "media.recompiled_at": utcnow().isoformat(),
+        "media.excluded": [i for i, c in enumerate(chunks) if (c or {}).get("excluded")],
+        "status": "in_review", "stage": "Re-compiled — awaiting review"}})
+    await quality_gate(story_id, allow_repair=False)   # changed content is re-checked; a person approves again
+
+
 async def _restitch(story, channel, aid, chunks):
-    """Re-concat all segment clips → music mix → end card. Returns the final path."""
-    clips = sorted((MEDIA_ROOT / "clips" / aid).glob("*.mp4"))
+    """Re-concat the INCLUDED segment clips → music mix → tagline → end card. Returns the final path."""
+    clips = _included_clips(aid, chunks)
     main = MEDIA_ROOT / "final" / f"{aid}_main.mp4"
     opts = render_opts.resolve(story, channel)
     await media.concat_clips(clips, main, transition=_transition(opts), grade=_grade(opts))

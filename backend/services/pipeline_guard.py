@@ -128,10 +128,17 @@ def normalize_qa(qa):
     """Accept whatever shape; downstream only reads .passed/.score/checks."""
     if not isinstance(qa, dict):
         qa = {}
+    score = qa.get("score") if isinstance(qa.get("score"), (int, float)) else None
+    if score is not None and score > 10:   # the model sometimes scores 0-100 ("79.0 / 10" on Garuda, 2026-10-25)
+        score = round(score / 10, 1)
+    checks = as_list_of_dicts(qa.get("checks"), required_keys=("name",))
+    passed = qa.get("passed") if isinstance(qa.get("passed"), bool) else None
+    if passed is None and score is not None:   # no verdict given: the report's own rule (score ≥7, no failed check)
+        passed = score >= 7 and not any(c.get("passed") is False for c in checks)
     return {
-        "passed": qa.get("passed") if isinstance(qa.get("passed"), bool) else None,
-        "score": qa.get("score") if isinstance(qa.get("score"), (int, float)) else None,
-        "checks": as_list_of_dicts(qa.get("checks"), required_keys=("name",)),
+        "passed": passed,
+        "score": score,
+        "checks": checks,
         "issues": as_string_list(qa.get("issues")),
         "suggestions": as_string_list(qa.get("suggestions")),
         "note": _clean(qa.get("note")) if qa.get("note") else "",
