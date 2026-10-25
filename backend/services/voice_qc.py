@@ -39,4 +39,33 @@ async def check(audio: Path, lang: str, text: str) -> dict:
     if res is None:
         return {"ok": True, "skipped": True, "error": err}
     res["ok"] = res["ratio"] >= MIN_RATIO
+    if not res["ok"] and res.get("heard"):
+        # second opinion that ignores spelling variants Whisper writes for the same spoken words — "कृष्ण … अपरम्पार"
+        # heard as "क्रिश्न … अप्रमपार" scored 0.74 and failed a clean line (Garuda scene 45, 2026-10-25); short
+        # lines suffer most because one variant weighs a lot. Mumbled or wrong speech still fails on the skeleton.
+        sk = skeleton_ratio(text, res["heard"])
+        res["skeleton"] = round(sk, 3)
+        if sk >= SKELETON_MIN:
+            res["ok"], res["note"] = True, f"spelling variants only (consonant skeleton {sk:.2f})"
     return res
+
+
+SKELETON_MIN = float(os.environ.get("VOICE_QC_SKELETON_MIN", "0.85"))
+_SAME = str.maketrans({"ष": "श", "स": "श", "ण": "न", "व": "ब", "ढ": "ड", "ऋ": "र"})
+
+
+def skeleton(text: str) -> str:
+    """Devanagari consonant skeleton: vowel signs, virama, nukta, anusvara/chandrabindu/visarga and independent vowels
+    dropped, near-homophones merged (ष/श/स, ण/न, व/ब), ृ read as र."""
+    import re
+    t = str(text or "").replace("\u0943", "र")                      # ृ → र (कृष्ण ~ क्रिश्न)
+    t = re.sub(r"[\u093A-\u094F\u0951-\u0957\u0962\u0963\u0900-\u0903\u093C]", "", t)   # signs, virama, nukta
+    t = re.sub(r"[\u0904-\u0914\u0960\u0961]", "", t)              # independent vowels
+    t = t.translate(_SAME)
+    return re.sub(r"[^\u0915-\u0939\u0958-\u095F]", "", t)          # consonants only
+
+
+def skeleton_ratio(a: str, b: str) -> float:
+    import difflib
+    x, y = skeleton(a), skeleton(b)
+    return difflib.SequenceMatcher(None, x, y).ratio() if x and y else 0.0

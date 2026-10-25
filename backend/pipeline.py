@@ -1192,6 +1192,8 @@ async def _tagline_clip(story, channel, opts, aid) -> Path | None:
     key = hashlib.sha256(f"{text}|{opts.get('voice_spec')}|{media.canvas()}".encode()).hexdigest()[:10]
     clip = MEDIA_ROOT / "tmp" / f"{aid}-tagline-{key}.mp4"
     if clip.exists():
+        await db.stories.update_one({"_id": aid}, {"$set": {"media.outro_sec": round(media.ffprobe_duration(clip) + 3.2, 1),
+                                                            "media.tagline": True}})
         return clip
     try:
         audio = MEDIA_ROOT / "tmp" / f"{aid}-tagline-{key}.wav"
@@ -1201,6 +1203,9 @@ async def _tagline_clip(story, channel, opts, aid) -> Path | None:
         png = MEDIA_ROOT / "tmp" / f"{aid}-tagline-{key}.png"
         await asyncio.to_thread(media.render_tagline_card, text, png)
         await media.make_voiced_card_clip(png, audio, clip)
+        # the final gate skips the designed ending (tagline + end card) when looking for frozen pictures / silence
+        await db.stories.update_one({"_id": aid}, {"$set": {"media.outro_sec": round(media.ffprobe_duration(clip) + 3.2, 1),
+                                                            "media.tagline": True}})
         return clip
     except Exception as e:  # a missing tagline must not lose the video; it is reported
         print(f"[pipeline] tagline clip failed for {aid}: {str(e)[:200]}", flush=True)
@@ -1692,7 +1697,7 @@ async def regenerate_segment(story_id: str, index: int, setp, kind: str = "all",
         await quality_gate(story_id, allow_repair=False)
 
 
-AUTO_REPAIR_MAX = int(os.environ.get("AUTO_REPAIR_MAX", "1"))
+AUTO_REPAIR_MAX = int(os.environ.get("AUTO_REPAIR_MAX", "2"))  # round 2 escalates the strategy (auto_repair)
 
 
 async def quality_gate(story_id: str, content_block: bool = False, allow_repair: bool = True) -> dict:
@@ -1763,6 +1768,24 @@ async def auto_repair(story_id: str, setp, repair: dict):
                     visual.append(i)
             except Exception as e:
                 print(f"[pipeline] auto-repair QC re-check of scene {i + 1} failed: {str(e)[:160]}", flush=True)
+    rnd = int(((await _load_story(story_id)).get("media") or {}).get("auto_repairs") or 1)
+    if rnd >= 2:
+        # escalation (owner 2026-10-25: "needs rework" must resolve itself): the same repair twice gives the same
+        # result. Round 2 speaks the line ~10 % slower in the SAME voice (a different voice mid-video would jar) and
+        # animates with a locked-off camera (strong moves made the clip model bring new people into the frame).
+        story = await _load_story(story_id)
+        chunks = (story.get("script") or {}).get("chunks") or []
+        opts = render_opts.resolve(story, await _load_channel(story))
+        for i in voice:
+            if i < len(chunks):
+                spec = str(chunks[i].get("voice") or opts.get("voice_spec") or "")
+                if spec.startswith("edge:") and "rate=" not in spec:
+                    chunks[i]["voice"] = spec + ("," if "@" in spec else "@") + "rate=-10%"
+        for i in visual:
+            if i < len(chunks):
+                chunks[i]["camera"] = "static"
+        await db.stories.update_one({"_id": story_id}, {"$set": {"script.chunks": chunks}})
+        print(f"[pipeline] auto-repair round {rnd} for {story_id}: escalated (slower narration {voice}, static camera {visual})", flush=True)
     n = len(visual) + len(voice)
     for k, (i, kind) in enumerate([(i, "visual") for i in visual] + [(i, "voice") for i in voice]):
         await setp(5 + int(85 * k / max(1, n)), f"Auto-repair {k + 1}/{n}: scene {i + 1} ({kind})")
@@ -1770,7 +1793,7 @@ async def auto_repair(story_id: str, setp, repair: dict):
             await regenerate_segment(story_id, i, setp, kind=kind, notes="automatic repair after the quality gate", gate=False)
         except Exception as e:
             print(f"[pipeline] auto-repair of scene {i + 1} failed: {str(e)[:200]}", flush=True)
-    await quality_gate(story_id, allow_repair=False)
+    await quality_gate(story_id, allow_repair=True)   # bounded by AUTO_REPAIR_MAX rounds (media.auto_repairs)
 
 
 async def apply_review_edits(story_id: str, notes: str, setp):
