@@ -24,7 +24,7 @@ const OP_HELP = {
 const OP_LABEL = { background_ref: "Library background" };
 
 // Director: per-scene control of framing, camera, sounds, motion re-takes, image edits and Smart Shot splitting.
-export default function DirectorPanel({ storyId, chunk, i, frame, disabled, isClip }) {
+export default function DirectorPanel({ storyId, chunk, i, frame, disabled, isClip, edits }) {
   const o = useOptions();
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -53,6 +53,8 @@ export default function DirectorPanel({ storyId, chunk, i, frame, disabled, isCl
   };
   const edit = () => run(() => api.post(`/stories/${storyId}/segments/${i}/regenerate`, { kind: "edit", edit: { op, prompt: prompt.trim(), box, asset_id: assetId } }),
     `Image edit (${op}) queued for scene ${i + 1} — character QC re-checks it`);
+  const undo = () => run(() => api.post(`/stories/${storyId}/segments/${i}/regenerate`, { kind: "edit", edit: { op: "undo" } }),
+    `Undo queued — scene ${i + 1} goes back to the image before the last edit`);
   const uploadMotion = (e) => {
     const f = e.target.files?.[0]; e.target.value = "";
     if (!f) return;
@@ -87,6 +89,21 @@ export default function DirectorPanel({ storyId, chunk, i, frame, disabled, isCl
   }
   return (
     <div data-testid={`director-panel-${i}`} className="mt-4 w-full space-y-4 rounded-xl border border-violet-500/25 bg-violet-950/10 p-4">
+      {Array.isArray(edits) && edits.length > 0 && (
+        <div data-testid={`director-edit-history-${i}`} className="rounded-lg border border-white/10 bg-black/20 p-2 text-[11px] text-slate-400">
+          <div className="mb-1 flex items-center justify-between font-semibold text-slate-300">
+            <span>Image edits on this scene ({edits.length})</span>
+            <Button data-testid={`director-undo-${i}`} size="sm" variant="outline" disabled={busy || disabled} onClick={undo}
+              className="h-6 border-white/15 px-2 text-[11px] text-slate-300">Undo last edit</Button>
+          </div>
+          {[...edits].reverse().slice(0, 5).map((e, k) => (
+            <div key={k}>
+              {String(e.at || "").replace("T", " ").slice(0, 16)} UTC · {e.op} · “{e.prompt}”
+              {k === 0 && e.prev_url && <> · <a className="text-violet-300 underline" href={`${MEDIA}${e.prev_url}?t=${encodeURIComponent(e.at || "")}`} target="_blank" rel="noreferrer">image before this edit</a></>}
+            </div>
+          ))}
+        </div>
+      )}
       <div className="flex items-center justify-between">
         <span className="flex items-center gap-2 text-sm font-semibold text-violet-200"><Clapperboard className="h-4 w-4" /> Director · scene {i + 1}
           {chunk.group !== undefined && chunk.group !== null && <span className="text-xs font-normal text-slate-400">· shot {Number(chunk.shot_index) + 1}/{chunk.shots_in_group}</span>}

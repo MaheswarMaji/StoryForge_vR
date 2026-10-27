@@ -22,6 +22,7 @@ from services import render_opts
 
 TOOL = os.environ.get("STUDIO_ASSETS_TOOL", "studio_storyforge_assets_v002/assets.py")  # v002 = Qwen-Image-2512 (2026-10-23); v001 = FLUX klein
 BATCH = int(os.environ.get("ASSET_BATCH", "4"))  # ~4 min: a video that starts waits at most this long
+TEXT_PHASE_MAX = 3  # pipeline.produce_video progress before its first GPU job (cast portraits = 5)
 PRIORITY = 9
 STYLE_ORDER = ["painterly_cinematic", "anime_2d", "amar_chitra_katha", "watercolor_storybook", "miniature", "pattachitra"]
 ASR_PY = Path.home() / "studio/runtime/envs/asr-v001/bin/python"
@@ -89,9 +90,11 @@ async def plan_all() -> list:
         for style in STYLE_ORDER:
             if have.get(style):
                 continue
-            chars.append({"key": key(style, "characters", c["_id"], 1), "style": style, "category": "characters",
+            v = 1 + int(c.get("face_redraws") or 0)  # a face redraw is a new job, not the cached look-alike
+            chars.append({"key": key(style, "characters", c["_id"], v), "style": style, "category": "characters",
                           "slug": c["_id"], "kind": "character", "subject": c.get("description", ""), "name": c.get("name", ""),
-                          "variant": 1, "char_id": c["_id"], "private": c.get("owner_id") != "standard"})
+                          "variant": v, "char_id": c["_id"], "private": c.get("owner_id") != "standard",
+                          "traits": c.get("face_traits_text") or ""})
     std_order = {f"std_{cid}": n for n, (cid, *_rest) in enumerate(__import__("services.character_catalog",
                                                                               fromlist=["STANDARD"]).STANDARD)}
     chars.sort(key=lambda it: (not it["private"], STYLE_ORDER.index(it["style"]) > 1, std_order.get(it["char_id"], -1)))
@@ -102,7 +105,7 @@ def prompt(it: dict) -> str:
     if it["kind"] == "character":
         from services.character_catalog import PORTRAIT
         body = PORTRAIT.format(name=it.get("name") or it["slug"], description=it["subject"].rstrip("."))
-        return f"{render_opts.ART_STYLES[it['style']]}{render_opts.FULL_BLEED}. {body}."
+        return f"{render_opts.ART_STYLES[it['style']]}{render_opts.FULL_BLEED}. {body}." + (f" {it['traits']}" if it.get("traits") else "")
     suffix = C.BACKGROUND_SUFFIX if it["kind"] == "background" else C.ELEMENT_SUFFIX
     return f"{render_opts.ART_STYLES[it['style']]}{render_opts.FULL_BLEED}. {it['subject'][0].upper()}{it['subject'][1:]}. {suffix}."
 
@@ -276,9 +279,30 @@ async def _likeness_audit(c: dict, style: str, portrait: Path):
                                                      f"portraits.{style}": {"$exists": True}}, {"portraits": 1})}
         pairs = await _to_thread(likeness.confusable, {c["_id"]: str(portrait), **{k: v for k, v in others.items() if v}})
         hits = [(b if a == c["_id"] else a, s) for a, b, s in pairs if c["_id"] in (a, b)]
-        await db.characters.update_one({"_id": c["_id"]}, {"$set": {f"lookalikes.{style}": hits}})
-        if hits:
-            print(f"[assets] look-alike portrait {c['_id']} ({style}): {hits}", flush=True)
+        # by face too (services/face_id): whole-image similarity missed two young men sharing one face (Yayati/Puru)
+        from services import cast_design, face_id
+        ports = {c["_id"]: str(portrait), **{k: v for k, v in others.items() if v}}
+        skip = {frozenset((c["_id"], o["_id"])) async for o in db.characters.find(
+            {"owner_id": c["owner_id"], "$or": [{"_id": c.get("age_of_lib") or "-"}, {"age_of_lib": c["_id"]}]}, {"_id": 1})}
+        face_hits = [(b if a == c["_id"] else a, s) for a, b, s in await _to_thread(face_id.confusable, ports, None, skip)
+                     if c["_id"] in (a, b)]
+        await db.characters.update_one({"_id": c["_id"]}, {"$set": {f"lookalikes.{style}": hits,
+                                                                    f"face_lookalikes.{style}": face_hits}})
+        if hits or face_hits:
+            print(f"[assets] look-alike portrait {c['_id']} ({style}): image {hits} face {face_hits}", flush=True)
+        if face_hits and c.get("owner_id") != "standard" and not c.get("face_redraws") and cast_design._human(c):
+            # owner 2026-10-26 "insist on independent characters": an owner character whose face repeats another's is
+            # redrawn ONCE with a face sheet avoiding the look-alike's traits (standard deities keep their canonical looks)
+            other = await db.characters.find_one({"_id": face_hits[0][0]}) or {}
+            cc = {"id": c["_id"], "description": c.get("description", "")}
+            text = cast_design.face_traits([cc], {other.get("_id", "-"): other.get("face_traits") or
+                                                  {"_g": cast_design.gender(other)}}).get(c["_id"], "")
+            portrait.unlink(missing_ok=True)
+            portrait.with_name(f"{portrait.stem}_cut.png").unlink(missing_ok=True)
+            await db.characters.update_one({"_id": c["_id"]}, {
+                "$set": {"face_traits": cc.get("face_traits"), "face_traits_text": text, "face_redraws": 1},
+                "$unset": {f"portraits.{style}": "", f"cutouts.{style}": ""}})
+            print(f"[assets] {c['_id']} ({style}) shares a face with {face_hits[0]} — redrawing with: {text}", flush=True)
     except Exception as e:
         print(f"[assets] likeness audit failed for {c.get('_id')}: {str(e)[:120]}", flush=True)
 
@@ -306,19 +330,29 @@ async def cutout_harvested(limit: int = 6) -> int:
 async def tick() -> dict:
     got = await ingest()
     await cutout_harvested()
-    from job_queue import background_allowed, calibration_pending
+    from job_queue import background_allowed
     if await paused() or not await background_allowed():
         return {"ingested": got, "submitted": None, "reason": "paused"}
-    if await calibration_pending():
-        return {"ingested": got, "submitted": None, "reason": "calibration render pending — calibration first"}
+    # a calibration render is a video job like any other below: in its CPU text phase the GPU is free (2026-10-26: the
+    # Savitri calibration render held the library for its whole fact-check/storyline phase with the GPU at 0 %)
     if await db.asset_batches.count_documents({"status": "submitted"}):
         return {"ingested": got, "submitted": None, "reason": "batch pending"}
     # videos first: a StoryForge render has CPU phases (QC, director, editor) between its GPU jobs — never squeeze a
-    # library batch into those gaps (2026-10-21: 27 batches delayed two renders by hours)
-    active = await db.jobs.count_documents({"type": {"$in": ["produce", "auto_repair", "segment_fix", "edit_request",
-                                                              "character_portrait"]}, "status": {"$in": ["queued", "running"]}})
-    if active:
-        return {"ingested": got, "submitted": None, "reason": f"{active} video job(s) active — videos first"}
+    # library batch into those gaps (2026-10-21: 27 batches delayed two renders by hours). The one exception is a render
+    # still in its text phase (fact check, storyline, virality tune, frame text: progress <= 3, before the cast portraits
+    # at 5): on the CPU that lasts 1-3 h with the GPU idle (2026-10-25/26). Its first GPU job is a priority-1 queue job and
+    # the stills launcher waits for a running batch, so it waits at most one 4-image batch (~4 min).
+    active = await db.jobs.find({"type": {"$in": ["produce", "auto_repair", "segment_fix", "edit_request", "improve",
+                                                   "character_portrait", "restage", "face_refs"]}, "status": {"$in": ["queued", "running"]}},
+                                {"type": 1, "status": 1, "progress": 1}).to_list(20)
+    text_phase = [j for j in active if j["type"] == "produce" and j["status"] == "running"
+                  and int(j.get("progress") or 0) <= TEXT_PHASE_MAX]
+    # renders run one at a time: a render queued behind a running one cannot start before it ends (and then starts in its
+    # own text phase), so it does not hold the GPU either (2026-10-26: Yayati queued behind Savitri stopped the library)
+    if any(j["type"] == "produce" and j["status"] == "running" for j in active):
+        active = [j for j in active if not (j["type"] == "produce" and j["status"] == "queued")]
+    if len(text_phase) < len(active):
+        return {"ingested": got, "submitted": None, "reason": f"{len(active)} video job(s) active — videos first"}
     # ...nor into the minutes between a failed/cancelled render and its retry (2026-10-23: a library batch started in
     # that gap held 12.5 GB and the retried render's stills ran out of GPU memory)
     from datetime import datetime, timedelta

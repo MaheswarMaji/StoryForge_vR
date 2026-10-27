@@ -108,6 +108,15 @@ async def check_queue(db):
     if paused:
         return comp("job_queue", AMBER if queued else GREEN,
                     f"queue PAUSED by an admin — {len(queued)} job(s) waiting" if queued else "queue paused, nothing waiting", **detail)
+    lock = (await db.settings.find_one({"key": "production_lock"})) or {}
+    if queued and not running and oldest_q > 15 and lock.get("locked"):
+        # held by the owner's production lock, not a dead worker (2026-10-25 the alert said "no worker" for 5 h)
+        allow = list(lock.get("allow") or [])
+        from job_queue import GENERATION_JOBS
+        held = [j for j in queued if j.get("ref_id") not in allow and j["type"] in GENERATION_JOBS]
+        if held:
+            return comp("job_queue", AMBER, f"{len(held)} job(s) held by the production lock for {oldest_q:.0f} min"
+                        + ("" if lock.get("background") else " — background mode is off"), **detail)
     if queued and not running and oldest_q > 15:
         return comp("job_queue", RED, f"{len(queued)} job(s) waiting {oldest_q:.0f} min but no worker is running them", **detail)
     return comp("job_queue", GREEN, f"{len(running)} running, {len(queued)} queued", **detail)
@@ -215,6 +224,26 @@ async def check_models():
     return comp("local_ai", GREEN, f"Ollama + {studio_video.clip_model()} clip model ready")
 
 
+async def check_voice():
+    """Edge neural voices (the channel's Hindi narrators) — 2026-10-26: the network's transparent Squid proxy could not
+    reach speech.platform.bing.com and answered the TLS handshake with a plain-text 503; the voice router fell back to
+    Kokoro for one Yayati scene. A real TLS handshake, as edge_tts makes it."""
+    import socket
+    import ssl
+
+    def probe():
+        ctx = ssl.create_default_context()
+        with socket.create_connection(("speech.platform.bing.com", 443), timeout=8) as raw:
+            with ctx.wrap_socket(raw, server_hostname="speech.platform.bing.com"):
+                return True
+    try:
+        await asyncio.to_thread(probe)
+        return comp("edge_voices", GREEN, "speech.platform.bing.com reachable")
+    except Exception as e:
+        return comp("edge_voices", RED, f"Edge voices unreachable ({str(e)[:90]}) — new narration falls back to Kokoro; "
+                    "the final gate re-voices those scenes once Edge is back")
+
+
 def check_disk():
     free = shutil.disk_usage("/").free / 2**30
     if free < 20:
@@ -227,7 +256,7 @@ def check_disk():
 # ---------- run ----------
 async def snapshot(db) -> dict:
     parts = await asyncio.gather(check_api(), check_site(), check_db(db), check_queue(db), check_renders(db),
-                                 check_review(db), check_models(), check_assets(db), check_video_quality(db),
+                                 check_review(db), check_models(), check_assets(db), check_video_quality(db), check_voice(),
                                  return_exceptions=True)
     comps = []
     for p in parts:
@@ -339,6 +368,10 @@ async def _pipeline_events(db, last_ts):
 
 
 HEAL_MINUTES = int(os.environ.get("HEALTH_SELF_HEAL_MINUTES", "120"))
+ORPHAN_MINUTES = int(os.environ.get("HEALTH_ORPHAN_MINUTES", "45"))
+# a job the owner paused (paused_owner) or the series gate holds (held_series) still belongs to its story — the orphan
+# sweep marked the paused Arjuna render "failed" (2026-10-27)
+LIVE_JOB_STATUSES = ["queued", "running", "paused_owner", "held_series"]
 
 
 async def self_heal(db):
@@ -346,17 +379,17 @@ async def self_heal(db):
     with no progress for HEAL_MINUTES gets ONE API restart (the job re-queues with the same id; cached stills/clips
     survive). If the same job stalls again, its story is set aside (needs_rework, reason recorded) and the job
     cancelled, so the one-at-a-time autopilot moves on to the next story. Every action goes to Telegram."""
-    # a story left "rendering" with no job behind it (a cancelled/killed job) is closed after 6 h — 8 such stories
-    # from September were still "rendering" on 2026-10-23
+    # a story left "rendering" with no job behind it (a cancelled/killed job) is closed — 8 such stories from September
+    # were still "rendering" on 2026-10-23. Was 6 h; 2026-10-25 such a story held the calibration lock for all of it.
     from datetime import timedelta
-    async for st in db.stories.find({"status": "rendering", "updated_at": {"$lt": _now() - timedelta(hours=6)}},
+    async for st in db.stories.find({"status": "rendering", "updated_at": {"$lt": _now() - timedelta(minutes=ORPHAN_MINUTES)}},
                                     {"title_english": 1, "stage": 1}):
-        if not await db.jobs.count_documents({"ref_id": st["_id"], "status": {"$in": ["queued", "running"]}}):
+        if not await db.jobs.count_documents({"ref_id": st["_id"], "status": {"$in": LIVE_JOB_STATUSES}}):
             await db.stories.update_one({"_id": st["_id"]}, {"$set": {
-                "status": "failed", "error": "render state orphaned: no job has been running for it for 6 h",
+                "status": "failed", "error": f"render state orphaned: no job has been running for it for {ORPHAN_MINUTES} min",
                 "stage": f"Orphaned at: {str(st.get('stage') or '')[:80]}"}})
             await _event(db, "SELF_HEAL", f"closed orphaned render state of {st.get('title_english') or st['_id']}")
-    for j in await db.jobs.find({"status": "running", "type": {"$in": ["produce", "auto_repair"]}}).to_list(10):
+    for j in await db.jobs.find({"status": "running", "type": {"$in": ["produce", "auto_repair", "restage"]}}).to_list(10):
         idle = _mins(j.get("heartbeat_at") or j.get("started_at"))
         if idle < HEAL_MINUTES:
             continue
@@ -394,7 +427,45 @@ async def check():
     await _pipeline_events(db, prev.get("checked_at"))
     await db.settings.update_one({"key": "health"}, {"$set": {**snap, "since": since}}, upsert=True)
     await self_heal(db)
+    await revoice_when_edge_back(db, snap)
     print(json.dumps({"overall": snap["overall"], "components": {c["name"]: c["status"] for c in snap["components"]}}))
+
+
+async def revoice_when_edge_back(db, snap):
+    """Edge outages (2026-10-26: the network proxy dropped speech.platform.bing.com for hours) leave scenes voiced by the
+    Kokoro fallback; the final gate holds them (voice_engine). Once Edge answers again, each held/in-review video gets
+    ONE voice-only repair of exactly those scenes (at most every 6 h per story). Approved/published videos are not touched."""
+    if not any(c["name"] == "edge_voices" and c["status"] == GREEN for c in snap["components"]):
+        return
+    from job_queue import enqueue
+    from services.ocr import MEDIA_ROOT
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    queued = []
+    async for st in db.stories.find({"status": {"$in": ["needs_rework", "in_review"]},
+                                     "updated_at": {"$gte": now - timedelta(days=3)}},  # current work, not old leftovers
+                                    {"script.chunks.voice": 1, "title_english": 1, "media.revoice_requested_at": 1}):
+        last = (st.get("media") or {}).get("revoice_requested_at")
+        if last and (now - last).total_seconds() < 6 * 3600:
+            continue
+        if await db.jobs.count_documents({"ref_id": st["_id"], "status": {"$in": LIVE_JOB_STATUSES}}):
+            continue
+        chunks = (st.get("script") or {}).get("chunks") or []
+        aud = MEDIA_ROOT / "audio" / st["_id"]
+        voiced = [i for i in range(len(chunks)) if (aud / f"{i:02d}.mp3").exists()]
+        asked = any(str(c.get("voice") or "").startswith("edge:") for c in chunks)
+        if not (asked or any((aud / f"{i:02d}.mp3.words.json").exists() for i in voiced)):
+            continue
+        redo = [i for i in voiced if not (aud / f"{i:02d}.mp3.words.json").exists()
+                and (not asked or str(chunks[i].get("voice") or "").startswith("edge:") or not chunks[i].get("voice"))]
+        if not redo:
+            continue
+        await enqueue("auto_repair", st["_id"], f"Re-voice {len(redo)} scene(s) with Edge (Edge reachable again)",
+                      {"repair": {"voice": redo}})
+        await db.stories.update_one({"_id": st["_id"]}, {"$set": {"media.revoice_requested_at": now}})
+        queued.append(f"{(st.get('title_english') or st['_id'])[:40]}: scenes {[i + 1 for i in redo]}")
+    if queued:
+        telegram("🔊 Edge voices are back — re-voicing fallback scenes:\n" + "\n".join(queued))
+        await _event(db, "SELF_HEAL", "Edge re-voice queued: " + "; ".join(queued)[:400])
 
 
 async def digest():

@@ -82,7 +82,7 @@ class Story(BaseDocument):
     page_start: int = 0
     page_end: int = 0
     category: str = ""
-    characters: List[Dict[str, str]] = []
+    characters: List[Dict[str, Any]] = []  # 2026-10-26: aliases (list), face traits, life-stage fields
     setting: str = ""
     conflict: str = ""
     twist: str = ""

@@ -619,6 +619,30 @@ async def run_ffmpeg(*args):
         raise RuntimeError(f"ffmpeg failed: {err.decode()[-600:]}")
 
 
+def frame_size(path: Path) -> tuple:
+    out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
+                          "-of", "csv=p=0", str(path)], capture_output=True, text=True, check=True)
+    w, h = out.stdout.strip().split(",")[:2]
+    return int(w), int(h)
+
+
+async def watermark(video: Path, logo: Path, width_frac: float = 0.09, opacity: float = 0.65,
+                    position: str = "top_right", margin_frac: float = 0.02):
+    """Stamp the channel logo (transparent PNG) on every frame, in place (owner 2026-10-26: copyright protection against
+    re-posting). Sized to the frame width so 16:9 and 9:16 get the same look; audio is copied untouched."""
+    w, h = frame_size(video)
+    lw = max(48, int(w * width_frac)) // 2 * 2
+    m = max(8, int(min(w, h) * margin_frac))
+    x = {"top_right": f"W-w-{m}", "bottom_right": f"W-w-{m}", "top_left": f"{m}", "bottom_left": f"{m}"}[position]
+    y = {"top_right": f"{m}", "top_left": f"{m}", "bottom_right": f"H-h-{m}", "bottom_left": f"H-h-{m}"}[position]
+    tmp = Path(str(video) + ".wm.mp4")
+    await run_ffmpeg("ffmpeg", "-y", "-i", str(video), "-i", str(logo), "-filter_complex",
+                     f"[1:v]scale={lw}:-1,format=rgba,colorchannelmixer=aa={opacity:.2f}[wm];[0:v][wm]overlay={x}:{y}:format=auto",
+                     "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+                     "-c:a", "copy", "-movflags", "+faststart", str(tmp))
+    os.replace(tmp, video)
+
+
 async def concat_clips(clips, out: Path, transition: float = 0.0, grade: str = ""):
     """Join scene clips. transition > 0: video dissolve + audio crossfade of that length at every boundary (inside each
     scene's ~0.6 s silent tail, so narration never overlaps)."""

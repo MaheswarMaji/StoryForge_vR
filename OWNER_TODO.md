@@ -15,6 +15,17 @@ Things only you can do (dashboards, accounts, decisions). Tick them off as you g
   local models. Top up or raise the quota if you want Gemini back in the loop.
 - [ ] **fal has no credit** — cloud clips fall back to the local GPU (owner decision 2026-10-22 stands).
 
+## Daily upload (2026-10-26)
+- [ ] **Approve each finished video** (status *Awaiting review* → Approve). Approved videos go to the channel
+  automatically, one a day at **07:00 IST**, oldest approval first. Telegram tells you the link, an error, or that
+  nothing was approved. Savitri and Yayati are rendering now (target: both ready for review by 27 Oct morning).
+- [ ] **Kapila series (5 parts, imported 2026-10-26):** look at the new character portraits in the app's character
+  library (Kardama Muni, Devahuti, Svayambhuva Manu, Shatarupa, Baby Kapila, Lord Kapila) before part 1 renders — all
+  five parts reuse them. Then approve the parts in order; they upload one a day at 07:00.
+- [ ] **Custom thumbnails fail with 403** on every upload (YouTube shows an auto-frame). The channel must be
+  phone-verified for custom thumbnails: YouTube Studio → Settings → Channel → Feature eligibility.
+- [ ] **Garuda was uploaded twice** on 25 Oct (`PMdQl1T0upk` and `QhIWpKdX0tg`) — delete one in YouTube Studio.
+
 ## Blocking / risky
 - [ ] **Recreate the Caddyfile** at `/home/siddhesh/apps/storyforge/Caddyfile`. The running Caddy
   (port 18080) works from a config loaded before the file was deleted; any reboot or Caddy

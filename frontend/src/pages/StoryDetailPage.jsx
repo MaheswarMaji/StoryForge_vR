@@ -14,7 +14,6 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from "@/components/ui/accordion";
-import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { toast } from "sonner";
 import { StoryEngineControls, GenerationDiagnostics, StudioStoryPanel } from '../components/MediaEngines';
 
@@ -352,7 +351,7 @@ function SegmentRow({ chunk, i, media, editing, drafts, setDraft, regen, busy, s
               <Button data-testid={`regenerate-segment-visual-button-${i}`} size="sm" variant="outline" className="border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/10" disabled={busy} onClick={() => regen(i, "visual")}>
                 <Sparkles className="mr-1.5 h-3.5 w-3.5" /> Image / clip
               </Button>
-              <DirectorPanel storyId={storyId} chunk={chunk} i={i} frame={media.frames?.[i]} disabled={busy} isClip={isClip} />
+              <DirectorPanel storyId={storyId} chunk={chunk} i={i} frame={media.frames?.[i]} disabled={busy} isClip={isClip} edits={media.image_edits?.[i]} />
             </div>
           </div>
         </div>
@@ -452,32 +451,20 @@ function ResultsGrid({ story, media }) {
   );
 }
 
+// Story-wide "Request Edits" was removed (owner 2026-10-27): a free-text note let a model pick the scenes and fields to
+// change, and on Yayati it rewrote 8 unrelated scenes. Fixes go through the director on the segment itself.
 function ReviewBar({ story, busy, review }) {
-  const [notes, setNotes] = useState("");
-  const [open, setOpen] = useState(false);
   return (
     <div data-testid="review-bar" className="card-glow flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-purple-500/25 bg-purple-950/20 p-6">
       <div>
         <h3 className="font-display text-lg font-semibold text-purple-200">Human Review</h3>
-        <p className="text-xs text-slate-400">Approve to mark ready for upload, or send back with notes</p>
+        <p className="text-xs text-slate-400">Approve to mark ready for upload. To change a scene, use the director on that segment.</p>
         {story.review_notes && <p className="mt-2 max-w-xl text-xs italic text-yellow-300">“{story.review_notes}”</p>}
       </div>
       <div className="flex flex-wrap gap-3">
         <Button data-testid="review-approve-button" disabled={busy} className="bg-emerald-500 font-semibold text-[#090A0F] hover:bg-emerald-400" onClick={() => review("approve")}>
           <CheckCircle2 className="mr-2 h-4 w-4" /> Approve for Upload
         </Button>
-        <Dialog open={open} onOpenChange={setOpen}>
-          <DialogTrigger asChild>
-            <Button data-testid="review-request-edits-button" disabled={busy} variant="outline" className="border-amber-500/40 text-amber-300 hover:bg-amber-500/10">
-              <Wand2 className="mr-2 h-4 w-4" /> Request Edits
-            </Button>
-          </DialogTrigger>
-          <DialogContent className="border-amber-500/20 bg-[#12141F]">
-            <DialogHeader><DialogTitle className="font-display text-amber-300">Request Edits</DialogTitle></DialogHeader>
-            <Textarea data-testid="edit-notes-input" value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="e.g. segment 3 visual shows the wrong character; slow down the climax narration…" className="border-white/10 bg-black/30 text-slate-200" rows={4} />
-            <Button data-testid="submit-edit-request-button" disabled={!notes.trim()} onClick={async () => { await review("request_edits", notes.trim()); setNotes(""); setOpen(false); }} className="bg-amber-500 font-semibold text-[#090A0F] hover:bg-amber-400">Submit</Button>
-          </DialogContent>
-        </Dialog>
         <Button data-testid="review-reject-button" disabled={busy} variant="outline" className="border-rose-500/40 text-rose-300 hover:bg-rose-500/10" onClick={() => review("reject", "Rejected by reviewer")}>
           <XCircle className="mr-2 h-4 w-4" /> Reject
         </Button>
@@ -534,7 +521,7 @@ export default function StoryDetailPage() {
         await api.post(`/stories/${id}/review`, { action, notes: "Approved despite character QC flags (checked by reviewer)", accept_qc: true });
       } else { throw e; }
     }
-    toast.success(action === "request_edits" ? "Edit request queued — the studio will apply your notes" : `Review recorded: ${action.replace("_", " ")}`);
+    toast.success(`Review recorded: ${action.replace("_", " ")}`);
   });
   const improve = () => act(() => api.post(`/stories/${id}/improve`).then(() => toast.success("Improvement Coach queued — targeted edits, kept only if the score improves")));
   const stopRender = () => act(() => api.post(`/stories/${id}/stop`).then(() => toast.success("Render stopped — completed segments are kept")));

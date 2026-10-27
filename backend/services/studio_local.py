@@ -624,6 +624,23 @@ async def _cancelled(ctx: dict) -> bool:
     return bool(is_cancelled(job_id) or (local or {}).get("status") == "cancelled")
 
 
+_BUSY = [0.0, 0.0]  # [checked at (monotonic), newest progress.json mtime of any stills run]
+
+
+def _stills_busy_mtime() -> float:
+    """Newest progress.json of ANY stills run, every story. batch.py waits for one global orchestrator lock and writes
+    WAITING_FOR_STUDIO once, so a run queued behind another 24-scene batch (~60 min) saw no progress of its own and
+    failed after studio_timeout_seconds — Vishwamitra 2026-10-27 (S006, S010) and earlier QC re-renders. A hung GPU
+    holder stops updating too, so the stall timeout still fires."""
+    now = time.monotonic()
+    if now - _BUSY[0] >= 30:
+        newest = 0.0
+        for p in (paths()[0] / "projects").glob("*/stills_v*/run_*/*/progress.json"):
+            newest = max(newest, _mtime(p))
+        _BUSY[:] = [now, newest]
+    return _BUSY[1]
+
+
 async def _wait_for(launch: Launch, response_path: Path, scene_id: str, config, ctx: dict):
     poll, stall = max(1, config.studio_poll_seconds), config.studio_timeout_seconds
     seen, last_progress = -1, time.monotonic()
@@ -662,9 +679,14 @@ async def _wait_for(launch: Launch, response_path: Path, scene_id: str, config, 
             _mtime(Path(response_path).parent / "progress.json"),
             _mtime(launch.log_path),
             _mtime(Path(response_path).parent.parent / "queue_progress.json"),
+            # queued behind another stills run (one GPU lock for every story): that run's progress counts as ours
+            _stills_busy_mtime() if stage == "QUEUED" else 0.0,
         )
         if progress != seen:
             seen, last_progress = progress, time.monotonic()
+            if ctx.get("job_id"):  # a long queue wait is not a stuck job (health self-heal reads heartbeat_at)
+                from job_queue import now as _queue_now
+                await db.jobs.update_one({"_id": ctx["job_id"]}, {"$set": {"heartbeat_at": _queue_now()}})
         if time.monotonic() - last_progress > stall:
             raise ProviderFailure(
                 f"No Studio progress for {stall}s (scene {scene_id}, stage {stage}). "
@@ -794,6 +816,17 @@ def _pid_alive(pid) -> bool:
         return True
     except (OSError, TypeError, ValueError):
         return False
+
+
+def any_stills_alive() -> bool:
+    """Some story's stills worker is running. Its ComfyUI lives outside the studio queue (own port, own launch), so
+    queue-based "is the GPU idle?" checks cannot see it (2026-10-26: a portrait job in another process stopped Savitri's
+    stills ComfyUI as "idle" and failed the render with Connection refused)."""
+    for jf in (paths()[0] / "projects").glob("storyforge_*/stills_v*/run_*/jobs/*.json"):
+        st = _read_json(jf) or {}
+        if any(_pid_alive(st.get(k)) for k in ("worker_pid", "supervisor_pid") if st.get(k)):
+            return True
+    return False
 
 
 def stills_alive(story_id: str) -> bool:

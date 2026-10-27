@@ -521,19 +521,24 @@ async def regenerate_chunk(story: dict, channel: dict, index: int):
     current = chunks[index]
     previous = chunks[index - 1] if index > 0 else {}
     following = chunks[index + 1] if index + 1 < len(chunks) else {}
-    prompt = f"""Rewrite only segment {index + 1} of this short vertical video script.
+    aspect = ((story.get("render") or {}).get("aspect") or "16:9")
+    # only the fields a writer needs — the storyboard / still-prompt / motion internals were noise (2026-10-27)
+    slim = lambda c: {k: c.get(k) for k in ("voiceover", "visual", "cast", "beat", "speaker") if c.get(k) not in (None, "")}
+    prompt = f"""Rewrite only segment {index + 1} of this video script ({aspect}).
 
 Keep the story facts, beat ({current.get('beat', 'story')}), language, recurring characters, and continuity intact.
 Make the narration natural to speak in about 8-12 seconds. Make the visual reveal a specific cinematic moment rather than repeating the narration.
 Return ONLY JSON with exactly these string fields: voiceover, visual, video_prompt, cast (array of visible character IDs for this scene — empty array [] for environment-only).
-The video_prompt must be a detailed English prompt for a high-quality 9:16 image/video frame: clear subject, action, setting, lighting, mood, anatomy, composition, no text, no watermark.
+The video_prompt must be a detailed English prompt for a high-quality {aspect} image/video frame: clear subject, action, setting, lighting, mood, anatomy, composition, no text, no watermark.
 
 CHANNEL: {json.dumps({k: channel.get(k) for k in ('name', 'language', 'tone', 'is_kids')}, ensure_ascii=False)}
 CHARACTER SHEET: {(story.get('character_sheet') or {}).get('anchor', '')[:1800]}
-PREVIOUS SEGMENT: {json.dumps(previous, ensure_ascii=False, default=str)}
-CURRENT SEGMENT: {json.dumps(current, ensure_ascii=False, default=str)}
-NEXT SEGMENT: {json.dumps(following, ensure_ascii=False, default=str)}"""
-    data = await ask_json(SCRIPT_SYSTEM, prompt, session=f"segment-script-{index}")
+PREVIOUS SEGMENT: {json.dumps(slim(previous), ensure_ascii=False, default=str)}
+CURRENT SEGMENT: {json.dumps(slim(current), ensure_ascii=False, default=str)}
+NEXT SEGMENT: {json.dumps(slim(following), ensure_ascii=False, default=str)}"""
+    # the writing model, like the script itself: "segment-script-<n>" never matched CREATIVE_SESSIONS, so the director's
+    # rewrite ran on the small fallback model and came back incomplete (director check 2026-10-27)
+    data = await ask_json(SCRIPT_SYSTEM, prompt, session="segment-script")
     if isinstance(data, dict) and "cast" in data:
         from services.pipeline_guard import as_string_list
         data["cast"] = as_string_list(data.get("cast"))
@@ -826,7 +831,7 @@ async def story_flow_check(story: dict) -> dict:
     # the source's event list came out differently each time. The events are extracted once per source and cached;
     # the scene labelling runs twice and only problems found in BOTH runs count.
     src = str(story.get("source_text") or "")[:3000]
-    key = hashlib.sha256(src.encode()).hexdigest()[:16]
+    key = hashlib.sha256((FLOW_EVENTS_VERSION + src).encode()).hexdigest()[:16]
     cached = (story.get("flow_events") or {}) if isinstance(story.get("flow_events"), dict) else {}
     if cached.get("key") == key and len(cached.get("events") or []) >= 3:
         events = cached["events"]
@@ -835,6 +840,8 @@ async def story_flow_check(story: dict) -> dict:
 {src}
 
 List the 8-16 key events of this story in the order they happen, each as a short English phrase (max 8 words).
+Only concrete happenings: an action, a decision, an encounter, a consequence. Do NOT list the moral, theme or lesson
+("wit conquers death", "devotion is rewarded") — that is commentary, not an event.
 When something happens several times (three boons, three tests, a repeated pursuit), list EACH occurrence as its own event
 ("Yama grants the first boon", "Yama grants the second boon") — they are steps of the story, not repeats.
 Return ONLY JSON: {{"events": ["...", "..."]}}""", system="You extract story structure precisely. JSON only.",
@@ -845,44 +852,192 @@ Return ONLY JSON: {{"events": ["...", "..."]}}""", system="You extract story str
             await db.stories.update_one({"_id": story["_id"]}, {"$set": {"flow_events": {"key": key, "events": events}}})
     if len(events) < 3:
         return {"ok": True, "problems": [], "skipped": "could not extract the source's events"}
-    numbered = "\n".join(f"{k + 1}. {e}" for k, e in enumerate(events))
-    lines = "\n".join(f"{i + 1}. {c.get('voiceover', '')}" for i, c in enumerate(chunks))
-    runs = []
-    for _ in range(2):
-        tg = await director.ask(f"""KEY EVENTS (numbered, in story order):
-{numbered}
+    # events are LETTERED and the answer is an enum: numbered events beside numbered scenes, the labeller drifted into
+    # scene numbers half-way (tags up to 19 for 11 events) and the out-of-range tags were silently dropped, hiding a
+    # retold climax (calibration 2026-10-26)
+    letters = "ABCDEFGHIJKLMNOP"[:len(events)]
+    lettered = "\n".join(f"{letters[k]}. {e}" for k, e in enumerate(events))
 
-SCENES (narration, in the order the video plays):
+    async def label(lo: int, hi: int):
+        lines = "\n".join(f"{i + 1}. {chunks[i].get('voiceover', '')}" for i in range(lo, hi))
+        tg = await director.ask(f"""KEY EVENTS (lettered, in story order):
+{lettered}
+
+SCENES {lo + 1}-{hi} of {len(chunks)} (narration, in the order the video plays):
 {lines}
 
-For EVERY scene give the number of the key event it narrates, or 0 if it narrates none of them (an opening question,
-general commentary, a lesson or a call to follow). Return ONLY JSON: {{"tags": [one integer per scene, {len(chunks)} in total]}}""",
+For EVERY scene give the letter of the key event it narrates, or "-" if it narrates none of them (an opening question,
+general commentary, a lesson or a call to follow). Return ONLY JSON: {{"tags": [one letter or "-" per scene, {hi - lo} in total]}}""",
                                 system="You label scenes precisely. JSON only.",
-                                schema={"type": "object", "required": ["tags"], "properties": {"tags": {"type": "array", "items": {"type": "integer"}}}},
+                                schema={"type": "object", "required": ["tags"], "properties": {"tags": {
+                                    "type": "array", "items": {"type": "string", "enum": [*letters, "-"]}}}},
                                 local_session="story-flow")
-        t_ = [int(t) if str(t).lstrip("-").isdigit() else 0 for t in tg.get("tags") or []]
-        if len(t_) == len(chunks):
+        t_ = [letters.index(t) + 1 if isinstance(t, str) and len(t) == 1 and t in letters else 0 for t in tg.get("tags") or []]
+        return t_ if len(t_) == hi - lo else None
+
+    # long scripts are labelled in parts: Garuda's 59 scenes came back with the wrong count, the check was skipped and the
+    # video shipped with "storyline check did not run" (2026-10-25); a part that comes back wrong is asked once more
+    step = len(chunks) if len(chunks) <= 24 else 20
+    runs = []
+    for _ in range(2):
+        t_ = []
+        for lo in range(0, len(chunks), step):
+            hi = min(len(chunks), lo + step)
+            part = await label(lo, hi) or await label(lo, hi)
+            if part is None:
+                t_ = None
+                break
+            t_ += part
+        if t_:
             runs.append(t_)
     if not runs:
         return {"ok": True, "problems": [], "skipped": "scene labels unreadable", "events": events}
     found = [_flow_problems(t_, events) for t_ in runs]
-    sig = lambda p: (p["type"], tuple(p["scenes"]))
+    # a "missing" problem has no scenes: without its event in the signature, two runs missing DIFFERENT events "agreed"
+    # a retold section matches on where it starts (the two runs may end it a scene apart)
+    sig = lambda p: (p["type"], p["detail"] if p["type"] == "missing" else
+                     p["scenes"][0] if p["type"] == "retold_section" else tuple(p["scenes"]))
     agreed = [p for p in found[0] if len(found) == 1 or sig(p) in {sig(q) for q in found[1]}]
-    return {"ok": not agreed, "problems": agreed, "events": events, "tags": runs[0], "runs": len(runs)}
+    notes = [p for p in agreed if p.get("minor")]
+    blocking = [p for p in agreed if p["type"] == "retold_section"]
+    ask = [p for p in agreed if not p.get("minor") and p["type"] != "retold_section"]
+    dismissed = []
+    if ask:
+        ask, dismissed = await _confirm_flow_problems(chunks, events, ask)
+    problems = blocking + ask
+    return {"ok": not problems, "problems": problems, "notes": notes, "dismissed": dismissed, "events": events,
+            "tags": runs[0], "runs": len(runs)}
+
+
+FLOW_EVENTS_VERSION = "v2"  # v2 2026-10-26: concrete happenings only — a moral "event" matched every reflective line
+
+
+_RELATIONS = """    "retold"      — the later scene narrates again a happening the earlier scene already narrated, even reworded,
+                    expanded or with added detail
+    "next_step"   — something NEW happens in the later scene: a further round of an action (another boon, request,
+                    test), the next step of a journey, a new speech or event
+    "consequence" — the later scene is a result of, or a reaction to, the earlier one"""
+
+
+async def _confirm_flow_problems(chunks: list, events: list, problems: list) -> tuple:
+    """Repeat and missing candidates (retold sections block without asking; single step-backs are notes). Event tags
+    over-report: the source is a few lines, the script tells the scripture in full. 2026-10-25 Savitri: the source's
+    "Yama offered several boons" became ONE event, so the three boon rounds (sight, kingdom, a hundred sons for her
+    father) read as 'repeated' six times and a correct script was rejected three times, holding the line ~8 h.
+    Same rule as the labelling — the LLM extracts, code judges — and, like it, two views must agree:
+      repeat  — how the later scene relates to the earlier one, read once in the whole script and once as the two scenes
+                alone; cleared only when BOTH call it a new step or a consequence. Calibration 2026-10-26 (gemma3:27b):
+                Savitri's 7 boon-cycle candidates → 1 left ([25, 27], one view said "retold"), which costs a 3-scene
+                targeted rewrite; a whole-script rejection needs problems spread wider than that fix can reach
+      missing — which scene tells the event (searching is lenient: it named "entered the cave" for a deleted kick), then
+                that ONE scene alone: does it show the event? A defect unless both say it is told.
+    Asked "defect or fine?" instead, gemma3:27b called Yama's realisation "the result of that same request — defect"
+    although results were listed as fine. Unreadable answers keep the problem. Returns (confirmed, dismissed)."""
+    from services import director
+    text = lambda n: chunks[n - 1].get("voiceover", "")
+    lines = "\n".join(f"{i + 1}. {c.get('voiceover', '')}" for i, c in enumerate(chunks))
+    rep = {k: p["scenes"] for k, p in enumerate(problems) if p["type"] == "repeated" and len(p.get("scenes") or []) == 2}
+    mis = {k: p.get("detail", "").replace("never tells ", "") for k, p in enumerate(problems) if p["type"] == "missing"}
+
+    async def ask(intro: str, questions: dict, item: dict, example: str) -> dict:
+        """questions {problem index: text}, numbered 1..n here (numbered by problem index, the model wrote scene
+        numbers into "q"); answers come back keyed by problem index."""
+        keys = list(questions)
+        body = "\n".join(f"Q{n + 1}. {questions[k]}" for n, k in enumerate(keys))
+        try:
+            r = await director.ask(f'{intro}\n{body}\n\nReturn ONLY JSON: {{"answers": [{example}, ...one per question, '
+                                   f'Q1 to Q{len(keys)}]}}', system="You read stories precisely. JSON only.",
+                                   local_session="story-flow",
+                                   schema={"type": "object", "required": ["answers"], "properties": {"answers": {
+                                       "type": "array", "items": {"type": "object", "required": ["q", *item],
+                                                                  "properties": {"q": {"type": "integer"}, **item}}}}})
+        except Exception as e:
+            print(f"[flow] confirmation unreadable ({str(e)[:120]}) — problems stand", flush=True)
+            r = {}
+        got = {int(a.get("q") or 0): a for a in r.get("answers") or [] if isinstance(a, dict)}
+        return {k: got.get(n + 1) or {} for n, k in enumerate(keys)}
+
+    fine = {}
+    if rep:
+        rel = {"relation": {"type": "string", "enum": ["retold", "next_step", "consequence"]}}
+        whole = await ask(f"SCENES (narration, in the order the video plays):\n{lines}\n\nFor each question give "
+                          f'"relation" as exactly one of\n{_RELATIONS}',
+                          {k: f"How does scene {b} relate to scene {a}?" for k, (a, b) in rep.items()},
+                          rel, '{"q": 1, "relation": "next_step"}')
+        pair = await ask(f'For each question give "relation" (how the LATER scene relates to the EARLIER one) as exactly '
+                         f"one of\n{_RELATIONS}",
+                         {k: f"\n  EARLIER SCENE: {text(a)}\n  LATER SCENE: {text(b)}" for k, (a, b) in rep.items()},
+                         rel, '{"q": 1, "relation": "next_step"}')
+        for k, (a, b) in rep.items():
+            r = [v[k].get("relation") for v in (whole, pair)]
+            if all(x in ("next_step", "consequence") for x in r):
+                fine[k] = f"scene {b} is a {r[0].replace('_', ' ')} of scene {a}"
+    if mis:
+        found = await ask(f"SCENES (narration, in the order the video plays):\n{lines}\n\nFor each question give \"scene\": "
+                          f"the number of the scene that narrates the event, even in other words; 0 if no scene does.",
+                          mis, {"scene": {"type": "integer"}}, '{"q": 1, "scene": 7}')
+        placed = {k: int(found[k].get("scene") or 0) for k in mis}
+        placed = {k: n for k, n in placed.items() if 1 <= n <= len(chunks)}
+        if placed:
+            # "a related moment is not showing it" alone made it pedantic: "ages passed, Muchukunda slept in deep sleep"
+            # was judged not to show "Muchukunda falls into deep sleep" (calibration 2026-10-26)
+            shows = await ask("For each question: does the SCENE tell that the EVENT happens or has happened (true) — the "
+                              "same fact in any words, tense or form (a state like 'he slept' counts for 'he falls asleep')? "
+                              "Or does it tell a DIFFERENT moment of the story — what led up to it, a plan, a step before "
+                              "it (false)?",
+                              {k: f"\n  SCENE: {text(n)}\n  EVENT: {mis[k]}" for k, n in placed.items()},
+                              {"shows": {"type": "boolean"}}, '{"q": 1, "shows": true}')
+            for k, n in placed.items():
+                if shows[k].get("shows") is True:
+                    fine[k] = f"told in scene {n}"
+    confirmed = [p for k, p in enumerate(problems) if k not in fine]
+    dismissed = [{**p, "why_fine": fine[k]} for k, p in enumerate(problems) if k in fine]
+    print(f"[flow] {len(problems)} candidate problem(s): {len(confirmed)} confirmed, {len(dismissed)} dismissed", flush=True)
+    return confirmed, dismissed
 
 
 def _flow_problems(tags: list, events: list) -> list:
-    probs, seen_max, last_scene = [], 0, {}
+    """Code judges the labels. A jump back of two or more events followed by more scenes still below the point the story
+    had reached is a RETOLD SECTION (Muchukunda's ending told twice: 9 → 6, 7; a shuffled ending: 9 → 6, 7, 7, 7) —
+    blocking without any further judgement. A single scene stepping back while the story moves straight on is within the
+    labeller's noise (calibration 2026-10-26: gemma3:27b tagged Savitri's request scene as Yama's realisation, 6 → 4 → 7)
+    and is a minor note. An event returning after others is a repeat CANDIDATE for _confirm_flow_problems."""
+    probs, seen_max, last_scene, run = [], 0, {}, None
+    # a scene raises the point the story has reached only if the story carries on from there: one scene labelled far
+    # ahead (gemma3:27b tagged Muchukunda's "Krishna knew the only way…" as the burning, 6 → 8 → 5 → 6 → 7) is noise,
+    # and as a high-water mark it made the correctly-labelled scenes after it look like a retold section
+    nxt, ahead, reached = [0] * len(tags), 0, {}
+    for i in range(len(tags) - 1, -1, -1):
+        nxt[i] = ahead
+        if 1 <= tags[i] <= len(events):
+            ahead = tags[i]
+
+    def close(r):
+        if r and len(r["scenes"]) >= 2:
+            probs.append({"type": "retold_section", "scenes": r["scenes"], "ref": r["ref"],
+                          "detail": f"scenes {r['scenes'][0]}-{r['scenes'][-1]} go back to '{events[r['first'] - 1]}' after "
+                                    f"'{events[r['ceiling'] - 1]}' was told (scene {r['ref']})"})
+        elif r:
+            probs.append({"type": "out_of_order", "minor": True, "scenes": r["scenes"], "ref": r["ref"],
+                          "detail": f"tells '{events[r['first'] - 1]}' after '{events[r['ceiling'] - 1]}' was already told"})
+
     for i, t in enumerate(tags):
         if not 1 <= t <= len(events):
             continue
-        if t < seen_max - 1:  # a step back of two or more events: told out of order
-            probs.append({"type": "out_of_order", "scenes": [i + 1],
-                          "detail": f"tells '{events[t - 1]}' after '{events[seen_max - 1]}' was already told"})
+        if run and t < run["ceiling"]:
+            run["scenes"].append(i + 1)  # still replaying what the story had already moved past
+            last_scene[t] = i
+            continue
+        close(run)
+        run = None
+        if t < seen_max - 1:  # a step back of two or more events
+            run = {"scenes": [i + 1], "ceiling": seen_max, "first": t, "ref": reached[seen_max] + 1}
         elif t in last_scene and any(1 <= tags[j] <= len(events) and tags[j] != t for j in range(last_scene[t] + 1, i)):
             probs.append({"type": "repeated", "scenes": [last_scene[t] + 1, i + 1], "detail": f"'{events[t - 1]}' told again"})
         last_scene[t] = i
-        seen_max = max(seen_max, t)
+        if (not nxt[i] or nxt[i] >= t - 1) and t >= seen_max:
+            seen_max, reached[t] = t, i
+    close(run)
     told = set(tags)
     for k, e in enumerate(events):
         if k + 1 not in told and k not in (0, len(events) - 1):  # middle events must be told; first/last may be implied

@@ -287,7 +287,13 @@ _SCHEMAS = {
     "frame-text": {"type": "object", "required": ["visual", "crowd"],
                    "properties": {"visual": {"type": "string"}, "crowd": {"type": "boolean"}}},
     "script":          _SCRIPT_SCHEMA,
-    "segment-script":  _SCRIPT_SCHEMA,
+    # ONE scene, the fields regenerate_chunk reads — the whole-script schema ({"chunks": [...]}) made every director
+    # "rewrite script" fail as "incomplete data" (director check 2026-10-27)
+    "segment-script":  {"type": "object", "required": ["voiceover", "visual", "video_prompt", "cast"],
+                        "properties": {"voiceover": {"type": "string", "maxLength": 600},
+                                       "visual": {"type": "string", "maxLength": 600},
+                                       "video_prompt": {"type": "string", "maxLength": 1500},
+                                       "cast": {"type": "array", "maxItems": 4, "items": {"type": "string", "maxLength": 40}}}},
     "plan-cast":       _PLAN_CAST_SCHEMA,
     "cast-metadata-fix": _CAST_METADATA_SCHEMA,
     "meta":            _METADATA_SCHEMA,
@@ -332,7 +338,7 @@ _GEN_BOUNDS = {
 }
 
 
-CREATIVE_SESSIONS = {"frame-text", "script-outline", "script-section", "script", "plan-cast", "director", "native-script", "asset-needs", "editor", "improve", "rewrite", "story-flow", "virality-critic"}  # editor: its edits overwrite the Hindi narration — qwen2.5:14b mistranslated (शपथ for curse)
+CREATIVE_SESSIONS = {"frame-text", "script-outline", "script-section", "script", "segment-script", "plan-cast", "director", "native-script", "asset-needs", "editor", "improve", "rewrite", "story-flow", "virality-critic"}  # editor: its edits overwrite the Hindi narration — qwen2.5:14b mistranslated (शपथ for curse)
 # (layers, GB of weights per layer, MB of KV cache per layer per 1k context tokens)
 _MODEL_LAYERS = {"gemma3:12b": (49, 0.165, 1.4),  # measured 2026-10-24: 9.1 GB @4k ctx, 10.9 GB @32k
                  "qwen2.5:32b": (64, 0.31, 4), "qwen2.5:14b": (48, 0.19, 4), "qwen2.5:72b": (80, 0.59, 4),
@@ -353,7 +359,7 @@ async def _free_gpu_layers(model: str, num_ctx: int = 4096) -> int:
             return 0
         if _call_priority() >= 2:  # new scripts / background: leave the GPU to a video being rendered
             from db import db
-            if await db.jobs.count_documents({"type": {"$in": ["produce", "auto_repair"]}, "status": "running"}, limit=1):
+            if await db.jobs.count_documents({"type": {"$in": ["produce", "auto_repair", "restage"]}, "status": "running"}, limit=1):
                 print("[llm] a render is running — background call stays on the CPU", flush=True)
                 return 0
         from services.studio_video import _read
@@ -421,7 +427,7 @@ _OLLAMA_SEM = None
 
 # Who goes first when the Ollama slot frees up (owner 2026-10-22: a render waited 82 min for two new scripts):
 # a video being finished, then fixes, then new scripts, then background work. FIFO within a priority.
-JOB_PRIORITY = {"produce": 0, "auto_repair": 0,
+JOB_PRIORITY = {"produce": 0, "auto_repair": 0, "restage": 0,
                 "segment": 1, "segment_fix": 1, "edit_request": 1, "improve": 1, "background": 1, "element": 1,
                 "character_portrait": 1, "translate": 1, "variants": 1,
                 "script": 2, "script_segment": 2,
@@ -506,10 +512,27 @@ def _save_reply(kind: str, model: str, content: str, why: str) -> str:
         return ""
 
 
+async def _job_heartbeat():
+    """Tokens arriving are progress: one stage can hold several 10-13 min CPU replies (gemma3:27b at ~6 tok/s), which
+    read as "no progress for 60+ min" (7 false RED alerts 2026-10-22..23) and, past 120 min, an API restart by the
+    self-heal. Only a reply that is streaming beats — a hung model still shows as stuck."""
+    from services.generation import generation_context
+    job_id = (generation_context.get() or {}).get("job_id")
+    if not job_id:
+        return
+    try:
+        from datetime import datetime, timezone
+        from db import db
+        await db.jobs.update_one({"_id": job_id, "status": "running"}, {"$set": {"heartbeat_at": datetime.now(timezone.utc)}})
+    except Exception:
+        pass
+
+
 async def _stream_chat(client, url: str, payload: dict, kind: str) -> tuple:
     """POST /api/chat streaming; returns (status, body) where body is the final message dict (content joined) or the
     error text. Stops early with RunawayGeneration when the reply loops."""
     parts, n, final = [], 0, {}
+    beat = time.monotonic()
     async with client.stream("POST", url, json={**payload, "stream": True}) as r:
         if r.status_code != 200:
             return r.status_code, (await r.aread()).decode(errors="replace")
@@ -520,6 +543,9 @@ async def _stream_chat(client, url: str, payload: dict, kind: str) -> tuple:
             piece = (ev.get("message") or {}).get("content") or ""
             parts.append(piece)
             n += len(piece)
+            if time.monotonic() - beat > 60:
+                beat = time.monotonic()
+                await _job_heartbeat()
             if ev.get("done"):
                 final = ev
                 break

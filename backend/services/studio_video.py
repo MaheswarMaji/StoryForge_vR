@@ -145,6 +145,9 @@ async def _release_comfy(note) -> None:
         pass  # not answering HTTP: treat as idle leftover
     if _any_queue_job_running():
         return
+    from services import studio_local
+    if studio_local.any_stills_alive():  # a render's stills batch: its ComfyUI is busy, not a leftover
+        return
     for pid in pids:
         try:
             os.kill(pid, signal.SIGTERM)

@@ -36,8 +36,34 @@ def _norm(s: str) -> str:
     return re.sub(r"[^a-z0-9ऀ-෿]+", "", s)
 
 
+TITLES = (r"lord|goddess|god|sage|rishi|maharishi|maharshi|devarshi|devrishi|brahmarshi|rajarshi|muni|mahamuni|shri|sri|"
+          r"shree|bhagwan|bhagavan|swami|acharya|guru|king|raja|maharaja|emperor|samrat|queen|rani|maharani|prince|"
+          r"rajkumar|princess|rajkumari|devi|mata|the")
+
+
+def canon(s: str) -> str:
+    """Spelling- and title-insensitive key (2026-10-26: "Narada Muni" in Chitraketu's script missed the library's
+    "Narada"/"Narad Muni" and a duplicate Narada was drawn): titles anywhere are dropped, then Hindi transliteration
+    variants fold together — sh/s, w/v, ph/f, doubled vowels, and the final schwa (Narada = Narad, Rama = Ram)."""
+    t = re.sub(r"\(([^)]*)\)", r" \1 ", str(s or "").lower())
+    words = [w for w in re.split(r"[^a-z0-9]+", t) if w and not re.fullmatch(TITLES, w)]
+    if not words:
+        return ""
+    w = "".join(words)
+    for a, b in (("sh", "s"), ("w", "v"), ("ph", "f"), ("aa", "a"), ("ee", "i"), ("oo", "u"), ("ii", "i"), ("uu", "u")):
+        w = w.replace(a, b)
+    w = re.sub(r"(.)\1+", r"\1", w)
+    return "~" + (w[:-1] if len(w) > 3 and w.endswith("a") else w)
+
+
 def keys(c: dict) -> set:
-    return {k for k in {_norm(c.get("name")), _norm(c.get("id")), *(_norm(a) for a in c.get("aliases") or [])} if k}
+    """Exact keys for the name, id and every alias; spelling/title-insensitive keys for the NAME and id only — an
+    epithet alias must match exactly ("Dhananjay" in a Mughal-era story is not Arjuna)."""
+    main = [c.get("name"), c.get("id")]
+    main += [m for n in list(main) for m in re.findall(r"\(([^)]+)\)", str(n or ""))]  # "Divine Being (Vishnu)"
+    main += [re.sub(r"\s*\([^)]*\)", "", str(n or "")) for n in list(main) if "(" in str(n or "")]  # "Indra (Disguised)"
+    names = main + list(c.get("aliases") or [])
+    return {k for k in {*(_norm(n) for n in names), *(canon(n) for n in main)} if k and k != "~"}
 
 
 def portrait_for(c: dict, style: str = ""):
@@ -109,8 +135,10 @@ async def match_story(story: dict) -> dict:
     lib = (await list_for(owner) if owner else []) + await list_for(STANDARD_OWNER)
     chars = [dict(c) for c in story.get("characters") or [] if isinstance(c, dict)]
     refs, matched, unmatched = {}, [], []
+    lib = [l for l in lib if not l.get("duplicate_of")]
     for c in chars:
-        hit = next((l for l in lib if keys(l) & keys(c)), None)
+        exact = {k for k in keys(c) if not k.startswith("~")}
+        hit = next((l for l in lib if keys(l) & exact), None) or next((l for l in lib if keys(l) & keys(c)), None)
         if not hit:
             unmatched.append(c)
             continue

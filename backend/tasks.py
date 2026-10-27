@@ -748,6 +748,13 @@ async def _run_script_job(job, setp):
     cast_bad = [x for x in agents.cast_issues(characters) if "group" in x or "almost identically" in x]
     if cast_bad:
         blocking.append("cast: " + "; ".join(cast_bad[:3]))
+    # script ↔ visual consistency (2026-10-26, Hemu: three characters all named "Hemu", the prince called "Veer" in
+    # 17 visuals) — the image model would draw three Hemus and a stranger
+    from services import script_consistency
+    bad = [x for x in script_consistency.check({**story, "characters": characters}, script.get("chunks") or [], fix=False)
+           if x.get("blocking")]
+    if bad:
+        blocking.append("consistency: " + "; ".join(x["detail"] for x in bad)[:300])
     if blocking:
         raise ScriptRejected("; ".join(blocking))
 
@@ -932,21 +939,35 @@ async def run_produce_job(job, setp):
     try:
         await produce_video(job["ref_id"], setp, job_id=job["_id"])
     except StoryRejected as e:
-        # broken storyline even after a targeted fix: nothing is rendered; the autopilot writes ONE fresh script
-        await db.stories.update_one({"_id": job["ref_id"]}, {"$set": {"status": "script_failed",
-                                                                      "stage": f"Storyline rejected before rendering: {str(e)[:200]}"}})
-        try:
-            import health
-            s = await db.stories.find_one({"_id": job["ref_id"]}, {"title_english": 1})
-            health.telegram(f"🚫 Storyline check rejected “{(s or {}).get('title_english') or job['ref_id']}” before rendering "
-                            f"({str(e)[:200]}). The autopilot writes a fresh script once.")
-        except Exception:
-            pass
+        await _story_rejected(job, e)
+
+
+async def _story_rejected(job, e):
+    """Broken storyline even after a targeted fix: nothing is rendered; the autopilot writes ONE fresh script."""
+    await db.stories.update_one({"_id": job["ref_id"]}, {"$set": {"status": "script_failed",
+                                                                  "stage": f"Storyline rejected before rendering: {str(e)[:200]}"}})
+    try:
+        import health
+        s = await db.stories.find_one({"_id": job["ref_id"]}, {"title_english": 1})
+        health.telegram(f"🚫 Storyline check rejected “{(s or {}).get('title_english') or job['ref_id']}” before rendering "
+                        f"({str(e)[:200]}). The autopilot writes a fresh script once.")
+    except Exception:
+        pass
 
 
 async def run_segment_fix_job(job, setp):
+    import asyncio as _aio
     from pipeline import regenerate_segment
     payload = job.get("payload") or {}
+    # a render of this same video started after the director change was queued: wait for it — changing a scene under a
+    # running render deletes media the render is assembling (2026-10-27, Yayati lost 7 scenes)
+    for _ in range(720):  # ≤ 6 h
+        if not await db.jobs.count_documents({"ref_id": job["ref_id"], "_id": {"$ne": job["_id"]},
+                                              "type": {"$in": ["produce", "auto_repair", "restage", "improve", "recompile"]},
+                                              "status": "running"}, limit=1):
+            break
+        await setp(None, "Waiting for this video's render to finish")
+        await _aio.sleep(30)
     await regenerate_segment(job["ref_id"], int(payload.get("index", 0)), setp,
                              kind=str(payload.get("kind") or "all"),
                              notes=str(payload.get("notes") or ""), payload=payload.get("edit") or {})
@@ -964,8 +985,11 @@ async def run_edit_request_job(job, setp):
 
 
 async def run_improve_job(job, setp):
-    from pipeline import improve_video
-    await improve_video(job["ref_id"], setp, job_id=job["_id"])
+    from pipeline import StoryRejected, improve_video
+    try:
+        await improve_video(job["ref_id"], setp, job_id=job["_id"])
+    except StoryRejected as e:  # 2026-10-25: uncaught here it left Savitri "rendering" with no job for 6 h
+        await _story_rejected(job, e)
 
 
 async def run_publish_job(job, setp):
@@ -988,6 +1012,11 @@ async def run_publish_job(job, setp):
     video_path = MEDIA_ROOT / "final" / f"{story_id}.mp4"
     if not video_path.exists():
         raise RuntimeError("final video file missing on disk")
+    from services.daily_publish import published
+    if published(story, (job.get("payload") or {}).get("publisher_id") or "", platform, exact=True) \
+            and not (job.get("payload") or {}).get("force"):
+        # 2026-10-25: two clicks 46 s apart put Garuda on the channel twice
+        raise RuntimeError(f"already published to {platform} on this account — not uploading it again")
 
     meta = story.get("metadata", {})
     title = meta.get("title") or story.get("title_english") or story.get("title_hindi", "Story")
@@ -1156,6 +1185,85 @@ async def run_character_portrait_job(job, setp):
         raise
 
 
+async def run_face_refs_job(job, setp):
+    """Build the reference face set, then redraw the library characters in payload.redraw from set faces."""
+    from services import face_refs
+    if not face_refs.ENABLED:
+        raise RuntimeError("the reference-face system is turned off (owner 2026-10-27); set FACE_REFS=1 to use it")
+    payload = job.get("payload") or {}
+    style = payload.get("style") or "painterly_cinematic"
+
+    async def note(text):
+        await setp(None, text)
+    await setp(5, "Reference face set")
+    built = await face_refs.build_set(style, note=note)
+    from services import life_stages
+    cal = await life_stages.calibration()
+    if not cal.get("calibrated") or payload.get("recalibrate"):
+        await setp(40, "Age calibration (identity across life stages)")
+        cal = await life_stages.calibrate(style, note=note)
+    redrawn = []
+    if payload.get("redraw"):
+        await setp(60, "Redrawing library characters from set faces")
+        redrawn = await face_refs.redraw_library(payload["redraw"], style, note=note)
+    await db.jobs.update_one({"_id": job["_id"]}, {"$set": {"result": {"set": built, "age_calibration": cal,
+                                                                       "redrawn": redrawn}}})
+    await setp(100, f"Face set {built.get('kept')} faces; redrawn {len([r for r in redrawn if 'portrait' in r])}")
+
+
+async def run_restage_job(job, setp):
+    """Owner 2026-10-26: redraw a finished story's other-age scenes with the life-stage cast (services/life_stages):
+    the earlier single "old" variants are dropped, the cast is rebuilt (stage portraits with their own costumes and the
+    identity gate), and every scene showing a character at another age is re-made by auto-repair (fresh still through
+    the scene review incl. the life-stage check, new animation, recompile, final gate)."""
+    from pipeline import auto_repair, _load_story
+    from services import cast_builder
+    sid = job["ref_id"]
+    story = await _load_story(sid)
+    chars = story.get("characters") or []
+    base_of = {c["id"]: c["age_of"] for c in chars if c.get("age_of")}
+    chunks = story["script"]["chunks"]
+    # owner-requested extra scenes (story.restage_edits {"<0-based>": {visual, video_prompt, cast}}) — kept off the
+    # chunks until now so a render still finishing cannot overwrite them; the narration is never touched
+    extra = set()
+    for k, ed in (story.get("restage_edits") or {}).items():
+        i = int(k)
+        if i < len(chunks):
+            chunks[i].update({f: v for f, v in ed.items() if f in ("visual", "video_prompt", "cast")})
+            chunks[i].pop("safe_shot", None)
+            extra.add(i)
+    for ch in chunks:
+        ch["cast"] = list(dict.fromkeys(base_of.get(x, x) for x in ch.get("cast") or []))
+    refs = {k: v for k, v in (story.get("library_refs") or {}).items() if k not in base_of}
+    story.update(characters=[c for c in chars if not c.get("age_of")], library_refs=refs, age_states={})
+    await db.stories.update_one({"_id": sid}, {"$set": {"characters": story["characters"], "library_refs": refs,
+                                                        "script.chunks": chunks, "age_states": {},
+                                                        "media.auto_repairs": 0, "status": "rendering",
+                                                        "stage": "Life stages: rebuilding the cast"}})
+
+    async def note(text):
+        await setp(None, text)
+    await setp(3, "Life stages: rebuilding the cast")
+    report = await cast_builder.build(story, note=note, look_alikes=False)
+    story = await _load_story(sid)
+    from services import script_consistency
+    issues = script_consistency.check(story, story["script"]["chunks"], fix=True)
+    await db.stories.update_one({"_id": sid}, {"$set": {"media.consistency": issues, "script.chunks": story["script"]["chunks"]}})
+    bad = [x for x in issues if x["kind"] == "description" and x["character"] in (story.get("age_states") or {})]
+    if bad:  # a stage portrait described against its own age is never drawn into scenes
+        raise RuntimeError(f"restage stopped: {bad}")
+    scenes = sorted({i for v in (story.get("age_states") or {}).values() for i in v} | extra)
+    # the redrawn scenes get fresh one-moment still text for their NEW cast (old selves, scene edits) — the single-scene
+    # redraw path reuses the stored text, which still named the young cast and carried the old contradictions
+    from services import frame_text
+    await setp(8, "Writing the still moment for each redrawn scene")
+    done = await frame_text.apply(story, story["script"]["chunks"], only=set(scenes))
+    await db.stories.update_one({"_id": sid}, {"$set": {"script.chunks": story["script"]["chunks"]}})
+    print(f"[restage] {sid}: cast {report.get('age_variants')} — still text rewritten for {len(done)} — redrawing "
+          f"scenes {[i + 1 for i in scenes]}", flush=True)
+    await auto_repair(sid, setp, {"visual": scenes})
+
+
 async def run_auto_repair_job(job, setp):
     from pipeline import auto_repair
     await auto_repair(job["ref_id"], setp, (job.get("payload") or {}).get("repair") or {})
@@ -1179,3 +1287,5 @@ def register_all():
     register("news", run_news_job)
     register("character_portrait", run_character_portrait_job)
     register("auto_repair", run_auto_repair_job)
+    register("face_refs", run_face_refs_job)
+    register("restage", run_restage_job)

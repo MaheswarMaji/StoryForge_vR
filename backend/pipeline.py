@@ -431,9 +431,16 @@ async def _render_all_segments(ctx, setp, job_id):
 
     audio_urls, frame_urls = [], []
     sem = asyncio.Semaphore(_segment_concurrency())
-    await asyncio.gather(*[
-        _render_segment(ctx, i, c, audio_urls, frame_urls, sem, setp, job_id)
-        for i, c in enumerate(ctx["chunks"])])
+    # the story's stage follows the drawing (2026-10-26: Yayati sat on "Character sheet" for hours of stills, which the
+    # story page shows as the Script step — it looked like it was still being scripted)
+    n, done = len(ctx["chunks"]), [0]
+    await set_story_async(ctx["story_id"], stage=f"Segments 0/{n} · voices & stills")
+
+    async def one(i, c):
+        await _render_segment(ctx, i, c, audio_urls, frame_urls, sem, setp, job_id)
+        done[0] += 1
+        await set_story_async(ctx["story_id"], stage=f"Segments {done[0]}/{n} · voices & stills")
+    await asyncio.gather(*[one(i, c) for i, c in enumerate(ctx["chunks"])])
     if job_id and is_cancelled(job_id):
         raise JobCancelled()
     return audio_urls, frame_urls
@@ -706,7 +713,12 @@ def _repair_prompts(ctx, i, chunk, cast_chars: list) -> str:
             "character: copy each character's face, costume and proportions ONLY from its own reference, never from another.\n"
             + "\n".join(f"{c.get('name')}: {str(c.get('description', ''))[:400]} {vision_qc.identity_anchor(story, c)}."
                          for c in cast_chars)
-            + f"\n{heads}\n{where} Nobody else in the picture.\nSCENE: " + scene)
+            + f"\n{heads}\n{where} "
+            # a crowd the scene asks for is drawn small and distant — "Nobody else" here fought the scene text on every
+            # crowd scene (Yayati 41: "cheering people" vs "Nobody else", four redraws, 2026-10-26)
+            + ("Background people stay small and distant, every one with a different face from the named characters."
+               if scene_direction.allows_extras(chunk, story) else "Nobody else in the picture.")
+            + "\nSCENE: " + scene)
 
 
 def _safe_prompt(ctx, chunk, c: dict) -> str:
@@ -727,7 +739,7 @@ async def _apply_repair(ctx, i, frame: Path, new_image: Path):
     (MEDIA_ROOT / "clips" / ctx["story_id"] / f"{i:02d}.mp4").unlink(missing_ok=True)
 
 
-async def frame_gate(ctx, i, chunk, frame: Path, setp=None) -> dict:
+async def frame_gate(ctx, i, chunk, frame: Path, setp=None, repair: bool = True) -> dict:
     """Check scene i's still against the character bible and repair it until it passes. Remediation ladder (owner
     request 2026-10-20), cheapest and most targeted first, re-checked after every step:
       1. targeted head repair — only the impugned character's head, re-rendered with only its own portrait and a
@@ -742,6 +754,7 @@ async def frame_gate(ctx, i, chunk, frame: Path, setp=None) -> dict:
     story = ctx["story"]
     aid = ctx["story_id"]
     attempts, heads, scenes, generic, removals, actions = 0, 0, 0, 0, 0, []
+    described = set()  # description repairs done for this scene ("crowd", "text") — each at most once
 
     async def say(text):
         if setp:
@@ -760,8 +773,8 @@ async def frame_gate(ctx, i, chunk, frame: Path, setp=None) -> dict:
         if qc is None:
             print(f"[pipeline] frame QC unavailable for scene {i + 1}: {str(err)[:160]}", flush=True)
             return {"ok": True, "skipped": True, "error": str(err)[:200], "actions": actions}
-        if qc["ok"]:
-            break
+        if qc["ok"] or not repair:
+            break  # repair=False: a director image edit is the owner's directed change — checked, never redrawn
         print(f"[pipeline] scene {i + 1} failed character QC ({'; '.join(qc['issues'])[:200]})", flush=True)
         budget = max(6, len(ctx.get("chunks") or []))  # per video: ~1 repair per scene on average, then stop
         if ctx.get("qc_repairs", 0) >= budget:
@@ -769,7 +782,43 @@ async def frame_gate(ctx, i, chunk, frame: Path, setp=None) -> dict:
             break
         step = None
         try:
-            if (removals < 2 and studio_repair.available()  # one per extra figure, up to two
+            # ── rung 0: repair the DESCRIPTION before redrawing it (owner 2026-10-26: four redraws of the same text
+            # cannot succeed — Yayati 33 asked for "beautiful women" AND "Nobody else in the picture") ──
+            from services import frame_text
+            crowding = any("extra or duplicated character" in str(x) or "a duplicated character appeared" in str(x)
+                           for x in qc["issues"])
+            cast_names = [c.get("name") for c in scene_direction.cast_chars(story, chunk)]
+            wanted = frame_text.extras_named(str(chunk.get("image_prompt") or chunk.get("visual") or ""), cast_names)
+            if crowding and "crowd" not in described and not chunk.get("crowd") and wanted \
+                    and all("a duplicated character appeared" not in str(x) for x in qc["issues"]):
+                # the text asks for these people: they are extras, not intruders — re-judge the SAME picture, no redraw
+                described.add("crowd")
+                chunk["crowd"] = True
+                await db.stories.update_one({"_id": aid}, {"$set": {f"script.chunks.{i}.crowd": True}})
+                step = f"description repair: the scene asks for {', '.join(wanted)} — background extras allowed (no redraw)"
+                await say("character QC — the scene text asks for extras; re-checking the same picture")
+            elif crowding and "text" not in described and studio_repair.available():
+                # the text itself breeds copies or intruders (montage, contrast, a role nobody plays): rewrite the
+                # one-moment still text with the review's own words, then redraw once from the NEW text
+                described.add("text")
+                before = chunk.get("image_prompt")
+                done = await frame_text.apply(story, [chunk if k == i else {} for k in range(i + 1)], only={i},
+                                              feedback="; ".join(qc["issues"])[:400])
+                if done and chunk.get("image_prompt") != before:
+                    await db.stories.update_one({"_id": aid}, {"$set": {
+                        f"script.chunks.{i}.image_prompt": chunk["image_prompt"], f"script.chunks.{i}.crowd": chunk.get("crowd"),
+                        f"script.chunks.{i}.frame_text": chunk.get("frame_text")}})
+                    ids = [x for x in (chunk.get("cast") or [])]
+                    cast_chars = [c for c in story.get("characters") or [] if c.get("id") in ids] or story.get("characters") or []
+                    refs = [studio_repair.portrait(aid, c.get("id"), story) for c in cast_chars]
+                    if all(refs):
+                        scenes += 1
+                        step = f"description repair: still text rewritten ({chunk['image_prompt'][:80]}…) and redrawn"
+                        await say("character QC — rewriting the scene's description, then redrawing it once")
+                        img = await studio_repair.scene(aid, i, refs, _repair_prompts(ctx, i, chunk, cast_chars),
+                                                        seed=2500 + i)
+                        await _apply_repair(ctx, i, frame, img)
+            if step is None and (removals < 2 and studio_repair.available()  # one per extra figure, up to two
                     and any("extra or duplicated character" in str(x) for x in qc["issues"])):
                 removals += 1
                 loc = await vision_qc.locate_extra(story, chunk, frame)
@@ -837,7 +886,15 @@ async def frame_gate(ctx, i, chunk, frame: Path, setp=None) -> dict:
         except Exception as e:
             print(f"[pipeline] scene {i + 1} remediation '{step}' failed: {str(e)[:240]}", flush=True)
             step = f"{step} — failed: {str(e)[:120]}"
-        if step is None and not ctx.setdefault("safe_shots", set()).__contains__(i) and studio_repair.available():
+        humans = [c for c in scene_direction.cast_chars(story, chunk) if not scene_direction.is_animal(c)]
+        if step is None and len(humans) > 1 and not ctx.setdefault("safe_shots", set()).__contains__(i):
+            # a safe shot would drop a character the story needs (Yayati 17: Old Yayati cut from his own scene;
+            # 38: Old Puru) — the scene goes to review instead (owner 2026-10-26)
+            ctx["safe_shots"].add(i)
+            actions.append(f"left for review: a single-character safe shot would drop "
+                           f"{', '.join(c.get('name') for c in humans[1:])}")
+        if step is None and len(humans) <= 1 and not ctx.setdefault("safe_shots", set()).__contains__(i) \
+                and studio_repair.available():
             # ladder exhausted: never hand a failing still to the clip stage (it used to be animated and then block the
             # video at the final gate) — fall back to the safe single-character shot, once
             ids = chunk.get("cast") or []
@@ -859,8 +916,58 @@ async def frame_gate(ctx, i, chunk, frame: Path, setp=None) -> dict:
         attempts += 1
         ctx["qc_repairs"] = ctx.get("qc_repairs", 0) + 1
         print(f"[pipeline] scene {i + 1} remediation {attempts}: {step}", flush=True)
-    return {"ok": qc["ok"], "issues": qc["issues"], "advisory": qc.get("advisory", []), "attempts": attempts,
-            "actions": actions}
+    stage = await _stage_gate(ctx, i, chunk, frame, say, actions, repair=repair) if qc["ok"] or not repair else {"ok": True}
+    issues = qc["issues"] + [p["why"] for p in stage.get("problems", [])]
+    if not repair:
+        # owner 2026-10-27: after a director image edit the review only reports — on a test copy cast with the wrong
+        # (young) Yayati, the automatic head repair pasted a young face over the correctly whitened old king
+        return {"ok": True, "issues": [], "advisory": qc.get("advisory", []) + issues, "attempts": 0,
+                "actions": ["director edit kept as directed (review reports only)"], "stage": stage}
+    return {"ok": qc["ok"] and stage["ok"], "issues": issues,
+            "advisory": qc.get("advisory", []), "attempts": attempts, "actions": actions, "stage": stage}
+
+
+STAGE_REPAIRS = int(os.environ.get("STAGE_REPAIRS", "2"))
+
+
+async def _stage_gate(ctx, i, chunk, frame: Path, say, actions, repair: bool = True) -> dict:
+    """Life-stage check of a still (services/stage_check — face + white-beard/hair, calibrated on Yayati): a character
+    drawn at the wrong age (Old Yayati with his young black beard) gets a head repair from the right stage's portrait,
+    re-checked, at most STAGE_REPAIRS times. Unresolved → the scene fails like any character-QC failure."""
+    from services import stage_check, studio_repair
+    story, aid = ctx["story"], ctx["story_id"]
+    port = lambda cid: studio_repair.portrait(aid, cid, story)
+    try:
+        res = await asyncio.to_thread(stage_check.check, story, chunk, frame, port)
+    except Exception as e:
+        return {"ok": True, "skipped": f"stage check unavailable: {str(e)[:120]}"}
+    for n in range(STAGE_REPAIRS if repair else 0):
+        if res["ok"] or not studio_repair.available():
+            break
+        prob = res["problems"][0]
+        c = next((x for x in story.get("characters") or [] if x.get("id") == prob["character"]), {})
+        ref = port(prob["character"])
+        if not ref:
+            break
+        x0, y0, x1, y1 = prob["box"]
+        w, h = x1 - x0, y1 - y0
+        box = [x0 - 0.35 * w, y0 - 0.6 * h, x1 + 0.35 * w, y1 + 0.7 * h]  # the head with its hair and beard
+        old = stage_check.stage(c) == "old"
+        prompt = (f"{ctx['style']}. Close-up detail of {c.get('name')}: {str(c.get('description', ''))[:400]}. "
+                  + ("Completely white hair, white beard and white moustache, an old face — no black hair anywhere. "
+                     if old else "Young face with dark hair, no grey or white hair. ")
+                  + "Keep the pose, headwear, lighting and painting style; blend seamlessly with the surrounding image.")
+        await say(f"life-stage check — redrawing {c.get('name')}'s head at the right age ({n + 1}/{STAGE_REPAIRS})")
+        try:
+            img = await studio_repair.head(aid, i, frame, [int(v) for v in box], ref, prompt, seed=5000 + 100 * n + i)
+            await _apply_repair(ctx, i, frame, img)
+        except Exception as e:
+            actions.append(f"life-stage repair failed: {str(e)[:120]}")
+            break
+        actions.append(f"life-stage repair: {prob['why']}")
+        res = await asyncio.to_thread(stage_check.check, story, chunk, frame, port)
+    print(f"[pipeline] scene {i + 1} stage check: {res.get('ok')} {[p['why'] for p in res.get('problems', [])]}", flush=True)
+    return res
 
 
 async def _clip_identity_check(story: dict, still: Path, raw: Path, i: int) -> dict:
@@ -882,7 +989,22 @@ async def _clip_identity_check(story: dict, still: Path, raw: Path, i: int) -> d
 
 
 async def _record_clip(story_id: str, entry: dict):
+    # when, by which job, and whether a render or a director re-animation made it — the AI-clips panel looked identical
+    # before and after a director edit re-animated a scene; also logged to the generation diagnostics (2026-10-27)
+    from services.generation import generation_context, record_event
+    gctx = generation_context.get() or {}
+    entry["at"] = utcnow().isoformat()
+    entry["job_id"] = entry.get("job_id") or gctx.get("job_id", "")
+    entry["source"] = "director" if gctx.get("job_type") == "segment_fix" else gctx.get("job_type") or "render"
     await db.stories.update_one({"_id": story_id}, {"$set": {f"media.clip_report.{entry['index']}": entry}})
+    try:
+        ok = entry.get("status") == "animated"
+        await record_event("video", entry.get("engine") or "studio", "succeeded" if ok else "failed",
+                           f"{'Director re-animation' if entry['source'] == 'director' else 'AI clip'}: {entry.get('status')}"
+                           + (f" — {str(entry.get('reason'))[:200]}" if entry.get("reason") else ""),
+                           segment=entry["index"], model=str(entry.get("model") or ""))
+    except Exception as e:  # diagnostics never break a render
+        print(f"[pipeline] clip event not recorded: {str(e)[:120]}", flush=True)
 
 
 CLIP_EXTEND = os.environ.get("STUDIO_CLIP_EXTEND", "1") != "0"
@@ -1150,7 +1272,22 @@ async def _assemble_video(ctx, setp):
     final = MEDIA_ROOT / "final" / f"{aid}.mp4"
     ending = await _ending_clips(story, channel, ctx["opts"], aid)
     await media.concat_clips([mixed] + ending + [end_clip], final)
+    await _watermark(final, channel)
     return main, mixed, final
+
+
+async def _watermark(final: Path, channel: dict):
+    """The channel's logo on every finished video (channel.watermark = {path, position, width_frac, opacity}; owner
+    2026-10-26: GD_Shrimad_Katha's Gokuldham logo, top-right, against re-posting). A missing logo never fails a render."""
+    wm = (channel or {}).get("watermark") or {}
+    logo = Path(wm.get("path") or "")
+    if not wm.get("enabled", True) or not logo.is_file():
+        return
+    try:
+        await media.watermark(Path(final), logo, width_frac=float(wm.get("width_frac", 0.09)),
+                              opacity=float(wm.get("opacity", 0.65)), position=wm.get("position", "top_right"))
+    except Exception as e:
+        print(f"[pipeline] watermark failed for {final}: {str(e)[:200]}", flush=True)
 
 
 def compact_credits(music: str, sfx: list, stock_credit: str = "") -> str:
@@ -1380,6 +1517,11 @@ async def produce_video(story_id: str, setp, job_id=""):
         editor = (story.get("script") or {}).get("editor") or {}
         await setp(2, "Using supplied dialogue and visuals verbatim")
         await set_story(stage="Supplied script locked")
+        if ((story.get("script") or {}).get("flow") or {}).get("version") != agents.FLOW_EVENTS_VERSION:
+            # a supplied/locked script is never rewritten, but its storyline result and virality must come from the
+            # current checker: Yayati carried a v1 result (a moral counted as an event, capped 55) that would have
+            # blocked the finished video at the final gate (2026-10-26)
+            await _story_gate(story_id, story, set_story, setp, fix=False)
     elif _editor_approved(story):
         # the script already passed fact-check and the virality target and has not changed since: a restart or a
         # repair must not re-run 15-30 minutes of LLM editing (owner 2026-10-22: correct only what is defective)
@@ -1435,7 +1577,20 @@ async def produce_video(story_id: str, setp, job_id=""):
         {"$set": {"script.chunks": story["script"]["chunks"]}})
 
     # two-way asset library: take what the library has (establishing plates), queue what it lacks
+    if not (story.get("script") or {}).get("imported_verbatim"):
+        # a script whose names and cast contradict each other is never drawn (2026-10-26, Hemu: three characters
+        # named "Hemu", the prince called "Veer" in 17 visuals) — checked before any portrait costs GPU time
+        from services import script_consistency
+        stop = [x for x in script_consistency.check(story, chunks, fix=False) if x.get("blocking")]
+        if stop:
+            await db.stories.update_one({"_id": story_id}, {"$set": {"media.consistency": stop}})
+            raise StoryRejected("script consistency: " + "; ".join(x["detail"] for x in stop)[:300])
+
     if mode != "stock" and not story.get("source_story_id"):
+        from services import script_consistency as _sc
+        adopted = await _sc.adopt_library(story, story["script"]["chunks"])  # named in a scene, known to the library
+        if adopted:
+            print(f"[pipeline] {story_id}: library characters adopted into the cast: {adopted}", flush=True)
         from services import asset_needs
         await setp(4, "Asset library: matching locations and elements")
         await asset_needs.prepare(story, story["script"]["chunks"])
@@ -1446,9 +1601,20 @@ async def produce_video(story_id: str, setp, job_id=""):
                 await setp(5, text)
                 await set_story(stage=text)
             built = await cast_builder.build(story, note=_cast_note)
+            from services import cast_design
+            cast_design.apply_states(story, chunks)  # the older selves, also in this render's own scene list
             print(f"[pipeline] cast built for {story_id}: {built}", flush=True)
         except Exception as e:
             print(f"[pipeline] cast portraits not built ({str(e)[:200]}) — the stills batch designs them", flush=True)
+        # script ↔ visual consistency on the text, before anything is drawn (owner 2026-10-26): contradictory hair
+        # colours in a scene's visual are corrected for the age the character has there; the rest is reported
+        from services import script_consistency
+        issues = script_consistency.check(story, chunks, fix=True)
+        if issues:
+            await db.stories.update_one({"_id": story_id}, {"$set": {"media.consistency": issues,
+                                                                     "script.chunks": story["script"]["chunks"]}})
+            print(f"[pipeline] consistency {story_id}: {[(x['scene'], x['kind'], x['detail'][:80]) for x in issues]}",
+                  flush=True)
 
     if story.get("characters"):
         need_fix = any(isinstance(ch, dict) and not ch.get("cast")
@@ -1701,7 +1867,7 @@ async def regenerate_segment(story_id: str, index: int, setp, kind: str = "all",
     if kind == "edit":
         await _edit_frame(ctx, index, chunk, frame, payload or {}, setp)
     if mode != "stock" and kind in {"all", "visual", "edit"}:
-        gate = await frame_gate(ctx, index, chunk, frame)
+        gate = await frame_gate(ctx, index, chunk, frame, repair=(kind != "edit"))
         await db.stories.update_one({"_id": story_id}, {"$set": {f"media.frame_qc.{index}": gate}})
     cap = await _caption(ctx, index, chunk.get("voiceover", ""), aud, dur)
     clip = MEDIA_ROOT / "clips" / aid / f"{index:02d}.mp4"
@@ -1875,7 +2041,10 @@ async def apply_review_edits(story_id: str, notes: str, setp):
 
 
 EDIT_OPS = {
-    "edit": "{prompt}. Change only that; keep every figure, face, costume, pose, the composition and the art style identical.",
+    # an EDIT of the given picture, never a new one (owner 2026-10-27: "make only the change directed in the director")
+    "edit": ("This is an edit of the given picture, not a new picture. Make only this change: {prompt}. Do not redraw, "
+             "restyle or re-imagine anything else — every figure, face, costume, pose and position, the background, the "
+             "lighting, the composition and the art style stay exactly as they are."),
     "background": ("Replace only the background with: {prompt}. Keep every figure exactly as it is — same faces, bodies, "
                    "costumes, poses, positions and scale — and match the lighting of the new background."),
     "relight": ("Relight the scene: {prompt}. Keep every figure, face, costume, pose, object and the composition exactly the "
@@ -1895,6 +2064,23 @@ async def _edit_frame(ctx, i, chunk, frame: Path, payload: dict, setp=None):
     from services import studio_repair
     op = str(payload.get("op") or "edit")
     text = str(payload.get("prompt") or "").strip()[:800]
+    if op == "undo":  # director undo: the still from before the last image edit comes back (a swap, so undo is undoable)
+        from services.generation import record_event
+        prev = frame.with_suffix(".prev.png")
+        if not prev.is_file():
+            raise RuntimeError("no earlier image of this scene to go back to")
+        tmp = frame.with_suffix(".undo.png")
+        shutil.copyfile(prev, tmp)
+        shutil.copyfile(frame, prev)
+        tmp.replace(frame)
+        for side in frame.parent.glob(f"{frame.name}.*.json"):  # QC / motion caches belong to the undone image
+            side.unlink(missing_ok=True)
+        sid = ctx["story"]["_id"]
+        await db.stories.update_one({"_id": sid}, {"$push": {f"media.image_edits.{i}": {
+            "op": "undo", "prompt": "back to the image before the last edit", "box": None, "asset_id": "",
+            "at": utcnow().isoformat(), "prev_url": f"/api/media/frames/{sid}/{i:02d}.prev.png"}}})
+        await record_event("image_edit", "studio", "succeeded", "Director undo: image before the last edit restored", segment=i)
+        return
     asset = None
     if payload.get("asset_id"):
         asset = await db.assets.find_one({"_id": payload["asset_id"]})
@@ -1911,17 +2097,27 @@ async def _edit_frame(ctx, i, chunk, frame: Path, payload: dict, setp=None):
     cast = [c for c in story.get("characters") or [] if c.get("id") in (chunk.get("cast") or [])]
     portraits = [p for p in (studio_repair.portrait(story["_id"], c.get("id"), story) for c in cast) if p]
     instruction = EDIT_OPS[op].format(prompt=(f" ({text})" if op == "background_ref" and text else text))
-    lock = scene_direction.invariants(story, chunk)
-    if lock and op != "inpaint":  # relight once turned blue-skinned Shiva brown (review 2026-10-21)
-        instruction += " " + lock.replace("for the whole shot", "in the picture")
+    if op != "inpaint":
+        # the lock describes the PICTURE, never the character bible (relight once turned blue-skinned Shiva brown,
+        # 2026-10-21). Built from the bible it re-described the cast: with the scene still cast as young Yayati
+        # ("35 years old … black beard") "make the old king's beard white" redrew him as a young man (2026-10-27)
+        instruction += (" Apart from the requested change, keep every figure exactly as it appears in this image — the "
+                        "same face, age, hair, beard and moustache, skin colour, number of arms, costume, jewellery and "
+                        "pose; add nobody and remove nobody.")
     if asset:  # background_ref: the plate after the still; inpaint: the element as the box's reference
         portraits = [Path(asset["path"])] if op == "background_ref" else [Path(asset["path"])] + portraits
     if setp:
         await setp(20, f"Editing scene {i + 1} ({op}) on the studio GPU")
     await set_story_async(story["_id"], stage=f"Scene {i + 1}: image edit ({op})")
     seed = int(hashlib.sha256(f"{story['_id']}:{i}:edit:{text}:{op}:{payload.get('asset_id', '')}".encode()).hexdigest()[:8], 16)
-    out = await studio_repair.edit(story["_id"], i, frame, instruction, seed, box=box,
-                                   portraits=portraits if op in ("inpaint", "background_ref") else [])
+    from services.generation import record_event
+    try:
+        out = await studio_repair.edit(story["_id"], i, frame, instruction, seed, box=box,
+                                       portraits=portraits if op in ("inpaint", "background_ref") else [])
+    except Exception as e:
+        # director edits were invisible in the generation diagnostics (2026-10-27)
+        await record_event("image_edit", "studio", "failed", f"Director image edit ({op}): {text[:200]}", error=e, segment=i)
+        raise
     prev = frame.with_suffix(".prev.png")
     shutil.copyfile(frame, prev)
     tmp = frame.with_suffix(".edit.png")
@@ -1929,8 +2125,10 @@ async def _edit_frame(ctx, i, chunk, frame: Path, payload: dict, setp=None):
     tmp.replace(frame)
     for side in frame.parent.glob(f"{frame.name}.*.json"):  # QC / motion caches belong to the old image
         side.unlink(missing_ok=True)
-    edits = {"op": op, "prompt": text, "box": box, "asset_id": payload.get("asset_id", ""), "at": utcnow().isoformat(), "source": str(out)}
+    edits = {"op": op, "prompt": text, "box": box, "asset_id": payload.get("asset_id", ""), "at": utcnow().isoformat(), "source": str(out),
+             "prev_url": f"/api/media/frames/{story['_id']}/{i:02d}.prev.png"}
     await db.stories.update_one({"_id": story["_id"]}, {"$push": {f"media.image_edits.{i}": edits}})
+    await record_event("image_edit", "studio", "succeeded", f"Director image edit ({op}): {text[:200]}", segment=i)
 
 
 def _included_clips(aid: str, chunks: list) -> list:
@@ -1984,6 +2182,7 @@ async def _restitch(story, channel, aid, chunks):
     final = MEDIA_ROOT / "final" / f"{aid}.mp4"
     ending = await _ending_clips(story, channel, opts, aid)
     await media.concat_clips([mixed] + ending + [end_clip], final)
+    await _watermark(final, channel)
     for inter in (main, mixed):  # intermediates are rebuildable
         Path(inter).unlink(missing_ok=True)
     return final
@@ -2073,8 +2272,9 @@ class StoryRejected(RuntimeError):
 
 async def _story_gate(story_id, story, set_story, setp, fix: bool = True):
     """Storyline flow + calibrated virality before anything is drawn (owner 2026-10-23: Muchukunda had no sequence,
-    repeated narration and still scored 95). A flow problem gets ONE targeted rewrite of the affected scenes (<= 12)
-    and a re-check; still broken → StoryRejected (the autopilot writes a fresh script once). Stores script.flow and
+    repeated narration and still scored 95). A flow problem gets ONE targeted rewrite of the affected scenes (<= 12),
+    kept only if the re-check passes (else the original scenes return); a single repeated line left over is a review
+    note; anything worse → StoryRejected (the autopilot writes a fresh script once). Stores script.flow and
     script.viral_score (virality v2)."""
     from services import agents, director, virality
     if fix:
@@ -2091,6 +2291,8 @@ async def _story_gate(story_id, story, set_story, setp, fix: bool = True):
             lo, hi = max(1, scenes[0]) - 1, min(len(chunks), scenes[-1]) - 1
             await setp(3, f"Storyline problems in scenes {lo + 1}-{hi + 1}: targeted rewrite")
             why = "; ".join(f"{p.get('type')} {p.get('scenes')}: {p.get('detail')}" for p in flow["problems"])[:900]
+            import copy
+            before = copy.deepcopy(chunks)
             try:
                 new = await agents.rewrite_scenes(story, lo, hi, f"Fix these storyline problems so the whole story "
                                                                  f"plays in the right order with no repetition: {why}")
@@ -2099,13 +2301,27 @@ async def _story_gate(story_id, story, set_story, setp, fix: bool = True):
                 for k, n in enumerate(new):
                     old = chunks[lo + k]
                     chunks[lo + k] = {**{x: old.get(x) for x in ("emotion", "camera") if old.get(x)}, **n}
-                _invalidate_caches(story_id, set(range(lo, hi + 1)))
                 story["script"]["chunks"] = chunks
-                flow = await agents.story_flow_check(story)
-                print(f"[pipeline] storyline fix {story_id} scenes {lo + 1}-{hi + 1}: ok={flow['ok']}", flush=True)
+                fixed = await agents.story_flow_check(story)
+                print(f"[pipeline] storyline fix {story_id} scenes {lo + 1}-{hi + 1}: ok={fixed['ok']}", flush=True)
+                if fixed["ok"]:
+                    flow = fixed
+                    _invalidate_caches(story_id, set(range(lo, hi + 1)))
+                else:
+                    # a rewrite that does not pass is thrown away (2026-10-26: Savitri's 24-27 rewrite dropped Yama's
+                    # release and the return to the banyan tree, created a new repeat, and was saved with the rejection)
+                    story["script"]["chunks"] = before
+                    print(f"[pipeline] storyline fix {story_id} reverted: {[(p['type'], p['scenes']) for p in fixed['problems']]}", flush=True)
             except Exception as e:
+                story["script"]["chunks"] = before
                 print(f"[pipeline] storyline fix failed for {story_id}: {str(e)[:160]}", flush=True)
-    story["script"]["flow"] = flow
+    if not flow["ok"] and len(flow["problems"]) == 1 and flow["problems"][0]["type"] == "repeated":
+        # one repeated line is a review note, not a rejected video: the confirmer is ~90 % right per pair, and a whole
+        # re-script costs hours (owner 2026-10-26: "the script seems fine of savitri still being held"). Retold
+        # sections, missing events and two or more repeats still block.
+        flow = {**flow, "ok": True, "notes": list(flow.get("notes") or []) + [{**flow["problems"][0], "minor": True}],
+                "problems": []}
+    story["script"]["flow"] = {**flow, "version": agents.FLOW_EVENTS_VERSION}
     v = await virality.score(story, flow)
     story["script"]["viral_score"] = v
     await set_story(script=story["script"])
@@ -2342,6 +2558,7 @@ async def _stitch_assemble(ctx, clips, setp):
     import shutil
 
     aid = ctx["story_id"]
+    story = ctx["story"]  # was undefined below (pyflakes 2026-10-27; only "stitch"-mode stories reach this path)
     channel = ctx["channel"]
     script = ctx["script"]
 
@@ -2367,6 +2584,7 @@ async def _stitch_assemble(ctx, clips, setp):
             await media.concat_clips([mixed] + ending, final)
         elif mixed != final:
             shutil.copyfile(mixed, final)
+    await _watermark(final, channel)
 
     await setp(85, "Thumbnail & metadata")
     thumb = MEDIA_ROOT / "thumbs" / f"{aid}.jpg"

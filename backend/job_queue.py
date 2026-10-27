@@ -78,16 +78,19 @@ async def production_locked() -> dict:
 
 # owner 2026-10-25: "activate all background services, let them run parallelly as second priority to calibration".
 # production_lock.background = True: calibration (the allow-listed stories) keeps absolute priority; background work
-# (autopilot videos, asset library) renders only while NO calibration story is unfinished — still one render at a time.
+# (autopilot videos, asset library) renders only while NO calibration job is queued or running — one render at a time.
 # Script writing (CPU / Gemini, no GPU) may run alongside.
-CALIBRATION_DONE = ["in_review", "needs_rework", "approved", "published", "failed", "script_failed"]
 BACKGROUND_PARALLEL = ["script", "script_segment"]
 
 
 async def calibration_pending(lock: dict = None) -> bool:
+    """A calibration story holds background work only while it has work queued or running. 2026-10-25: Savitri's
+    improve job failed and left the story "rendering" with no job — a story status that nothing could advance held the
+    autopilot render (and the asset library) for 5.5 h with the GPU idle, until the 6 h orphan sweep."""
     lock = lock if lock is not None else await production_locked()
     allow = list((lock or {}).get("allow") or [])
-    return bool(allow) and await db.stories.count_documents({"_id": {"$in": allow}, "status": {"$nin": CALIBRATION_DONE}}) > 0
+    return bool(allow) and await db.jobs.count_documents({"ref_id": {"$in": allow}, "type": {"$in": GENERATION_JOBS},
+                                                          "status": {"$in": ["queued", "running"]}}) > 0
 
 
 async def background_allowed() -> bool:
@@ -96,8 +99,16 @@ async def background_allowed() -> bool:
     return not lock or bool(lock.get("background"))
 
 
+RENDER_JOBS = ["produce", "auto_repair", "improve", "restage"]
+_CLAIM_LOCK = asyncio.Lock()
+
+
 async def _claim_next(idx: int):
     query = {"status": "queued"}
+    # one render at a time (owner 2026-10-23), enforced here: the autopilot's backlog alone did not cover renders
+    # queued by hand — 2026-10-26 Yayati and Savitri both started after a restart
+    if await db.jobs.count_documents({"type": {"$in": RENDER_JOBS}, "status": "running"}, limit=1):
+        query["type"] = {"$nin": RENDER_JOBS}
     lock = await production_locked()
     if lock:
         # an owner-approved acceptance render may pass the lock (production_lock.allow = [story ids])
@@ -196,6 +207,12 @@ async def _execute_job(job, idx):
                 {"_id": job["ref_id"]},
                 {"$set": {"status": "failed", "error": message}},
             )
+        elif job.get("ref_id") and job["ref_id"] != "system":
+            # improve / auto_repair / recompile put the story in "rendering"; a failure must not leave it there with no
+            # job behind it (2026-10-25: a failed improve held the calibration lock until the 6 h orphan sweep)
+            await db.stories.update_one(
+                {"_id": job["ref_id"], "status": "rendering"},
+                {"$set": {"status": "failed", "stage": f"{job['type']} failed: {message[:160]}", "error": message}})
     finally:
         generation_context.reset(context_token)
         _keys.reset(keys_token)
@@ -210,7 +227,8 @@ async def _worker(idx: int):
             HEARTBEAT["active"] = 0
             await asyncio.sleep(2)
             continue
-        job = await _claim_next(idx)
+        async with _CLAIM_LOCK:  # the one-render check and the claim must not interleave across workers
+            job = await _claim_next(idx)
         if not job:
             HEARTBEAT["active"] = 0
             await asyncio.sleep(1.5)

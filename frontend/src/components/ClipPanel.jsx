@@ -52,7 +52,9 @@ export default function ClipPanel({ story, refresh, disabled }) {
                       ? <span className="flex items-center gap-1 text-emerald-300"><CheckCircle2 className="h-3.5 w-3.5" /> animated</span>
                       : <span className="flex items-center gap-1 text-amber-300" title={r.reason}><ImageIcon className="h-3.5 w-3.5" /> still instead{r.fallback ? ` (${FALLBACK[r.fallback] || r.fallback})` : ""} · refunded</span>}
                   </td>
-                  <td className="px-3 py-2 text-slate-400">{r.engine === "reused" ? "Reused from original" : ENGINES[r.engine]?.label || r.engine}{r.model ? ` · ${r.model}` : ""} · {r.takes}</td>
+                  <td className="px-3 py-2 text-slate-400">{r.engine === "reused" ? "Reused from original" : ENGINES[r.engine]?.label || r.engine}{r.model ? ` · ${r.model}` : ""} · {r.takes}
+                    {r.at && <div data-testid="clip-report-when" className="text-[11px] text-slate-500">{r.source === "director" ? "director re-animation" : (r.source || "render")} · {r.at.replace("T", " ").slice(0, 16)} UTC</div>}
+                  </td>
                   <td className="max-w-md px-3 py-2 text-slate-500">
                     {r.status !== "animated" && r.reason ? <div className="text-amber-200/80">{r.reason}</div> : null}
                     {[...(r.qc?.hard_fail || []), ...(r.qc?.advisory || [])].join(" · ") || (r.status === "animated" ? "no flags" : "")}

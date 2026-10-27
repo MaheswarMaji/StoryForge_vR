@@ -28,7 +28,8 @@ DEFAULTS = {"enabled": True, "videos_per_day": 3, "lengths": [300, 420, 240], "c
             "mode": "clip", "clip_coverage": "mix", "art_style": "painterly_cinematic", "multishot": "key",
             "template": "puranic_legend", "max_backlog": 2,
             # fal cloud clips while today's budget/credit lasts, then the local GPU (services/cloud_budget.py)
-            "clip_engine": "cloud", "clip_cloud_model": "minimax_h3"}
+            "clip_engine": "cloud", "clip_cloud_model": "minimax_h3",
+            "script_backlog": 0}
 
 
 def _clear_failed_stills(story_id: str) -> int:
@@ -98,7 +99,7 @@ async def status(days_ago: int = 0) -> dict:
     failed = [s for s in today if s.get("status") == "needs_rework"]
     ready_min = sum(((s.get("media") or {}).get("duration_sec") or 0) for s in ready) / 60
     planned_min = ready_min + sum((s.get("target_seconds") or cfg["length_seconds"]) for s in inflight) / 60
-    rendering = await db.jobs.count_documents({"type": {"$in": ["produce", "auto_repair"]}, "status": {"$in": ["queued", "running"]}})
+    rendering = await db.jobs.count_documents({"type": {"$in": ["produce", "auto_repair", "restage"]}, "status": {"$in": ["queued", "running"]}})
     return {"enabled": cfg["enabled"], "target_videos": cfg["videos_per_day"],
             "target_min": round(cfg["videos_per_day"] * sum(cfg["lengths"]) / len(cfg["lengths"]) / 60, 1),
             "ready_min": round(ready_min, 1),
@@ -161,6 +162,39 @@ async def _create_story(cfg: dict, topic: dict, length: int = 0) -> str:
     return sid
 
 
+async def independent_count(channel_id: str) -> dict:
+    """Independent (non-series) videos of a channel: finished (in review / approved / published) and rendering now.
+    Test renders and anything before the channel went live (2026-10-21) do not count."""
+    import datetime as _dt
+    q = {"channel_id": channel_id, "series": {"$exists": False}, "teaser_of": {"$exists": False},
+         "created_at": {"$gte": _dt.datetime(2026, 10, 21)}, "title_english": {"$not": {"$regex": "TEST", "$options": "i"}}}
+    done = await db.stories.count_documents({**q, "status": {"$in": ["in_review", "approved", "published"]}})
+    rendering = await db.stories.count_documents({**q, "status": "rendering"})
+    return {"done": done, "rendering": rendering}
+
+
+async def _series_gate():
+    """Owner 2026-10-27: "first let the channel have at least 10 independent stories, then the Kapila series". A series
+    held with series_gate {min_independent, channel} is released once that many independent videos are finished or
+    rendering — the series then follows the 10th in order (render_priority), with no idle GPU in between."""
+    held = await db.stories.find({"series_gate": {"$exists": True}, "hold": True}).to_list(50)
+    gates = {}
+    for s in held:
+        g = s["series_gate"]
+        gates.setdefault((g.get("channel"), int(g.get("min_independent") or 0)), []).append(s)
+    for (ch, need), stories in gates.items():
+        n = await independent_count(ch)
+        if n["done"] + n["rendering"] < need:
+            continue
+        ids = [s["_id"] for s in stories]
+        await db.stories.update_many({"_id": {"$in": ids}}, {"$set": {"hold": False, "stage": "Released: series after the "
+                                                                                                f"{need} independent stories"},
+                                                             "$unset": {"series_gate": ""}})
+        await db.jobs.update_many({"ref_id": {"$in": ids}, "status": "held_series"}, {"$set": {"status": "cancelled"}})
+        _tg(f"🎞 {need} independent stories reached ({n['done']} finished, {n['rendering']} rendering) — the "
+            f"{len(ids)}-part series is released and renders next, in order.")
+
+
 async def tick() -> dict:
     from job_queue import enqueue
     cfg = await settings()
@@ -170,6 +204,7 @@ async def tick() -> dict:
     if not cfg["enabled"]:
         return {"reason": "autopilot disabled"}
     queued = []
+    await _series_gate()
     # deferred scripts (strong model unavailable) retry every ~20 min, up to 6 times; rejected scripts: one re-script
     async for s in db.stories.find({"autopilot": True, "status": "draft", "script_deferred_at": {"$exists": True}, "hold": {"$ne": True}}):
         if int(s.get("script_deferrals") or 0) >= 6:
@@ -181,7 +216,7 @@ async def tick() -> dict:
     async for s in db.stories.find({"autopilot": True, "status": "script_failed", "autopilot_rescripted": {"$ne": True}, "hold": {"$ne": True}}):
         await db.stories.update_one({"_id": s["_id"]}, {"$set": {"status": "draft", "autopilot_rescripted": True, "script": {}}})
         await enqueue("script", s["_id"], "Autopilot re-script after rejection")
-    rendering = await db.jobs.count_documents({"type": {"$in": ["produce", "auto_repair"]}, "status": {"$in": ["queued", "running"]}})
+    rendering = await db.jobs.count_documents({"type": {"$in": ["produce", "auto_repair", "restage"]}, "status": {"$in": ["queued", "running"]}})
     # a render that failed on a GPU / studio error gets ONE automatic retry after the GPU is cleared (2026-10-23: a CUDA
     # error in the stills batch left Garuda failed and nothing retried it)
     async for s in db.stories.find({"autopilot": True, "status": "failed", "render_retried": {"$ne": True}, "hold": {"$ne": True}}):
@@ -199,7 +234,9 @@ async def tick() -> dict:
             _tg(f"🔁 Autopilot: “{s.get('title_english') or s['_id']}” failed on a GPU/studio error ({err.strip()[:100]}). "
                 "Cleared the GPU and retrying the render once; finished work is reused.")
             break
-    async for s in db.stories.find({"autopilot": True, "status": "script_ready", "hold": {"$ne": True}}).sort("created_at", 1):
+    # owner series first (render_priority, e.g. the Kapila parts in order), then oldest first
+    async for s in db.stories.find({"autopilot": True, "status": "script_ready", "hold": {"$ne": True}}).sort(
+            [("render_priority", -1), ("created_at", 1)]):
         if (s.get("target_seconds") or 0) < cfg["length_seconds"] - 30 and not s.get("autopilot_rescripted"):
             # written for an older, shorter length setting (owner 2026-10-21: 3-4 min) — rewrite once before rendering
             await db.stories.update_one({"_id": s["_id"]}, {"$set": {"target_seconds": cfg["length_seconds"], "status": "draft",
@@ -219,12 +256,21 @@ async def tick() -> dict:
                 f"director storyboard {((s.get('script') or {}).get('director') or {}).get('applied', 0)} scenes")
     st = await status()
     created = None
-    scripting = await db.stories.count_documents({"autopilot": True, "status": {"$in": ["draft", "scripting", "script_ready"]}})
+    scripting = await db.stories.count_documents({"autopilot": True, "status": {"$in": ["draft", "scripting"]}})
     t0, t1 = _today_bounds()
     made_today = await db.stories.count_documents({"autopilot": True, "created_at": {"$gte": t0, "$lt": t1}})
     cap = 2 * cfg["videos_per_day"]  # never more than 2x the plan, even when videos fail the gate
     on_track = st["ready"] + st["in_flight"]
-    if on_track < cfg["videos_per_day"] and rendering < cfg["max_backlog"] and scripting == 0 and made_today < cap:
+    # the next script is written (CPU/Gemini) while the current video renders, so it is ready the moment the GPU frees
+    # up (owner 2026-10-26: "pipeline remain live always"); renders stay one at a time — queuing a render is gated by
+    # max_backlog above, and only one story is ever being scripted
+    # script backlog (owner 2026-10-26: "keep generating in CPU autopilot topics for next few days for the next set"): while
+    # the GPU works through a long render queue, keep up to script_backlog finished scripts waiting — one written at a time
+    # on the CPU/Gemini; renders still start one at a time, in order, via max_backlog above
+    waiting = await db.stories.count_documents({"autopilot": True, "status": "script_ready", "series": {"$exists": False}})
+    today_open = on_track < cfg["videos_per_day"] and made_today < cap
+    backlog = int(cfg.get("script_backlog") or 0) > waiting
+    if (today_open or backlog) and scripting == 0:
         ch = cfg["channels"][int(datetime.datetime.now(IST).hour) % len(cfg["channels"])]
         topic = await db.autopilot_topics.find_one({"used": False, "channel_key": ch}, sort=[("created_at", 1)])
         if not topic:
@@ -233,8 +279,9 @@ async def tick() -> dict:
         if topic:
             length = int(cfg["lengths"][made_today % len(cfg["lengths"])])
             created = await _create_story(cfg, topic, length)
-            _tg(f"🎬 Autopilot started video {made_today + 1} of {cfg['videos_per_day']} today (~{length // 60} min)\n"
-                f"{topic['topic'][:300]}\nHook: {topic.get('hook', '')[:200]}")
+            head = (f"🎬 Autopilot started video {made_today + 1} of {cfg['videos_per_day']} today" if today_open else
+                    f"📝 Autopilot writing a backlog script ({waiting + 1} of {cfg['script_backlog']} waiting for the GPU)")
+            _tg(f"{head} (~{length // 60} min)\n{topic['topic'][:300]}\nHook: {topic.get('hook', '')[:200]}")
     return {"queued_for_render": queued, "created": created, **st}
 
 
@@ -254,6 +301,8 @@ async def summary(days_ago: int = 0) -> str:
     text = (f"🌙 Autopilot summary: {st['ready']} of {st['target_videos']} videos ready to post "
             f"({st['ready_min']} min), {st['in_flight']} in progress, {st['rework']} need rework\n" + "\n".join(lines or ["(no videos started)"]))
     if not days_ago:
+        from services import daily_publish
+        text += "\n" + await daily_publish.summary_line()
         from services import cloud_budget
         b = await cloud_budget.today()
         text += (f"\n☁️ fal clips today: {b.get('clips', 0)} · ${float(b.get('spent_usd') or 0):.2f} of ${cloud_budget.cap_usd():.0f}"

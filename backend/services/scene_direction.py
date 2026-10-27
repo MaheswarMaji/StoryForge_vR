@@ -62,7 +62,10 @@ def allows_extras(chunk: dict, story: dict = None) -> bool:
     return bool(story) and any(is_group(c) for c in cast_chars(story, chunk))
 
 
-POSES = (("lying asleep", r"sleep|asleep|slumber|\blies\b|lying|reclin|rests (peacefully|on|upon)|resting (peacefully|on)"), ("kneeling", r"kneel"), ("bowing", r"\bbow"),
+# "reclines on a silk couch … melancholic" is awake: only sleep words make a sleeper (2026-10-26, Yayati scene 33 was
+# sent as "lying asleep" while the text described his frowning face)
+POSES = (("lying asleep", r"sleep|asleep|slumber|rests peacefully|resting peacefully"),
+         ("reclining", r"\blies\b|lying|reclin|rests (on|upon)|resting (on|upon)|lounging"), ("kneeling", r"kneel"), ("bowing", r"\bbow"),
          ("sitting", r"\bsits?\b|sitting|seated"))
 
 

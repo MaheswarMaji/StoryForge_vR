@@ -196,10 +196,28 @@ async def list_stories(request: Request, channel_id: Optional[str] = None, statu
     return out
 
 
+def _versioned_frames(d: dict) -> dict:
+    """Scene stills get a ?v=<mtime> URL: the path never changes when a director edit or a redraw replaces the picture,
+    so browsers kept showing the cached old image (2026-10-27). The final video already gets ?v= when rebuilt."""
+    m = d.get("media") or {}
+    fr = m.get("frames")
+    if isinstance(fr, list):
+        out = []
+        for u in fr:
+            if isinstance(u, str) and u.startswith("/api/media/") and "?" not in u:
+                try:
+                    u = f"{u}?v={int((MEDIA_ROOT / u[len('/api/media/'):]).stat().st_mtime)}"
+                except OSError:
+                    pass
+            out.append(u)
+        m["frames"] = out
+    return d
+
+
 @router.get("/stories/{story_id}")
 async def get_story(story_id: str, request: Request):
     s = await _owned_story(request, story_id)
-    return Story.from_mongo(s).model_dump()
+    return _versioned_frames(Story.from_mongo(s).model_dump())
 
 
 @router.post("/stories/{story_id}/script")
@@ -328,6 +346,8 @@ class SegmentRegenerateBody(BaseModel):
 @router.post("/stories/{story_id}/segments/{index}/regenerate")
 async def regen_segment(story_id: str, index: int, request: Request, body: Optional[SegmentRegenerateBody] = None):
     s = await _owned_story(request, story_id)
+    if await _render_active(story_id):
+        raise HTTPException(409, "this video is rendering — use the director after the render finishes")
     chunks = (s.get("script") or {}).get("chunks") or []
     if index < 0 or index >= len(chunks):
         raise HTTPException(400, "invalid segment index")
@@ -342,7 +362,10 @@ async def regen_segment(story_id: str, index: int, request: Request, body: Optio
                 "asset_id": str(e.get("asset_id") or "")[:200]}
         if edit["asset_id"] and not await db.assets.find_one({"_id": edit["asset_id"]}, {"_id": 1}):
             raise HTTPException(400, "that library asset does not exist")
-        if edit["op"] not in EDIT_OPS or not (edit["prompt"] or edit["asset_id"]) or (edit["op"] == "background_ref" and not edit["asset_id"]):
+        if edit["op"] == "undo":  # back to the still from before the last image edit
+            if not (MEDIA_ROOT / "frames" / story_id / f"{index:02d}.prev.png").is_file():
+                raise HTTPException(400, "this scene has no earlier image to go back to")
+        elif edit["op"] not in EDIT_OPS or not (edit["prompt"] or edit["asset_id"]) or (edit["op"] == "background_ref" and not edit["asset_id"]):
             raise HTTPException(400, f"image edit needs op ({'|'.join(EDIT_OPS)}) and a prompt")
         if edit["op"] == "inpaint" and not (isinstance(edit["box"], list) and len(edit["box"]) == 4
                                              and all(isinstance(v, (int, float)) and 0 <= v <= 1000 for v in edit["box"])):
@@ -417,6 +440,16 @@ class SceneEditBody(BaseModel):
     lipsync: Optional[bool] = None     # talking character: the clip's mouth follows the narration (clip mode)
 
 
+RENDER_TYPES = ["produce", "auto_repair", "restage", "improve", "edit_request", "recompile"]
+
+
+async def _render_active(story_id: str) -> bool:
+    """A render of THIS story is queued or running — a director change now would delete media the render is using
+    (2026-10-27: an edit deleted 7 Yayati scenes mid-render and the final was assembled without them)."""
+    return bool(await db.jobs.count_documents({"ref_id": story_id, "type": {"$in": RENDER_TYPES},
+                                               "status": {"$in": ["queued", "running"]}}, limit=1))
+
+
 @router.patch("/stories/{story_id}/scenes/{index}")
 async def edit_scene(story_id: str, index: int, body: SceneEditBody, request: Request):
     """Director: change one scene's fields. Media that depend on a changed field are dropped so only that scene
@@ -424,7 +457,7 @@ async def edit_scene(story_id: str, index: int, body: SceneEditBody, request: Re
     from pipeline import _invalidate_caches
     from services import sfx, shots
     s = await _owned_story(request, story_id)
-    if s.get("status") in ("rendering", "scripting"):
+    if s.get("status") in ("rendering", "scripting") or await _render_active(story_id):
         raise HTTPException(409, "wait for the active job to finish")
     chunks = (s.get("script") or {}).get("chunks") or []
     if not 0 <= index < len(chunks):
@@ -871,6 +904,10 @@ class ReviewBody(BaseModel):
 @router.post("/stories/{story_id}/review")
 async def review(story_id: str, body: ReviewBody, request: Request):
     s = await _owned_story(request, story_id)
+    if body.action == "request_edits":
+        # removed 2026-10-27 (owner): a free-text note let a model choose which scenes and fields to rewrite — on Yayati
+        # it rewrote 8 unrelated scenes and deleted their media mid-render. Scene fixes go through the segment director.
+        raise HTTPException(410, "Request Edits was removed — use the director on the segment you want to change")
     mapping = {"approve": "approved", "reject": "rejected", "request_edits": "edits_requested"}
     if body.action not in mapping:
         raise HTTPException(400, "action must be approve|reject|request_edits")
@@ -887,6 +924,8 @@ async def review(story_id: str, body: ReviewBody, request: Request):
         {"_id": story_id},
         {"$set": {"status": mapping[body.action], "review_notes": body.notes,
                   "stage": stage, "updated_at": utcnow(),
+                  # the daily upload goes oldest approval first (services/daily_publish.py)
+                  **({"approved_at": utcnow()} if body.action == "approve" else {}),
                   **({"qc_override": {"scenes": failed, "at": utcnow()}} if body.action == "approve" and failed else {})}})
     job_id = None
     if body.action == "request_edits":

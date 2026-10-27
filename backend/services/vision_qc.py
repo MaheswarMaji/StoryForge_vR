@@ -209,7 +209,9 @@ async def frame_check(story: dict, chunk: dict, frame: Path) -> dict:
         figs_side.write_text(json.dumps({"key": img_key, "version": VERSION, "figures": figs}, ensure_ascii=False))
     cast = _cast_names(story, chunk)
     k = _key(img_key, json.dumps(figs, sort_keys=True), bible(story), cast, RULES_VERSION,
-             json.dumps(chunk.get("video_prompt") or "", ensure_ascii=False))
+             json.dumps(chunk.get("video_prompt") or "", ensure_ascii=False),
+             # the verdict depends on whether extras are allowed: a description repair (crowd) must not hit a stale "fail"
+             str(bool(chunk.get("crowd"))), str(chunk.get("image_prompt") or ""))
     side = Path(f"{frame}.qc.json")
     try:
         cached = json.loads(side.read_text())

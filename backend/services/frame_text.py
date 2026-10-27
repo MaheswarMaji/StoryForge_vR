@@ -15,7 +15,7 @@ import re
 
 # fits the A2 whole (16 tok/s); gemma4:26b only partly fitted and crawled at 0.2-3 tok/s (calibration 2026-10-24)
 MODEL = os.environ.get("FRAME_TEXT_MODEL", "gemma3:12b")
-VERSION = "ft5"
+VERSION = "ft6"  # ft6 2026-10-26: unnamed people resolved, shot labels stripped, abstract clip prompts made concrete
 
 PROMPT = """You turn a film shot description into ONE still image description for an image generator.
 Rules:
@@ -63,9 +63,31 @@ def framing(chunk: dict) -> str:
     return "medium"
 
 
+# the multi-shot split's labels ("— the whole scene and its setting", "— King Yayati in the moment of action",
+# "— Puru's face and shock") are instructions to the splitter, not part of the picture (22 of Yayati's 45 visuals)
+SHOT_LABEL = re.compile(r"\s+—\s+(the whole scene and its setting|[^—.]{1,60} in the moment of action|[^—.]{1,60}'s face and[^—]*)\s*$", re.I)
+# people the writer may add without naming them; with crowd=false the stills prompt then says "Nobody else in the
+# picture" next to "surrounded by beautiful women" — the contradiction behind Yayati scene 33's four failed redraws
+PEOPLE = re.compile(r"\b(women|woman|men|man|girls?|boys?|dancers?|maidens?|courtiers?|courtesans?|servants?|maids?|"
+                    r"attendants?|guards?|soldiers?|priests?|high priest|brahmins?|sages?|villagers?|citizens?|people|"
+                    r"crowd|onlookers?|musicians?|children|child|ministers?|followers?|devotees?|guests?|figures?|"
+                    r"strangers?|warriors?|hunters?|merchants?|subjects)\b", re.I)
+# a clip prompt that tells instead of shows ("Show Yayati's acceptance…", "Use visual effects to show…")
+ABSTRACT = re.compile(r"^\s*(show|highlight|use |emphasi[sz]e|depict the|convey|capture|focus on|illustrate|portray|"
+                      r"express|demonstrate|reflect)\b", re.I)
+
+
 def _source(chunk: dict) -> str:
     text = str(chunk.get("visual") or "").strip() or str(chunk.get("video_prompt") or "")
-    return re.split(r"\bStaging:", text)[0].strip()
+    return SHOT_LABEL.sub("", re.split(r"\bStaging:", text)[0].strip()).strip()
+
+
+def extras_named(visual: str, cast_names: list) -> list:
+    """Unnamed people in a frame text (not part of a cast member's name: 'Sage Shukracharya' is not 'a sage')."""
+    low = visual.lower()
+    for n in cast_names:
+        low = low.replace(str(n).lower(), " ")
+    return sorted({m.group(0).lower() for m in PEOPLE.finditer(low)})
 
 
 MOTION = re.compile(r"\b(run|runs|running|ran|walk|walks|walking|stride|strides|striding|chase|chases|chasing|flee|"
@@ -104,14 +126,16 @@ def _named(name: str, text: str) -> bool:
     return any(w in low for w in words) or name.lower() in low
 
 
-async def apply(story: dict, chunks: list) -> list:
-    """Write image_prompt (+ crowd) for every chunk that has none from this version. Returns the changed indexes.
-    A failed rewrite leaves that chunk on its original text (the stills still run)."""
+async def apply(story: dict, chunks: list, only=None, feedback: str = "") -> list:
+    """Write image_prompt (+ crowd) for every chunk that has none from this version (or the `only` indexes, always).
+    Returns the changed indexes. A failed rewrite leaves that chunk on its original text (the stills still run).
+    feedback: why the previous still failed (the scene review's own words) — used when the ladder repairs a text."""
     from services import llm, scene_direction
     names = {c.get("id"): c.get("name") for c in story.get("characters") or []}
     changed = []
     for i, ch in enumerate(chunks or []):
-        if not isinstance(ch, dict) or ch.get("frame_text") == VERSION:
+        if not isinstance(ch, dict) or (only is None and ch.get("frame_text") == VERSION) or \
+                (only is not None and i not in only):
             continue
         src = _source(ch)
         if not src:
@@ -119,6 +143,8 @@ async def apply(story: dict, chunks: list) -> list:
         cast_names = [names.get(x) or x for x in ch.get("cast") or []]
         cast = ", ".join(cast_names) or "(none)"
         prompt, visual, out = PROMPT.format(framing=framing(ch), cast=cast, text=src), "", {}
+        if feedback:
+            prompt += f"\n\nThe last picture drawn from this shot failed review: {feedback}. Write the moment so it cannot happen again."
         for attempt in range(3):
             try:
                 out = await llm.ask_json("You write precise still-image descriptions. JSON only.", prompt,
@@ -134,6 +160,10 @@ async def apply(story: dict, chunks: list) -> list:
             # reference picture here and no place in the identity line — the model made a collage (bench scene 5)
             others = [names.get(x) or x for x in scene_direction.mentioned(story, visual) if x not in (ch.get("cast") or [])]
             broken = violations(framing(ch), visual, len(cast_names))
+            extra = extras_named(visual, cast_names) if not (out or {}).get("crowd") else []
+            if extra:
+                broken.append(f"it shows people who are not in the cast ({', '.join(extra)}): remove them, or — only if the "
+                              "moment needs them — keep them as a distant background crowd and set \"crowd\": true")
             if not missing and not others and not broken and len(visual.split()) >= 6:
                 break
             if broken:
@@ -147,7 +177,14 @@ async def apply(story: dict, chunks: list) -> list:
         if not visual:
             continue
         ch["image_prompt"] = visual
-        ch["crowd"] = bool((out or {}).get("crowd"))
+        # people the text still names are meant to be drawn: never pair them with "Nobody else in the picture"
+        ch["crowd"] = bool((out or {}).get("crowd")) or bool(extras_named(visual, cast_names))
         ch["frame_text"] = VERSION
+        # the clip prompt follows the picture when it only told what to convey ("Show Yayati's acceptance…")
+        vp = str(ch.get("video_prompt") or "")
+        if ABSTRACT.search(vp):
+            staging = re.search(r"\bStaging:.*", vp, re.S)
+            ch["video_prompt_original"] = vp
+            ch["video_prompt"] = visual + (" " + staging.group(0) if staging else "")
         changed.append(i)
     return changed

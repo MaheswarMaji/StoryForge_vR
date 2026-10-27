@@ -110,6 +110,18 @@ def analyse(story: dict) -> dict:
                          else (f"{len(vq) - len(vskip)} scenes intelligible" if vq else "not recorded")))
     if vq:  # a skipped check is not a pass (2026-10-22)
         checks.append(_check("narration_qc_ran", not vskip, f"narration QC skipped on scenes {vskip}" if vskip else "ran on every scene"))
+    # one narrator engine per video (2026-10-26: Edge was unreachable for one scene of Yayati and the router fell back to
+    # Kokoro — a different voice mid-video). Edge alone writes a <scene>.mp3.words.json; when the video used Edge, a scene
+    # without it was voiced by a fallback and is re-voiced by the automatic repair
+    aud = MEDIA_ROOT / "audio" / sid
+    voiced = [i for i in range(len(chunks_)) if (aud / f"{i:02d}.mp3").exists()]
+    asked = any(str(c.get("voice") or "").startswith("edge:") for c in chunks_)  # the script names Edge voices
+    if asked or any((aud / f"{i:02d}.mp3.words.json").exists() for i in voiced):  # …or the video used Edge
+        mixed = [i + 1 for i in voiced if not (aud / f"{i:02d}.mp3.words.json").exists()
+                 and (not asked or str(chunks_[i].get("voice") or "").startswith("edge:") or not chunks_[i].get("voice"))]
+        checks.append(_check("voice_engine", not mixed, f"scenes {mixed} voiced by a fallback engine, not the video's Edge "
+                             "voice" if mixed else "one voice engine throughout"))
+        vbad = sorted(set(vbad) | set(mixed))
     if mode == "clip":
         rep = m.get("clip_report") or {}
         fb = [int(k) + 1 for k, v in rep.items() if v.get("status") != "animated"]
@@ -154,6 +166,11 @@ def analyse(story: dict) -> dict:
             elif vs >= floor:
                 checks.append(_check("viral_score", False, f"{vs}/100 — below the {vmin} target, above the {floor} floor",
                                      blocking=False))
+            elif (story.get("script") or {}).get("imported_verbatim"):
+                # an owner-supplied, locked script is never rewritten automatically, so blocking it only throws away
+                # the render: the score goes to the owner's review instead (2026-10-26, Yayati)
+                checks.append(_check("viral_score", False, f"{vs}/100 — below the {floor} floor; owner-supplied script, "
+                                     f"for review", blocking=False))
             else:
                 checks.append(_check("viral_score", False, f"{vs}/100 — below the {floor} floor (target {vmin})"))
     ed = (story.get("script") or {}).get("editor") or {}
@@ -165,6 +182,10 @@ def analyse(story: dict) -> dict:
     blocking = [c for c in checks if c["blocking"] and not c["ok"]]
     score = round(100 * sum(c["ok"] for c in checks) / max(1, len(checks)))
     short_i = [int(x) for x in short]
+    # scenes with no clip at all are re-made too (2026-10-27: an edit deleted 7 Yayati scenes; the repair re-made only
+    # the one QC had flagged and the video stayed 38/45). Scenes the owner excluded from the video are left out.
+    short_i += [i for i, c in enumerate(chunks) if not (isinstance(c, dict) and c.get("excluded"))
+                and not (MEDIA_ROOT / "clips" / sid / f"{i:02d}.mp4").exists()]
     return {"ok": not blocking, "score": score, "checks": checks, "blocking": [c["name"] for c in blocking],
             "failed_scenes": sorted(set(bad + vbad)),
             # what an automatic repair would re-make (0-based scene indices)
