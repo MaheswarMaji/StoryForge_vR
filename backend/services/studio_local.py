@@ -252,6 +252,10 @@ def _aliases(key: str, name: str, story: dict) -> list:
     found = [name, key]
     for item in story.get("characters") or []:
         if isinstance(item, dict) and item.get("name") == name:
+            # the character's own full id: _slug cuts keys at 24 characters, so a scene cast of
+            # "vishwamitra_middle_ascetic" (26) matched nothing and failed the render (2026-10-28)
+            if isinstance(item.get("id"), str):
+                found.append(item["id"])
             extra = item.get("aliases", [])
             if isinstance(extra, list):
                 found += [x for x in extra if isinstance(x, str)]
