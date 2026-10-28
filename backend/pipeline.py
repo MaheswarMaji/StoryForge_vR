@@ -1595,17 +1595,39 @@ async def produce_video(story_id: str, setp, job_id=""):
         await setp(4, "Asset library: matching locations and elements")
         await asset_needs.prepare(story, story["script"]["chunks"])
         # every character built distinctly BEFORE any scene (owner review 2026-10-22)
-        from services import cast_builder
-        try:
-            async def _cast_note(text):
-                await setp(5, text)
-                await set_story(stage=text)
-            built = await cast_builder.build(story, note=_cast_note)
-            from services import cast_design
+        from services import cast_builder, cast_design, preflight
+
+        async def _cast_note(text):
+            await setp(5, text)
+            await set_story(stage=text)
+
+        async def _build_cast():
+            try:
+                # cast frozen once stills exist: a look-alike re-render mid-render changed a reference portrait, the
+                # stills request changed with it and the whole 24-scene batch was redrawn (Vishwamitra ×3, 2026-10-27)
+                built = await cast_builder.build(story, note=_cast_note, look_alikes=not has_stills)
+            except Exception as e:  # recorded, never swallowed: the preflight below holds the story on it
+                built = {"build_error": str(e)[:300]}
+                print(f"[pipeline] cast build failed for {story_id}: {str(e)[:200]}", flush=True)
             cast_design.apply_states(story, chunks)  # the older selves, also in this render's own scene list
             print(f"[pipeline] cast built for {story_id}: {built}", flush=True)
-        except Exception as e:
-            print(f"[pipeline] cast portraits not built ({str(e)[:200]}) — the stills batch designs them", flush=True)
+            return built
+
+        built = await _build_cast()
+        # render contract before any scene is drawn (owner 2026-10-28): a part of the cast that failed, a stage that was
+        # never drawn, a cast id the stills request cannot resolve, a woman's portrait with a beard → ONE repair (the
+        # rejected portraits dropped, the cast rebuilt), else the story is held with the reasons
+        from services import portrait_qc
+        await set_story(stage="Preflight: checking the cast before any scene is drawn")
+        problems = preflight.check(story, chunks, channel, report=built) + \
+            await portrait_qc.problems(story, chunks, drop=not has_stills)
+        if problems and not has_stills:
+            print(f"[pipeline] preflight {story_id}: {problems} — rebuilding the cast once", flush=True)
+            await set_story(stage="Preflight: repairing the cast before any scene is drawn")
+            built = await _build_cast()
+            problems = preflight.check(story, chunks, channel, report=built) + await portrait_qc.problems(story, chunks)
+        if problems:
+            raise StoryHeld(problems)
         # script ↔ visual consistency on the text, before anything is drawn (owner 2026-10-26): contradictory hair
         # colours in a scene's visual are corrected for the age the character has there; the rest is reported
         from services import script_consistency
@@ -2268,6 +2290,14 @@ async def _auto_fix_script(story_id, story, set_story, setp):
 
 class StoryRejected(RuntimeError):
     """The storyline is broken beyond a targeted fix: the story goes back for a fresh script, nothing is rendered."""
+
+
+class StoryHeld(RuntimeError):
+    """The render contract failed before any scene was drawn (services/preflight) and one repair did not fix it: the
+    story waits with the exact reasons instead of being drawn wrong. The script is kept."""
+    def __init__(self, problems: list):
+        self.problems = list(problems)
+        super().__init__("; ".join(self.problems))
 
 
 async def _story_gate(story_id, story, set_story, setp, fix: bool = True):

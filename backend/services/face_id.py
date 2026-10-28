@@ -109,6 +109,30 @@ def confusable(portraits: dict, threshold: float = None, skip=()) -> list:
     return sorted(out, key=lambda r: -r[2])
 
 
+_SCRIPT_GA = r"""
+import json, sys, cv2
+from insightface.app import FaceAnalysis
+app = FaceAnalysis(name="buffalo_l", root=sys.argv[1], providers=["CPUExecutionProvider"],
+                   allowed_modules=["detection", "genderage"])
+app.prepare(ctx_id=-1, det_size=(640, 640), det_thresh=0.35)
+im = cv2.imread(sys.argv[2])
+fs = app.get(im) if im is not None else []
+f = max(fs, key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1])) if fs else None
+print("FACE_JSON " + json.dumps({"gender": "M" if f.gender == 1 else "F", "age": int(f.age)} if f is not None else None))
+"""
+
+
+def gender_age(path) -> dict:
+    """{"gender": "M"/"F", "age"} of the largest face, or None. A fallback only: on painted portraits the gender is
+    usually right (missed one bearded woman of three) and the age is not reliable (a 42-year-old read as 29)."""
+    if not (path and Path(path).is_file() and available()):
+        return None
+    r = subprocess.run([PYTHON, "-c", _SCRIPT_GA, MODELS, str(path)], capture_output=True, text=True, timeout=300,
+                       env={**os.environ, "OMP_NUM_THREADS": "8"})
+    line = next((l for l in r.stdout.splitlines() if l.startswith("FACE_JSON ")), None)
+    return json.loads(line[len("FACE_JSON "):]) if line else None
+
+
 def faces(paths) -> dict:
     """{path: [{box [x0,y0,x1,y1], score, emb}]} — every face in each image (scene stills). Not cached: stills change."""
     paths = [str(p) for p in paths if p and Path(p).is_file()]

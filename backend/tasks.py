@@ -935,11 +935,30 @@ async def run_script_segment_job(job, setp):
 
 
 async def run_produce_job(job, setp):
-    from pipeline import StoryRejected, produce_video
+    from pipeline import StoryHeld, StoryRejected, produce_video
     try:
         await produce_video(job["ref_id"], setp, job_id=job["_id"])
     except StoryRejected as e:
         await _story_rejected(job, e)
+    except StoryHeld as e:
+        await _story_held(job, e, setp)
+
+
+async def _story_held(job, e, setp):
+    """The render contract failed before any scene was drawn (services/preflight): the story waits with the reasons —
+    nothing is drawn wrong, the script is kept, and the owner is told (2026-10-28)."""
+    reasons = "; ".join(e.problems)
+    await db.stories.update_one({"_id": job["ref_id"]}, {"$set": {
+        "status": "needs_rework", "stage": f"Held before drawing: {reasons[:300]}", "error": reasons[:1000],
+        "media.preflight": {"ok": False, "problems": e.problems, "at": utcnow().isoformat()}}})
+    await setp(None, f"Held before drawing: {reasons[:200]}")
+    try:
+        import health
+        s = await db.stories.find_one({"_id": job["ref_id"]}, {"title_english": 1})
+        health.telegram(f"⏸ “{(s or {}).get('title_english') or job['ref_id']}” held before drawing — "
+                        f"{reasons[:600]}")
+    except Exception:
+        pass
 
 
 async def _story_rejected(job, e):
@@ -1216,12 +1235,23 @@ async def run_restage_job(job, setp):
     the earlier single "old" variants are dropped, the cast is rebuilt (stage portraits with their own costumes and the
     identity gate), and every scene showing a character at another age is re-made by auto-repair (fresh still through
     the scene review incl. the life-stage check, new animation, recompile, final gate)."""
-    from pipeline import auto_repair, _load_story
-    from services import cast_builder
+    from pipeline import StoryHeld
+    try:
+        await _restage(job, setp)
+    except StoryHeld as e:
+        await _story_held(job, e, setp)
+
+
+async def _restage(job, setp):
+    from pipeline import StoryHeld, auto_repair, _load_channel, _load_story
+    from services import cast_builder, preflight
     sid = job["ref_id"]
     story = await _load_story(sid)
     chars = story.get("characters") or []
-    base_of = {c["id"]: c["age_of"] for c in chars if c.get("age_of")}
+    # only LEGACY older selves (made before life stages: no "stage") are dropped and remade. A stage the story already
+    # plans (the owner's 48-year-old Arjuna, "Vishwamitra in austerity") is kept with its description and scenes —
+    # dropping it left nothing to draw (2026-10-28)
+    base_of = {c["id"]: c["age_of"] for c in chars if c.get("age_of") and not c.get("stage")}
     chunks = story["script"]["chunks"]
     # owner-requested extra scenes (story.restage_edits {"<0-based>": {visual, video_prompt, cast}}) — kept off the
     # chunks until now so a render still finishing cannot overwrite them; the narration is never touched
@@ -1235,9 +1265,10 @@ async def run_restage_job(job, setp):
     for ch in chunks:
         ch["cast"] = list(dict.fromkeys(base_of.get(x, x) for x in ch.get("cast") or []))
     refs = {k: v for k, v in (story.get("library_refs") or {}).items() if k not in base_of}
-    story.update(characters=[c for c in chars if not c.get("age_of")], library_refs=refs, age_states={})
+    states = {k: v for k, v in (story.get("age_states") or {}).items() if k not in base_of}
+    story.update(characters=[c for c in chars if c.get("id") not in base_of], library_refs=refs, age_states=states)
     await db.stories.update_one({"_id": sid}, {"$set": {"characters": story["characters"], "library_refs": refs,
-                                                        "script.chunks": chunks, "age_states": {},
+                                                        "script.chunks": chunks, "age_states": states,
                                                         "media.auto_repairs": 0, "status": "rendering",
                                                         "stage": "Life stages: rebuilding the cast"}})
 
@@ -1246,6 +1277,17 @@ async def run_restage_job(job, setp):
     await setp(3, "Life stages: rebuilding the cast")
     report = await cast_builder.build(story, note=note, look_alikes=False)
     story = await _load_story(sid)
+    # the same render contract as a new render: nothing is redrawn from a cast that is not complete
+    from services import portrait_qc
+    problems = preflight.check(story, story["script"]["chunks"], await _load_channel(story), report=report) + \
+        await portrait_qc.problems(story, story["script"]["chunks"], drop=True)
+    if problems:  # one repair: rejected portraits were dropped, the cast builder draws them again
+        report = await cast_builder.build(story, note=note, look_alikes=False)
+        story = await _load_story(sid)
+        problems = preflight.check(story, story["script"]["chunks"], await _load_channel(story), report=report) + \
+            await portrait_qc.problems(story, story["script"]["chunks"])
+    if problems:
+        raise StoryHeld(problems)
     from services import script_consistency
     issues = script_consistency.check(story, story["script"]["chunks"], fix=True)
     await db.stories.update_one({"_id": sid}, {"$set": {"media.consistency": issues, "script.chunks": story["script"]["chunks"]}})

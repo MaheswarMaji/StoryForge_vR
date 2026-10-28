@@ -1,0 +1,629 @@
+{
+ "_id": "6adfbfaea2340439eb62dabc",
+ "title_english": "Arjuna vs Babruvahana: When a Son Defeated His Father | Mahabharata Story",
+ "characters": [
+  {
+   "id": "arjuna",
+   "name": "Arjuna",
+   "library_id": "std_arjuna",
+   "description": "Arjuna: human face, wheat-brown skin, young clean-shaven warrior prince with dark curly shoulder-length hair, golden crown, deep-blue armour over a white dhoti with a red waist sash, holding the Gandiva bow"
+  },
+  {
+   "id": "arjuna_adult",
+   "name": "Arjuna (Ashvamedha campaign)",
+   "age_of": "arjuna",
+   "stage": "adult",
+   "description": "Male, 48 years old, medium wheat-brown Indian skin, long oval face, defined jaw, straight nose, intense deep-set dark eyes, black slightly wavy shoulder-length hair tied back for battle, neat light stubble (no full beard), tall seasoned warrior build (not a bodybuilder), deep navy-blue and antique-gold royal war garment, bronze-gold ancient Indian armour with restrained engraving on chest and shoulders, simple gold armlets and earrings, waist sash, the Gandiva bow and a full quiver"
+  },
+  {
+   "id": "babruvahana",
+   "name": "King Babruvahana",
+   "library_id": "3d70865314294add",
+   "description": "Male, 25 years old, medium to deep wheat-brown skin, youthful oval face, clear cheekbones, firm chin, expressive dark eyes, thick black hair tied back with a few strands near the forehead, a light groomed moustache and very light stubble, lean athletic archer's build, deep emerald-green, antique-gold and maroon royal costume, light green-and-gold ancient armour, a medium-height crown of the young king of Manipura, bow and quiver; his battle standard bears a golden lion",
+   "aliases": [
+    "Babruvahana"
+   ],
+   "face_traits": {
+    "_g": "m",
+    "face": "long narrow face with a prominent chin",
+    "nose": "short rounded nose",
+    "brows": "softly curved eyebrows",
+    "eyes": "almond eyes set close together"
+   },
+   "face_ref": "painterly_cinematic:m_young_04"
+  },
+  {
+   "id": "ulupi",
+   "name": "Ulupi",
+   "description": "Female, 32 years old, light-medium wheat-brown skin, oval face, sharp intelligent dark eyes, clear eyebrows, long thick black hair in a refined updo with a few loose strands, deep teal, emerald and gold regal costume, serpent-motif gold jewellery and a small serpent-inspired crown, a subtle ornament on the forehead; a fully human woman — serpent motifs only in her jewellery; calm, wise, mysterious",
+   "aliases": [
+    "Naga princess Ulupi"
+   ]
+  },
+  {
+   "id": "chitrangada",
+   "name": "Queen Chitrangada",
+   "description": "Female, 42 years old, medium wheat-brown skin, mature beautiful face, expressive eyes, clear jawline, long black hair in a neat royal bun, deep maroon, red and antique-gold royal sari, restrained gold jewellery of the Manipura court; dignified, maternal, grieving with restraint",
+   "aliases": [
+    "Chitrangada"
+   ],
+   "face_traits": {
+    "_g": "f",
+    "face": "heart-shaped face with a pointed chin",
+    "nose": "long straight elegant nose",
+    "brows": "thin high-arched eyebrows",
+    "eyes": "narrow almond eyes",
+    "lips": "full lips",
+    "build": "petite build"
+   },
+   "face_ref": "painterly_cinematic:f_adult_10"
+  },
+  {
+   "id": "yudhishthira",
+   "name": "King Yudhishthira",
+   "description": "Male, 50 years old, medium wheat-brown skin, calm mature face, grave eyes, black hair mixed with grey, a short neat beard with grey, cream, white and antique-gold royal garments; righteous, grave, regal",
+   "aliases": [
+    "Yudhishthira"
+   ],
+   "face_traits": {
+    "_g": "m",
+    "face": "long oval face with high cheekbones",
+    "nose": "sharp narrow nose",
+    "brows": "bushy low eyebrows",
+    "eyes": "hooded heavy-lidded eyes",
+    "build": "stocky build"
+   },
+   "face_ref": "painterly_cinematic:m_adult_05"
+  },
+  {
+   "id": "bhishma",
+   "name": "Bhishma",
+   "library_id": "std_bhishma",
+   "description": "Bhishma: human face, elderly warrior with a long white beard and white hair, silver armour, white robes, bow"
+  },
+  {
+   "id": "ashvamedha_horse",
+   "name": "Ashvamedha horse",
+   "description": "A magnificent white sacrificial horse of the Ashvamedha, realistic anatomy, a gold-embroidered cream saddle cloth, a small golden plate on the forehead and marigold garlands"
+  },
+  {
+   "id": "manipura_soldiers",
+   "name": "Manipura soldiers",
+   "description": "Soldiers, ministers and brahmins of the Manipura court in green, maroon and gold, each a different face",
+   "aliases": [
+    "soldiers",
+    "ministers and brahmins"
+   ]
+  },
+  {
+   "id": "hastinapura_court",
+   "name": "Hastinapura court crowd",
+   "description": "Priests and courtiers of Hastinapura in cream, white and saffron, each a different face",
+   "aliases": [
+    "priests",
+    "royal court"
+   ]
+  }
+ ],
+ "age_states": {
+  "arjuna_adult": [
+   0,
+   4,
+   8,
+   9,
+   14,
+   15,
+   16,
+   17,
+   18,
+   19,
+   21,
+   22,
+   23,
+   24,
+   27,
+   28,
+   30,
+   31,
+   32,
+   33,
+   36,
+   37,
+   38
+  ]
+ },
+ "library_refs": {
+  "arjuna": "/home/siddhesh/apps/storyforge/storage/characters/standard/std_arjuna_painterly_cinematic.png",
+  "bhishma": "/home/siddhesh/apps/storyforge/storage/characters/standard/std_bhishma_painterly_cinematic.png",
+  "babruvahana": "/home/siddhesh/apps/storyforge/storage/characters/user_ed1e654ced34/3d70865314294add_painterly_cinematic.png",
+  "ulupi": "/home/siddhesh/apps/storyforge/storage/characters/stories/6adfbfaea2340439eb62dabc_ulupi.png",
+  "yudhishthira": "/home/siddhesh/apps/storyforge/storage/characters/stories/6adfbfaea2340439eb62dabc_yudhishthira.png",
+  "ashvamedha_horse": "/home/siddhesh/apps/storyforge/storage/characters/stories/6adfbfaea2340439eb62dabc_ashvamedha_horse.png",
+  "manipura_soldiers": "/home/siddhesh/apps/storyforge/storage/characters/stories/6adfbfaea2340439eb62dabc_manipura_soldiers.png",
+  "hastinapura_court": "/home/siddhesh/apps/storyforge/storage/characters/stories/6adfbfaea2340439eb62dabc_hastinapura_court.png",
+  "chitrangada": "/home/siddhesh/apps/storyforge/storage/characters/stories/6adfbfaea2340439eb62dabc_chitrangada.png"
+ },
+ "mode": "clip",
+ "aspect": null,
+ "script": {
+  "chunks": [
+   {
+    "cast": [
+     "arjuna"
+    ],
+    "visual": "Dusk on a dusty battlefield near Manipura: Arjuna falls backward to the ground, an arrow in his chest, his Gandiva bow slipping from his hand",
+    "image_prompt": "Wide shot of a dusty battlefield at dusk: Arjuna falls backward, an arrow protruding from his chest, his Gandiva bow slips from his hand. The sky glows orange and purple behind him.",
+    "video_prompt": "Arjuna, a mature Indian warrior with long tied-back black hair, light stubble, bronze-gold armour over deep navy, falls backward onto a dusty battlefield at dusk, an arrow in his chest, the Gandiva bow slipping from his hand; slow motion from close to wide",
+    "shot": "wide",
+    "camera": "zoom_out"
+   },
+   {
+    "cast": [
+     "babruvahana"
+    ],
+    "visual": "Low-angle view: the Gandiva bow lies in the dust in the foreground; far behind, King Babruvahana stands motionless with his bow lowered, a golden-lion standard behind him",
+    "image_prompt": "Medium shot of King Babruvahana, standing motionless, bow lowered, against a backdrop of a golden-lion standard. The Gandiva bow lies discarded in the dusty foreground.",
+    "video_prompt": "Low-angle view: the Gandiva bow lies in the dust in the foreground; far behind, King Babruvahana stands motionless with his bow lowered, a golden-lion standard behind him",
+    "shot": "low_angle",
+    "camera": "tilt_up"
+   },
+   {
+    "cast": [],
+    "visual": "A golden-lion battle standard and a broken arrow in the dust, smoke drifting across the setting sun over the battlefield",
+    "image_prompt": "Wide shot of a desolate battlefield at sunset: a golden-lion battle standard lies discarded in the dust, next to a broken arrow. Smoke drifts across the fiery sky, obscuring the distant horizon.",
+    "video_prompt": "A golden-lion battle standard and a broken arrow in the dust, smoke drifting across the setting sun over the battlefield",
+    "shot": "wide",
+    "camera": "zoom_in"
+   },
+   {
+    "cast": [
+     "yudhishthira",
+     "hastinapura_court"
+    ],
+    "visual": "Grand courtyard of the Hastinapura palace at golden morning: King Yudhishthira stands before the sacred Ashvamedha fire with joined palms, priests of the royal court chanting around the altar",
+    "image_prompt": "Wide shot of the grand Hastinapura palace courtyard at golden morning: King Yudhishthira stands before the Ashvamedha fire, palms pressed in prayer. A distant crowd of Hastinapura court onlookers fills the background.",
+    "video_prompt": "Grand courtyard of the Hastinapura palace at golden morning: King Yudhishthira stands before the sacred Ashvamedha fire with joined palms, priests of the royal court chanting around the altar",
+    "shot": "wide",
+    "camera": "crane_up"
+   },
+   {
+    "cast": [
+     "ashvamedha_horse",
+     "arjuna"
+    ],
+    "visual": "The white Ashvamedha horse trots out through the carved palace gate; Arjuna follows close behind it on foot, his Gandiva on his shoulder",
+    "image_prompt": "Medium shot of Arjuna, walking purposefully, follows the white Ashvamedha horse as it trots through a grand, carved palace gate. Arjuna carries his Gandiva bow over his shoulder, expression resolute.",
+    "video_prompt": "The white Ashvamedha horse trots out through the carved palace gate; Arjuna follows close behind it on foot, his Gandiva on his shoulder",
+    "shot": "medium",
+    "camera": "dolly_follow"
+   },
+   {
+    "cast": [
+     "ashvamedha_horse"
+    ],
+    "visual": "Wide view over green hills, rivers and forest, the royal palace of Manipura in the distance; the white Ashvamedha horse small on the road below",
+    "image_prompt": "Wide shot of rolling green hills, a winding river, and dense forest leading to the distant royal palace of Manipura. The white Ashvamedha horse walks slowly along a dusty road in the foreground.",
+    "video_prompt": "Wide view over green hills, rivers and forest, the royal palace of Manipura in the distance; the white Ashvamedha horse small on the road below",
+    "shot": "wide",
+    "camera": "pan_right"
+   },
+   {
+    "cast": [
+     "babruvahana",
+     "manipura_soldiers"
+    ],
+    "visual": "Inside the Manipura palace hall: King Babruvahana on his throne lifts his head as kneeling Manipura soldiers bring the news",
+    "image_prompt": "Medium shot of King Babruvahana on his ornate throne, head raised in surprise. Kneeling before him are two Manipura soldiers, one gesturing urgently, the other holding a scroll.",
+    "video_prompt": "Inside the Manipura palace hall: King Babruvahana on his throne lifts his head as kneeling Manipura soldiers bring the news",
+    "shot": "medium",
+    "camera": "zoom_in"
+   },
+   {
+    "cast": [
+     "babruvahana",
+     "manipura_soldiers"
+    ],
+    "visual": "King Babruvahana walks out of the palace gate in royal dress with joined palms, ministers and brahmins carrying offerings behind him",
+    "image_prompt": "Medium shot of King Babruvahana, in royal dress, stands at a palace gate, palms pressed in prayer. Two Manipura soldiers flank him, holding ceremonial banners.",
+    "video_prompt": "King Babruvahana walks out of the palace gate in royal dress with joined palms, ministers and brahmins carrying offerings behind him",
+    "shot": "medium",
+    "camera": "zoom_in"
+   },
+   {
+    "cast": [
+     "arjuna",
+     "babruvahana"
+    ],
+    "visual": "Arjuna and King Babruvahana face each other for the first time on the road before the palace: the son bowing with joined palms, the father standing stiff and unsmiling",
+    "image_prompt": "Medium shot of Arjuna and King Babruvahana on a palace road. Arjuna stands tall, expression unsmiling. King Babruvahana bows with joined palms, showing respect.",
+    "video_prompt": "Arjuna and King Babruvahana face each other for the first time on the road before the palace: the son bowing with joined palms, the father standing stiff and unsmiling",
+    "shot": "medium",
+    "camera": "static"
+   },
+   {
+    "cast": [
+     "arjuna"
+    ],
+    "visual": "Low-angle close-up of Arjuna, eyes hard with displeasure, one hand gripping the Gandiva as he issues the challenge",
+    "image_prompt": "Low-angle close-up of Arjuna, his eyes hard with displeasure, a hand tightly gripping the Gandiva bow, his jaw set in a firm line.",
+    "video_prompt": "Low-angle close-up of Arjuna, eyes hard with displeasure, one hand gripping the Gandiva as he issues the challenge",
+    "shot": "low_angle",
+    "camera": "zoom_in"
+   },
+   {
+    "cast": [
+     "babruvahana",
+     "manipura_soldiers"
+    ],
+    "visual": "Close-up of King Babruvahana's troubled face, torn between reverence and pride, Manipura soldiers blurred behind him",
+    "image_prompt": "Close-up of King Babruvahana's troubled face, eyes reflecting inner conflict, a slight frown playing on his lips. Two Manipura soldiers stand rigidly behind him, spears held high, faces obscured by shadow.",
+    "video_prompt": "Close-up of King Babruvahana's troubled face, torn between reverence and pride, Manipura soldiers blurred behind him",
+    "shot": "close",
+    "camera": "zoom_in"
+   },
+   {
+    "cast": [
+     "ulupi"
+    ],
+    "visual": "Ulupi steps out of a soft blue mist at the edge of the palace garden, calm and regal, her serpent-motif jewellery glinting",
+    "image_prompt": "Medium shot of Ulupi stepping from a soft blue mist in a palace garden, her expression calm and regal, serpent-motif jewellery glinting in the dappled light.",
+    "video_prompt": "Ulupi, a regal Indian woman in deep teal and gold with serpent-motif jewellery, steps out of a soft blue mist at the edge of an ancient palace garden; subtle reveal through the mist, slow push-in",
+    "shot": "medium",
+    "camera": "zoom_in"
+   },
+   {
+    "cast": [
+     "ulupi",
+     "babruvahana"
+    ],
+    "visual": "Ulupi rests a hand on King Babruvahana's shoulder and speaks to him with quiet authority; he lifts his eyes, resolve forming",
+    "image_prompt": "Medium shot of Ulupi, standing beside King Babruvahana, her hand gently resting on his shoulder. He looks up at her, his expression softening with resolve as she speaks, bathed in soft light.",
+    "video_prompt": "Ulupi rests a hand on King Babruvahana's shoulder and speaks to him with quiet authority; he lifts his eyes, resolve forming",
+    "shot": "medium",
+    "camera": "zoom_in"
+   },
+   {
+    "cast": [
+     "babruvahana"
+    ],
+    "visual": "Low-angle view: King Babruvahana steps up onto his chariot with his bow, his golden-lion standard unfurling in the wind above him",
+    "image_prompt": "Medium shot of King Babruvahana, standing on a chariot, raises his bow. His golden-lion standard billows dramatically above him, catching the wind. He looks resolute.",
+    "video_prompt": "King Babruvahana, a young Indian king in emerald-green and antique-gold armour, steps onto his ancient chariot with his bow as his golden-lion standard unfurls in the wind; low-angle tracking",
+    "shot": "low_angle",
+    "camera": "dolly_follow"
+   },
+   {
+    "cast": [
+     "arjuna",
+     "babruvahana",
+     "ashvamedha_horse"
+    ],
+    "visual": "Wide symmetrical view of the open battlefield: Arjuna on the left and King Babruvahana on his chariot on the right face each other, the white Ashvamedha horse held at the edge",
+    "image_prompt": "Wide shot of a symmetrical battlefield. Arjuna stands resolute on the left, King Babruvahana sits proudly on his chariot to the right, facing each other. The white Ashvamedha horse stands calmly at the edge of the field.",
+    "video_prompt": "Wide symmetrical view of the open battlefield: Arjuna on the left and King Babruvahana on his chariot on the right face each other, the white Ashvamedha horse held at the edge",
+    "shot": "wide",
+    "camera": "static"
+   },
+   {
+    "cast": [
+     "arjuna"
+    ],
+    "visual": "Extreme close-up of Arjuna's hand drawing the Gandiva's string to his cheek, an arrow nocked, dust in the air",
+    "image_prompt": "Extreme close-up of Arjuna's hand, taut with effort, drawing the Gandiva's string towards his cheek, an arrow nocked and ready, dust motes dancing in the golden light.",
+    "video_prompt": "Extreme close-up of Arjuna's hand drawing the Gandiva's string to his cheek, an arrow nocked, dust in the air",
+    "shot": "extreme_close",
+    "camera": "zoom_in"
+   },
+   {
+    "cast": [
+     "arjuna",
+     "babruvahana"
+    ],
+    "visual": "Arjuna and King Babruvahana loose arrows at each other across the battlefield, arrows crossing in mid-air, dust rising around both",
+    "image_prompt": "Wide shot of a dusty battlefield: Arjuna and King Babruvahana stand facing each other, poised to loose arrows, their weapons arcing through the air, a cloud of dust rising from the ground.",
+    "video_prompt": "Arjuna and the young King Babruvahana loose arrows at each other across an ancient battlefield, arrows crossing in mid-air, dust rising; dynamic lateral tracking",
+    "shot": "wide",
+    "camera": "pan_left"
+   },
+   {
+    "cast": [
+     "arjuna",
+     "babruvahana"
+    ],
+    "visual": "An arrow from King Babruvahana strikes Arjuna's shoulder armour; Arjuna staggers half a step back, teeth set",
+    "image_prompt": "Medium shot of Arjuna, teeth clenched, staggers back half a step, his shoulder armour dented by an arrow. King Babruvahana stands opposite, face grim, bow still raised.",
+    "video_prompt": "An arrow strikes Arjuna's shoulder armour; the mature warrior staggers half a step back, teeth set; follow the arrow to the impact",
+    "shot": "medium",
+    "camera": "zoom_in"
+   },
+   {
+    "cast": [
+     "arjuna"
+    ],
+    "visual": "Close-up of Arjuna steadying himself, a flicker of fatherly pride on his face as he looks across at his son",
+    "image_prompt": "Close-up of Arjuna, face etched with a gentle smile, steadying himself with a hand on his thigh, his gaze fixed on his son across the space.",
+    "video_prompt": "Close-up of Arjuna steadying himself, a flicker of fatherly pride on his face as he looks across at his son",
+    "shot": "close",
+    "camera": "static"
+   },
+   {
+    "cast": [
+     "babruvahana",
+     "arjuna"
+    ],
+    "visual": "Wide view: King Babruvahana's golden-lion standard falls, cut through by Arjuna's arrow, his chariot halted in a cloud of dust",
+    "image_prompt": "Wide shot: King Babruvahana's golden-lion standard tumbles, bisected by Arjuna’s arrow, as his chariot halts amidst a swirling cloud of dust. Arjuna stands poised, his bow drawn, a look of grim determination on his face.",
+    "video_prompt": "Wide view: King Babruvahana's golden-lion standard falls, cut through by Arjuna's arrow, his chariot halted in a cloud of dust",
+    "shot": "wide",
+    "camera": "static"
+   },
+   {
+    "cast": [
+     "babruvahana"
+    ],
+    "visual": "Ground-level view: King Babruvahana leaps down from his broken chariot, bow in hand, and advances on foot through the dust",
+    "image_prompt": "Medium shot of King Babruvahana, bow raised, strides purposefully through swirling dust, emerging from behind a shattered chariot. He looks determined, his expression fierce.",
+    "video_prompt": "Ground-level view: King Babruvahana leaps down from his broken chariot, bow in hand, and advances on foot through the dust",
+    "shot": "low_angle",
+    "camera": "dolly_follow"
+   },
+   {
+    "cast": [
+     "arjuna",
+     "babruvahana"
+    ],
+    "visual": "Arjuna and King Babruvahana face each other across the battlefield near Manipura, bows drawn, their arrows crossing dramatically through the air in the warm evening light",
+    "image_prompt": "Wide shot of Arjuna and King Babruvahana, facing each other across a dusty battlefield near Manipura. Both archers hold drawn bows, arrows arcing through the warm evening light, expressions intense.",
+    "video_prompt": "Epic cinematic duel between Arjuna and Babruvahana: Arjuna, a mature Indian warrior with long tied-back black hair, subtle stubble, bronze-gold armor and deep navy clothing, wields the Gandiva bow; Babruvahana, his athletic 25-year-old son with emerald-green and antique-gold armor and a golden-lion standard; both face each other across an ancient battlefield near Manipura, arrows crossing dramatically through the air, dust in warm evening light; tragic and heroic, no gore; slow orbit",
+    "shot": "wide",
+    "camera": "orbit"
+   },
+   {
+    "cast": [
+     "arjuna",
+     "babruvahana"
+    ],
+    "visual": "King Babruvahana's arrow strikes Arjuna's chest; Arjuna falls to the dusty ground, the Gandiva dropping beside him, his son frozen with the bow still raised",
+    "image_prompt": "Wide shot of a dusty battlefield: Arjuna falls backward onto the ground, his chest pierced by an arrow, the Gandiva bow clattering beside him. King Babruvahana stands poised, bow still raised, a look of horror on his face.",
+    "video_prompt": "Babruvahana's arrow strikes Arjuna's chest and the great archer falls to the dusty ground, the Gandiva dropping beside him; slow-motion impact, wide",
+    "shot": "wide",
+    "camera": "zoom_out"
+   },
+   {
+    "cast": [
+     "babruvahana",
+     "arjuna"
+    ],
+    "visual": "High view looking down: King Babruvahana collapses unconscious in the dust a few steps from Arjuna lying still",
+    "image_prompt": "Wide shot of a dusty plain: King Babruvahana collapses forward, unconscious, near Arjuna who lies still on the ground. The sky is overcast, creating a somber mood.",
+    "video_prompt": "High view looking down: King Babruvahana collapses unconscious in the dust a few steps from Arjuna lying still",
+    "shot": "wide",
+    "camera": "zoom_out"
+   },
+   {
+    "cast": [
+     "chitrangada",
+     "arjuna"
+    ],
+    "visual": "Queen Chitrangada arrives on the battlefield and sinks to her knees beside Arjuna lying still, her hands over her mouth",
+    "image_prompt": "Medium shot of Queen Chitrangada kneeling beside Arjuna, who lies still on the battlefield. She covers her mouth with trembling hands, her face etched with distress. Dust settles on the ground around them.",
+    "video_prompt": "Queen Chitrangada arrives on the battlefield and sinks to her knees beside Arjuna lying still, her hands over her mouth",
+    "shot": "medium",
+    "camera": "zoom_in"
+   },
+   {
+    "cast": [
+     "chitrangada"
+    ],
+    "visual": "Close-up of Queen Chitrangada weeping with restraint as she looks down at her fallen husband",
+    "image_prompt": "Close-up of Queen Chitrangada's face, tears welling in her eyes as she gazes downwards, her expression a mixture of grief and quiet strength, a single hand gently clasped in her lap.",
+    "video_prompt": "Close-up of Queen Chitrangada weeping with restraint as she looks down at her fallen husband",
+    "shot": "close",
+    "camera": "zoom_in"
+   },
+   {
+    "cast": [
+     "babruvahana"
+    ],
+    "visual": "Close-up of King Babruvahana, just regaining consciousness, staring at his fallen father in horror and grief",
+    "image_prompt": "Close-up of King Babruvahana, eyes wide with horror, mouth agape, staring down at his fallen father. Tears well in his eyes, illuminated by soft, diffused light.",
+    "video_prompt": "Close-up of King Babruvahana, just regaining consciousness, staring at his fallen father in horror and grief",
+    "shot": "close",
+    "camera": "zoom_in"
+   },
+   {
+    "cast": [
+     "babruvahana",
+     "arjuna"
+    ],
+    "visual": "King Babruvahana kneels beside Arjuna's body, gripping his father's hand, tears on his face",
+    "image_prompt": "Medium shot of King Babruvahana kneeling beside Arjuna's still body. Babruvahana grips his father’s hand, tears streaming down his face, his expression filled with grief. Arjuna lies motionless, eyes closed.",
+    "video_prompt": "King Babruvahana kneels beside Arjuna's body, gripping his father's hand, tears on his face",
+    "shot": "medium",
+    "camera": "static"
+   },
+   {
+    "cast": [
+     "ulupi",
+     "babruvahana",
+     "chitrangada",
+     "arjuna"
+    ],
+    "visual": "Ulupi walks forward through the settling dust toward King Babruvahana and Queen Chitrangada kneeling beside Arjuna",
+    "image_prompt": "Medium shot of Ulupi strides forward through swirling dust, her expression resolute. King Babruvahana and Queen Chitrangada kneel beside Arjuna, their faces etched with concern.",
+    "video_prompt": "Ulupi walks forward through the settling dust toward King Babruvahana and Queen Chitrangada kneeling beside Arjuna",
+    "shot": "medium",
+    "camera": "zoom_in"
+   },
+   {
+    "cast": [
+     "ulupi"
+    ],
+    "visual": "Close-up of Ulupi's open palm holding a radiant blue-golden gem, its soft glow lighting her calm face",
+    "image_prompt": "Close-up of Ulupi's open palm, displaying a radiant blue-golden gem. Its soft glow illuminates her serene face, eyes closed in peaceful contemplation.",
+    "video_prompt": "Close-up of Ulupi's open palm holding a radiant blue-golden gem, its soft glow lighting her calm face",
+    "shot": "close",
+    "camera": "zoom_in"
+   },
+   {
+    "cast": [
+     "ulupi",
+     "arjuna",
+     "babruvahana",
+     "chitrangada"
+    ],
+    "visual": "Ulupi gently places the radiant blue-golden Sanjivani gem on Arjuna's chest as he lies unconscious; King Babruvahana kneels nearby, devastated and hopeful, Queen Chitrangada close with tears in her eyes, soft divine light spreading from the gem",
+    "image_prompt": "Medium shot of Arjuna lying unconscious, Ulupi gently places a radiant gem on his chest. King Babruvahana kneels nearby, devastated, while Queen Chitrangada stands close, tears in her eyes, bathed in soft divine light.",
+    "video_prompt": "Ulupi gently places a radiant blue-golden Sanjivani jewel upon the unconscious Arjuna's chest; Babruvahana kneels nearby, devastated and hopeful; Chitrangada stands close, tears in her eyes; a gentle divine light spreads from the jewel, illuminating their faces and the surrounding dust; sacred and intimate, no lightning; slow dolly-in",
+    "shot": "medium",
+    "camera": "zoom_in"
+   },
+   {
+    "cast": [
+     "arjuna"
+    ],
+    "visual": "Close-up of Arjuna opening his eyes, the gem's fading glow on his face",
+    "image_prompt": "Close-up of Arjuna, eyes slowly opening, a faint, ethereal blue glow illuminating his face, reflecting in his pupils, a look of dawning realization on his features.",
+    "video_prompt": "Close-up of Arjuna opening his eyes, the gem's fading glow on his face",
+    "shot": "close",
+    "camera": "zoom_out"
+   },
+   {
+    "cast": [
+     "arjuna",
+     "babruvahana",
+     "chitrangada"
+    ],
+    "visual": "Arjuna embraces King Babruvahana on the battlefield; Queen Chitrangada watches with tears of relief",
+    "image_prompt": "Medium shot of Arjuna embracing King Babruvahana on a dusty battlefield. Arjuna smiles, his arm around Babruvahana's shoulders. Queen Chitrangada stands nearby, her face wet with tears of relief.",
+    "video_prompt": "Arjuna embraces his son Babruvahana on the quiet battlefield as Chitrangada watches with tears of relief; slow circular dolly",
+    "shot": "medium",
+    "camera": "orbit"
+   },
+   {
+    "cast": [
+     "arjuna",
+     "ulupi"
+    ],
+    "visual": "Arjuna turns to Ulupi with a questioning look; she meets his eyes, ready to explain",
+    "image_prompt": "Medium shot of Arjuna, turned slightly towards Ulupi, a questioning expression on his face. Ulupi meets his gaze directly, a calm, explanatory look in her eyes, standing close to him.",
+    "video_prompt": "Arjuna turns to Ulupi with a questioning look; she meets his eyes, ready to explain",
+    "shot": "medium",
+    "camera": "static"
+   },
+   {
+    "cast": [
+     "bhishma"
+    ],
+    "visual": "Desaturated memory of Kurukshetra: Bhishma lies on a bed of arrows under a grey sky",
+    "image_prompt": "Wide shot of a desolate Kurukshetra battlefield: Bhishma lies prone on a bed of arrows, his face serene, a grey, overcast sky looms above, the scene steeped in muted tones and a sense of profound sorrow.",
+    "video_prompt": "Desaturated memory of Kurukshetra: Bhishma lies on a bed of arrows under a grey sky",
+    "shot": "wide",
+    "camera": "zoom_in"
+   },
+   {
+    "cast": [
+     "ulupi"
+    ],
+    "visual": "Close-up of Ulupi explaining softly in the subdued evening light",
+    "image_prompt": "Close-up of Ulupi, face illuminated by soft evening light, speaks gently, her expression serene and thoughtful, eyes focused intently on an unseen listener.",
+    "video_prompt": "Close-up of Ulupi explaining softly in the subdued evening light",
+    "shot": "close",
+    "camera": "static"
+   },
+   {
+    "cast": [
+     "arjuna",
+     "ulupi",
+     "babruvahana"
+    ],
+    "visual": "Arjuna listens to Ulupi, understanding dawning on his face, King Babruvahana beside him",
+    "image_prompt": "Medium shot of Arjuna, listening intently to Ulupi, a look of understanding dawning on his face. King Babruvahana stands beside Arjuna, observing them both with a neutral expression.",
+    "video_prompt": "Arjuna listens to Ulupi, understanding dawning on his face, King Babruvahana beside him",
+    "shot": "medium",
+    "camera": "zoom_in"
+   },
+   {
+    "cast": [
+     "arjuna",
+     "babruvahana",
+     "chitrangada",
+     "ulupi"
+    ],
+    "visual": "Wide view of the quiet battlefield at sunset: Arjuna and King Babruvahana stand together, Queen Chitrangada and Ulupi beside them",
+    "image_prompt": "Wide shot of a tranquil battlefield at sunset. Arjuna and King Babruvahana stand side-by-side, facing forward. Queen Chitrangada and Ulupi stand close, observing them with gentle expressions.",
+    "video_prompt": "Arjuna and Babruvahana stand together on the quiet battlefield at sunset with Chitrangada and Ulupi beside them; wide emotional composition, slow pull back",
+    "shot": "wide",
+    "camera": "zoom_out"
+   },
+   {
+    "cast": [
+     "arjuna",
+     "ashvamedha_horse"
+    ],
+    "visual": "Seen from behind, Arjuna walks away down the road after the white Ashvamedha horse into the golden evening",
+    "image_prompt": "Wide shot of Arjuna, shoulders slumped, walks away down a dusty road, following the white Ashvamedha horse into a golden, hazy evening. The setting sun casts long shadows.",
+    "video_prompt": "Seen from behind, Arjuna walks away down the road after the white Ashvamedha horse into the golden evening",
+    "shot": "wide",
+    "camera": "dolly_follow"
+   },
+   {
+    "cast": [],
+    "visual": "The Gandiva bow and King Babruvahana's bow laid side by side on a stone at sunset",
+    "image_prompt": "Close-up of a Gandiva bow and a simple wooden bow resting side by side on a weathered stone slab. The setting sun casts long shadows, bathing the scene in warm, golden light.",
+    "video_prompt": "The Gandiva bow and King Babruvahana's bow laid side by side on a stone at sunset",
+    "shot": "close",
+    "camera": "static"
+   },
+   {
+    "cast": [],
+    "visual": "Two hands, a father's and a son's, clasped together in the warm evening light",
+    "image_prompt": "Close-up of a father's weathered hand clasped firmly with his son's smaller, smoother hand, bathed in the golden light of a warm evening, conveying tenderness and connection.",
+    "video_prompt": "Two hands, a father's and a son's, clasped together in the warm evening light",
+    "shot": "close",
+    "camera": "zoom_in"
+   },
+   {
+    "cast": [
+     "ashvamedha_horse"
+    ],
+    "visual": "Wide view of the white Ashvamedha horse on a hill road at sunset, the Manipura palace far behind",
+    "image_prompt": "Wide shot of a white Ashvamedha horse standing calmly on a dusty hill road at sunset, the ornate Manipura palace visible in the far distance, bathed in golden light.",
+    "video_prompt": "Wide view of the white Ashvamedha horse on a hill road at sunset, the Manipura palace far behind",
+    "shot": "wide",
+    "camera": "crane_up"
+   }
+  ]
+ },
+ "media": {
+  "cast_build": {
+   "built": [],
+   "reused": [
+    "arjuna",
+    "ashvamedha_horse",
+    "babruvahana",
+    "bhishma",
+    "chitrangada",
+    "hastinapura_court",
+    "manipura_soldiers",
+    "ulupi",
+    "yudhishthira"
+   ],
+   "contrast": [],
+   "likeness": [],
+   "face_likeness": [
+    [
+     "manipura_soldiers",
+     "hastinapura_court",
+     0.576
+    ],
+    [
+     "arjuna",
+     "manipura_soldiers",
+     0.511
+    ]
+   ],
+   "age_variants_error": "'' is not in list"
+  }
+ }
+}

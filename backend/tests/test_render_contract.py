@@ -1,0 +1,150 @@
+"""Regression tests for the failures of 2026-10-27/28 (owner: "ensure such things never happen in future").
+
+Fixtures are the real Arjuna and Vishwamitra stories as they were when they failed. Portrait files are replaced by
+temporary files so the tests run anywhere."""
+import asyncio
+import json
+import time
+from pathlib import Path
+
+import pytest
+
+FIX = Path(__file__).parent / "fixtures"
+
+
+def _story(name, tmp_path, drop_refs=()):
+    s = json.loads((FIX / f"{name}.json").read_text())
+    refs = {}
+    for cid in s.get("library_refs") or {}:
+        if cid in drop_refs:
+            continue
+        p = tmp_path / f"{cid}.png"
+        p.write_bytes(b"x")
+        refs[cid] = str(p)
+    s["library_refs"] = refs
+    return s
+
+
+# ---- preflight: the render contract ----
+
+def test_preflight_holds_arjuna_drawn_young(tmp_path):
+    """Arjuna: the stage step crashed, the 48-year-old stage had no portrait and 23 scenes were cast young."""
+    from services import preflight
+    s = _story("arjuna_young_stage_bug", tmp_path)
+    p = preflight.check(s, s["script"]["chunks"], {})
+    text = " | ".join(p)
+    assert "age variants error" in text
+    assert "Arjuna (Ashvamedha campaign)" in text and "no portrait" in text
+    assert "cast arjuna where the story has" in text
+
+
+def test_preflight_passes_vishwamitra_long_id(tmp_path):
+    """Vishwamitra: 'vishwamitra_middle_ascetic' (26 chars) must resolve in the stills request of part 2."""
+    from services import preflight
+    s = _story("vishwamitra_long_id", tmp_path)
+    s["media"]["cast_build"] = {}
+    assert preflight.check(s, s["script"]["chunks"], {}) == []
+
+
+def test_preflight_flags_missing_portrait(tmp_path):
+    from services import preflight
+    s = _story("vishwamitra_long_id", tmp_path, drop_refs=("vasishta",))
+    s["media"]["cast_build"] = {}
+    p = preflight.check(s, s["script"]["chunks"], {})
+    assert any("Vasishta" in x and "no portrait" in x for x in p)
+
+
+def test_preflight_uses_the_fresh_cast_report(tmp_path):
+    """A stale error in the stored report must not hold a story whose cast was just rebuilt cleanly."""
+    from services import preflight
+    s = _story("vishwamitra_long_id", tmp_path)
+    s["media"]["cast_build"] = {"age_variants_error": "stale"}
+    assert preflight.check(s, s["script"]["chunks"], {}, report={"built": []}) == []
+
+
+# ---- the individual bugs ----
+
+def test_stills_request_matches_full_long_id():
+    from services import studio_local
+    s = {"characters": [{"id": "vishwamitra_middle_ascetic", "name": "Vishwamitra in austerity", "description": "x"}]}
+    key = studio_local._slug("vishwamitra_middle_ascetic", set())
+    assert len(key) == 24
+    assert "vishwamitra_middle_ascetic" in studio_local._aliases(key, "Vishwamitra in austerity", s)
+
+
+def test_base_without_age_gets_a_stage():
+    """Standard Arjuna has no 'NN years old': the stage must come from the words, never ''."""
+    from services import life_stages
+    from services.cast_design import age
+    arjuna = {"id": "arjuna", "name": "Arjuna", "description": "Arjuna: human face, wheat-brown skin, young clean-shaven "
+                                                                 "warrior prince with dark curly shoulder-length hair"}
+    assert age(arjuna) is None
+    st = life_stages.stage_of(age(arjuna) if age(arjuna) is not None else life_stages.implied_age(arjuna))
+    assert st in life_stages.STAGES
+
+
+def test_women_portrait_prompt_has_no_beard():
+    from services import face_refs
+    f = face_refs.portrait_prompt("BASE.", "f")
+    assert "no beard" in f and "hair, beard, costume" not in f
+    assert "hair, beard, costume" in face_refs.portrait_prompt("BASE.", "m")
+
+
+def test_reference_faces_off_by_default():
+    from services import face_refs
+    assert face_refs.ENABLED is False
+
+
+def test_armies_are_not_contrasted_as_people():
+    from services import cast_design
+    s = json.loads((FIX / "vishwamitra_long_id.json").read_text())
+    by = {c["id"]: c for c in s["characters"]}
+    assert not cast_design._human(by["royal_army"]) and not cast_design._human(by["defenders_army"])
+    assert cast_design._human(by["vishwamitra"])
+
+
+def test_paused_jobs_count_as_live_for_health():
+    import health
+    assert {"paused_owner", "held_series"} <= set(health.LIVE_JOB_STATUSES)
+
+
+def test_queued_stills_run_sees_another_runs_progress(tmp_path, monkeypatch):
+    """A run waiting for the global stills lock is not stalled while another run makes progress."""
+    from services import studio_local
+    prog = tmp_path / "projects" / "storyforge_x" / "stills_v011" / "run_a" / "batch_r001" / "progress.json"
+    prog.parent.mkdir(parents=True)
+    prog.write_text("{}")
+    monkeypatch.setattr(studio_local, "paths", lambda: (tmp_path, None, None))
+    studio_local._BUSY[:] = [0.0, 0.0]
+    assert abs(studio_local._stills_busy_mtime() - prog.stat().st_mtime) < 1
+    assert time.time() - studio_local._stills_busy_mtime() < 60
+
+
+def test_portrait_qc_flags_bearded_woman(tmp_path, monkeypatch):
+    from services import portrait_qc
+    monkeypatch.setattr(portrait_qc, "CACHE", tmp_path / "qc.json")
+
+    async def fake(path):
+        return {"ok": "bearded" not in Path(path).name, "why": "a woman drawn with a beard or moustache", "by": "test"}
+    monkeypatch.setattr(portrait_qc, "_woman_ok", fake)
+    good, bad = tmp_path / "queen.png", tmp_path / "queen_bearded.png"
+    good.write_bytes(b"x")
+    bad.write_bytes(b"x")
+    s = {"_id": "t", "characters": [
+        {"id": "a", "name": "Queen A", "description": "Female, 40 years old, a queen"},
+        {"id": "b", "name": "Queen B", "description": "Female, 30 years old, a queen"},
+        {"id": "k", "name": "King K", "description": "Male, 40 years old, bearded king"}],
+         "library_refs": {"a": str(good), "b": str(bad), "k": str(bad)}}
+    chunks = [{"cast": ["a", "b", "k"]}]
+    out = asyncio.run(portrait_qc.problems(s, chunks))
+    assert out == ["portrait of Queen B: a woman drawn with a beard or moustache"]
+
+
+@pytest.mark.parametrize("name", ["arjuna_young_stage_bug", "vishwamitra_long_id"])
+def test_fixture_casts_resolve_in_stills_request(name, tmp_path):
+    """Every scene cast id of the real stories resolves to exactly one character in the stills request."""
+    from services import preflight
+    s = _story(name, tmp_path)
+    s["media"]["cast_build"] = {}
+    p = [x for x in preflight.check(s, s["script"]["chunks"], {}) if x.startswith("stills request")]
+    assert p == []
