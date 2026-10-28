@@ -54,6 +54,17 @@ def age(c: dict):
     return int(m.group(1)) if m else None
 
 
+GROUP_WORDS = re.compile(r"\b(soldiers|army|armies|troops|warriors|crowd|crowds|courtiers|villagers|citizens|people|"
+                         r"devotees|attendants|guards|maidens|ministers|priests|demons|asuras|devas|monkeys|vanaras|"
+                         r"followers|disciples|townsfolk|onlookers|spectators|audience|horde)\b", re.I)
+
+
+def is_group(c: dict) -> bool:
+    """A group character ("Manipura soldiers", "Hastinapura court crowd", "Royal army soldiers"): many people drawn from
+    one entry. Scripts rarely set c["group"], so the name decides too."""
+    return bool(c.get("group")) or bool(GROUP_WORDS.search(str(c.get("name") or "")))
+
+
 def _human(c: dict) -> bool:
     return bool(gender(c)) and not c.get("group") and not re.search(r"\b(animal|bird|serpent|elephant|horse|cow|deer)\b",
                                                                       str(c.get("description") or ""), re.I)

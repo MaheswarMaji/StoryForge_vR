@@ -15,6 +15,9 @@ import re
 
 # fits the A2 whole (16 tok/s); gemma4:26b only partly fitted and crawled at 0.2-3 tok/s (calibration 2026-10-24)
 MODEL = os.environ.get("FRAME_TEXT_MODEL", "gemma3:12b")
+# a still that FAILED review is rewritten by the larger writer (owner 2026-10-28: rebuilds escalate to larger models);
+# gemma3:27b is the script model, proven on these texts
+REPAIR_MODEL = os.environ.get("FRAME_TEXT_REPAIR_MODEL", "gemma3:27b")
 VERSION = "ft6"  # ft6 2026-10-26: unnamed people resolved, shot labels stripped, abstract clip prompts made concrete
 
 PROMPT = """You turn a film shot description into ONE still image description for an image generator.
@@ -126,7 +129,7 @@ def _named(name: str, text: str) -> bool:
     return any(w in low for w in words) or name.lower() in low
 
 
-async def apply(story: dict, chunks: list, only=None, feedback: str = "") -> list:
+async def apply(story: dict, chunks: list, only=None, feedback: str = "", model: str = "") -> list:
     """Write image_prompt (+ crowd) for every chunk that has none from this version (or the `only` indexes, always).
     Returns the changed indexes. A failed rewrite leaves that chunk on its original text (the stills still run).
     feedback: why the previous still failed (the scene review's own words) — used when the ladder repairs a text."""
@@ -148,7 +151,8 @@ async def apply(story: dict, chunks: list, only=None, feedback: str = "") -> lis
         for attempt in range(3):
             try:
                 out = await llm.ask_json("You write precise still-image descriptions. JSON only.", prompt,
-                                         session="frame-text", model=MODEL, retries=1)
+                                         session="frame-text", model=model or (REPAIR_MODEL if feedback else MODEL),
+                                         retries=1)
             except Exception as e:
                 print(f"[frame_text] scene {i + 1}: rewrite failed, original text kept ({str(e)[:160]})", flush=True)
                 break

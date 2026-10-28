@@ -27,7 +27,7 @@ import httpx
 
 MODEL = os.environ.get("VISION_QC_MODEL", "qwen3-vl:8b-instruct")
 TIMEOUT = float(os.environ.get("VISION_QC_TIMEOUT_SECONDS", "900"))
-RULES_VERSION = "r2"  # deterministic rules only (group/animal/public-setting aware since 2026-10-21): re-judges cached descriptions
+RULES_VERSION = "r3"  # r3 (2026-10-28): group characters never count as duplicated. deterministic rules only (group/animal/public-setting aware since 2026-10-21): re-judges cached descriptions
 VERSION = "v9"  # v9 (2026-10-24): duplicate-copy check in crowd scenes (DINOv2). v8 (2026-10-22): ≤6 described figures + background group (crowded scenes overflowed the reply)  # v7 (2026-10-21): per-scene figure count + arms rule. Bump to invalidate cached verdicts when the prompts change
 
 
@@ -545,9 +545,12 @@ async def duplicate_issues(story: dict, chunk: dict, frame: Path) -> list:
     except Exception as e:
         print(f"[vision_qc] duplicate check unavailable ({type(e).__name__}: {str(e)[:100]})", flush=True)
         return []
+    from services.cast_design import is_group
     names = {c.get("id"): c.get("name") for c in story.get("characters") or []}
+    groups = {c.get("id") for c in story.get("characters") or [] if isinstance(c, dict) and is_group(c)}
+    # a group is many people by design: "Manipura soldiers appears 3 times" failed scenes 7 and 8 of Arjuna (2026-10-28)
     return [f"{names.get(cid, cid)} appears {len(ix)} times — a duplicated character appeared" for cid, ix in copies.items()
-            if len(ix) > 1]
+            if len(ix) > 1 and cid not in groups]
 
 
 def _protect_cast(story: dict, chunk: dict, frame: Path, figs: list) -> set:

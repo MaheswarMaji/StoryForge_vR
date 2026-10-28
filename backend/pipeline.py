@@ -685,7 +685,11 @@ async def _regenerate_frame(ctx, i, chunk, frame: Path, feedback: str, attempt: 
 
 
 HEAD_REPAIRS = int(os.environ.get("FRAME_QC_HEAD_REPAIRS", "1"))  # 2026-10-21: bounded (was 2)
-SCENE_RERENDERS = int(os.environ.get("FRAME_QC_SCENE_RERENDERS", "1"))
+# owner 2026-10-28: a rebuild escalates to larger models, never back down — every whole-scene redraw after the first
+# still (FLUX.2 klein 4B) is Qwen-Image-Edit 20B with each cast portrait; the 2nd one after the scene text was rewritten
+# by the larger writer (frame_text.REPAIR_MODEL), the 3rd with a new seed. The 4B "fresh composition" is only the
+# fallback when the 20B tool is unavailable (it used to run 3 more times after the 20B had failed).
+SCENE_RERENDERS = int(os.environ.get("FRAME_QC_SCENE_RERENDERS", "3"))
 
 
 def _repair_prompts(ctx, i, chunk, cast_chars: list) -> str:
@@ -803,7 +807,7 @@ async def frame_gate(ctx, i, chunk, frame: Path, setp=None, repair: bool = True)
                 described.add("text")
                 before = chunk.get("image_prompt")
                 done = await frame_text.apply(story, [chunk if k == i else {} for k in range(i + 1)], only={i},
-                                              feedback="; ".join(qc["issues"])[:400])
+                                              feedback="; ".join(qc["issues"])[:400])  # feedback → the larger writer
                 if done and chunk.get("image_prompt") != before:
                     await db.stories.update_one({"_id": aid}, {"$set": {
                         f"script.chunks.{i}.image_prompt": chunk["image_prompt"], f"script.chunks.{i}.crowd": chunk.get("crowd"),
@@ -864,20 +868,35 @@ async def frame_gate(ctx, i, chunk, frame: Path, setp=None, repair: bool = True)
                 else:
                     step = "head repair skipped (impugned figure or its portrait not found)"
             if step is None or step.startswith("head repair skipped"):
-                if scenes < SCENE_RERENDERS and studio_repair.available():  # whole-scene redraw: last resort
+                if scenes < SCENE_RERENDERS and studio_repair.available():  # whole-scene redraw, 20B, escalating
                     scenes += 1
                     ids = [x for x in (chunk.get("cast") or [])]
                     cast_chars = [c for c in story.get("characters") or [] if c.get("id") in ids] or story.get("characters") or []
                     refs = [studio_repair.portrait(aid, c.get("id"), story) for c in cast_chars]
+                    rewritten = ""
+                    if all(refs) and scenes >= 2 and "text" not in described:
+                        # the same text failed on the 20B too: the larger writer rewrites the moment from the review
+                        described.add("text")
+                        before = chunk.get("image_prompt")
+                        done = await frame_text.apply(story, [chunk if k == i else {} for k in range(i + 1)], only={i},
+                                                      feedback="; ".join(qc["issues"])[:400])
+                        if done and chunk.get("image_prompt") != before:
+                            await db.stories.update_one({"_id": aid}, {"$set": {
+                                f"script.chunks.{i}.image_prompt": chunk["image_prompt"],
+                                f"script.chunks.{i}.crowd": chunk.get("crowd"),
+                                f"script.chunks.{i}.frame_text": chunk.get("frame_text")}})
+                            rewritten = f", text rewritten by {frame_text.REPAIR_MODEL}"
                     if all(refs):
-                        step = "contrasting re-render (separate references + positions)"
-                        await say("character QC — re-rendering the scene with separate character references")
+                        step = f"contrasting re-render {scenes}/{SCENE_RERENDERS} (Qwen-Image-Edit 20B{rewritten})"
+                        await say(f"character QC — redrawing on the larger image model ({scenes}/{SCENE_RERENDERS})")
                         img = await studio_repair.scene(aid, i, refs, _repair_prompts(ctx, i, chunk, cast_chars),
                                                         seed=2000 * scenes + i)
                         await _apply_repair(ctx, i, frame, img)
                     else:
                         step = "contrasting re-render skipped (character portraits missing)"
-                if (step is None or "skipped" in step) and generic < FRAME_QC_RETRIES:
+                # the small model again only when the 20B could not run (never a step down after it failed)
+                if (step is None or "skipped" in step) and generic < FRAME_QC_RETRIES \
+                        and (not studio_repair.available() or (step and "skipped" in step)):
                     generic += 1
                     step = "fresh composition (studio)"
                     await say(f"character QC — fresh composition ({generic}/{FRAME_QC_RETRIES})")

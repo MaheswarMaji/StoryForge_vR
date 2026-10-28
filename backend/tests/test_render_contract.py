@@ -148,3 +148,25 @@ def test_fixture_casts_resolve_in_stills_request(name, tmp_path):
     s["media"]["cast_build"] = {}
     p = [x for x in preflight.check(s, s["script"]["chunks"], {}) if x.startswith("stills request")]
     assert p == []
+
+
+def test_groups_never_count_as_duplicated():
+    from services.cast_design import is_group
+    assert is_group({"name": "Manipura soldiers"}) and is_group({"name": "Hastinapura court crowd"})
+    assert not is_group({"name": "King Yudhishthira"}) and not is_group({"name": "Court Jester"})
+
+
+def test_failed_still_text_is_rewritten_by_the_larger_model(monkeypatch):
+    """A rebuild escalates: the review-driven rewrite uses frame_text.REPAIR_MODEL, the first pass the small one."""
+    from services import frame_text, llm
+    seen = []
+
+    async def fake(system, prompt, session="", model="", retries=1, **kw):
+        seen.append(model)
+        return {"visual": "Arjuna and Babruvahana face each other.", "crowd": False}
+    monkeypatch.setattr(llm, "ask_json", fake)
+    story = {"characters": [{"id": "a", "name": "Arjuna"}, {"id": "b", "name": "Babruvahana"}]}
+    ch = {"cast": ["a", "b"], "visual": "Arjuna embraces Babruvahana", "shot": "medium"}
+    asyncio.run(frame_text.apply(story, [dict(ch)], only={0}))
+    asyncio.run(frame_text.apply(story, [dict(ch)], only={0}, feedback="Arjuna appears 3 times"))
+    assert seen[0] == frame_text.MODEL and seen[-1] == frame_text.REPAIR_MODEL != frame_text.MODEL

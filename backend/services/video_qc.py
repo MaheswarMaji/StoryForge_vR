@@ -66,8 +66,10 @@ def analyse(story: dict) -> dict:
     frozen = sum(min(b, body) - a for a, b in fr)
     checks.append(_check("no_frozen_picture", frozen <= 0.15 * body and not any(b - a > 6 for a, b in fr),
                          f"{len(fr)} freeze(s) ≥3 s, {frozen:.1f}s total of {body:.0f}s" if fr else "none"))
+    # the fade into the designed ending is not a defect: Arjuna's 381.4-382.0 s ran 0.4 s past the body (2026-10-28);
+    # a longer black gap before the ending still fails
     bl = [(a, b) for a, b in _spans(_detect(final, vf="blackdetect=d=0.5:pix_th=0.08"), "black_start", "black_end")
-          if 0.4 < a < body]
+          if 0.4 < a < body and not (b >= body and b - a <= 1.5)]
     checks.append(_check("no_black_frames", not bl, f"{len(bl)} black span(s): {bl[:3]}" if bl else "none"))
     sil = [(a, b) for a, b in _spans(_detect(final, af="silencedetect=n=-45dB:d=2.5"), "silence_start", "silence_end") if a < body]
     checks.append(_check("no_long_silence", not sil, f"{len(sil)} silence(s) ≥2.5 s: {[(round(a, 1), round(b, 1)) for a, b in sil[:3]]}" if sil else "none"))
