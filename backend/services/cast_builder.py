@@ -217,7 +217,9 @@ async def _age_variants(story: dict, refs: dict, style_key: str, note=None) -> d
         if not (refs.get(base_id) and Path(refs[base_id]).is_file()):
             continue
         from services.cast_design import age
-        b_stage = life_stages.stage_of(age(base))
+        # a base without "NN years old" (the standard Arjuna: "young … warrior prince") gave stage "" and crashed every
+        # stage of the story ("'' is not in list" — Arjuna was drawn young in all 23 adult scenes, 2026-10-28)
+        b_stage = life_stages.stage_of(age(base) if age(base) is not None else life_stages.implied_age(base))
         needed = sorted(set(scenes.values()), key=lambda p: (life_stages.STAGES.index(p.split("_")[0]), p))
         drawn = {b_stage: Path(refs[base_id])}  # stage -> image (chain sources, incl. unsaved stepping stones)
         for target in needed:
