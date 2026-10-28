@@ -1935,7 +1935,9 @@ async def regenerate_segment(story_id: str, index: int, setp, kind: str = "all",
 
     await set_story_async(story_id, **{
         "status": "in_review", "stage": "Awaiting review",
-        "media.final": f"/api/media/final/{aid}.mp4",
+        # versioned like every other rebuild: a director re-stitch kept the old URL and the browser played the cached
+        # cut (Arjuna scene 33 still showed the child after the fix, 2026-10-28)
+        "media.final": f"/api/media/final/{aid}.mp4?v={int(time.time())}",
         "media.duration_sec": round(media.ffprobe_duration(final), 1),
         "media.audio": [f"/api/media/audio/{aid}/{i:02d}.mp3" for i in range(len(chunks))],
         "media.frames": [f"/api/media/frames/{aid}/{i:02d}.png" for i in range(len(chunks))]})
