@@ -139,6 +139,7 @@ _pipes = {}
 # too), even though the leaked background thread keeps running.
 _LOCAL_TTS_LOCK = asyncio.Lock()
 LOCAL_TTS_TIMEOUT = float(os.environ.get("LOCAL_TTS_TIMEOUT_SECONDS", "120"))
+KOKORO_THREADS = int(os.environ.get("KOKORO_THREADS", "8"))
 
 
 HUMANIZE_PROVIDERS = {"kokoro", "xtts", "gtts", "openai"}
@@ -230,6 +231,10 @@ async def _kokoro(text: str, voice: str, out_path: Path) -> float:
     import soundfile as sf
 
     def run():
+        # bounded threads (2026-11-07): under the shared server's load (load average 80-120 on 64 cores) the default
+        # 64 torch threads thrashed — 70 s for one sentence, renders failed "no result after 180s"; 8 threads: 1.8 s
+        import torch
+        torch.set_num_threads(KOKORO_THREADS)
         from kokoro import KPipeline
         # KPipeline wants a SINGLE-LETTER code ('a'=American English, 'h'=Hindi),
         # NOT the two-letter ISO. Passing 'hi'/'en' raises inside KPipeline, which
@@ -302,6 +307,29 @@ def kokoro_for_edge(spec: str, lang: str) -> str:
 
 def edge_enabled() -> bool:
     return os.environ.get("EDGE_TTS_ENABLED", "true").strip().lower() in ("1", "true", "yes")
+
+
+_EDGE_PROBE = {"at": 0.0, "ok": None}
+
+
+def edge_reachable(max_age: float = 600) -> bool:
+    """One real TLS handshake with Edge (as health.py's check), cached for max_age seconds. The network's transparent
+    proxy blocked Edge for weeks (2026-10-26 →): a render decides its narrator ONCE from this instead of failing scene
+    by scene (owner 2026-11-07: "permanent solution to the voice issue")."""
+    import socket
+    import ssl
+    if _EDGE_PROBE["ok"] is not None and time.time() - _EDGE_PROBE["at"] < max_age:
+        return _EDGE_PROBE["ok"]
+    ok = False
+    if edge_enabled():
+        try:
+            with socket.create_connection(("speech.platform.bing.com", 443), timeout=8) as raw:
+                with ssl.create_default_context().wrap_socket(raw, server_hostname="speech.platform.bing.com"):
+                    ok = True
+        except Exception:
+            ok = False
+    _EDGE_PROBE.update(at=time.time(), ok=ok)
+    return ok
 
 
 def _boundary_times(text: str, marks: list) -> list:

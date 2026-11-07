@@ -170,3 +170,19 @@ def test_failed_still_text_is_rewritten_by_the_larger_model(monkeypatch):
     asyncio.run(frame_text.apply(story, [dict(ch)], only={0}))
     asyncio.run(frame_text.apply(story, [dict(ch)], only={0}, feedback="Arjuna appears 3 times"))
     assert seen[0] == frame_text.MODEL and seen[-1] == frame_text.REPAIR_MODEL != frame_text.MODEL
+
+
+def test_local_narrator_maps_edge_voices_to_kokoro_same_gender():
+    """Edge unreachable at render start → the whole video is narrated by Kokoro, same gender (2026-11-07)."""
+    import pipeline
+    ctx = {"channel": {}, "opts": {"voice_spec": "edge:hi-IN-SwaraNeural", "lang": "hi"}, "narrator": "local"}
+    assert pipeline._voice_kwargs(ctx, {})["voice"] == "kokoro:hf_alpha"
+    assert pipeline._voice_kwargs(ctx, {"voice": "edge:hi-IN-MadhurNeural@pitch=-12Hz"})["voice"] == "kokoro:hm_omega"
+    ctx["narrator"] = "edge"
+    assert pipeline._voice_kwargs(ctx, {})["voice"] == "edge:hi-IN-SwaraNeural"
+
+
+def test_kokoro_threads_are_bounded():
+    """64 default torch threads thrashed under server load (70 s per sentence, renders failed at 180 s)."""
+    from services import router
+    assert 1 <= router.KOKORO_THREADS <= 16

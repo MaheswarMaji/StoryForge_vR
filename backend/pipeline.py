@@ -188,10 +188,33 @@ async def _storyboard_poster(story_id, chunks, style, anchor, char_path, channel
     return slides
 
 
+async def _narrator(story: dict) -> str:
+    """'edge' or 'local' — ONE narrator engine for the whole video, decided once (owner 2026-11-07: permanent solution
+    to the voice issue). Edge sat behind the network's proxy for weeks; scene-by-scene fallbacks failed renders (Kokoro
+    stalls) or mixed two voices in one video (the final gate blocks that). A recorded choice is kept (scene redos stay
+    on it); a story that already has Edge narration stays Edge; otherwise Edge only if it answers now, else Kokoro."""
+    from services import router
+    m = story.get("media") or {}
+    if m.get("narrator") in ("edge", "local"):
+        return m["narrator"]
+    aud = MEDIA_ROOT / "audio" / story["_id"]
+    if any(aud.glob("*.mp3.words.json")):
+        choice = "edge"
+    else:
+        choice = "edge" if await asyncio.to_thread(router.edge_reachable) else "local"
+    await db.stories.update_one({"_id": story["_id"]}, {"$set": {"media.narrator": choice}})
+    print(f"[pipeline] narrator for {story['_id']}: {choice}", flush=True)
+    return choice
+
+
 def _voice_kwargs(ctx, chunk) -> dict:
     channel, opts = ctx["channel"], ctx["opts"]
     # a scene may carry its own voice (a character's line in a supplied screenplay: "edge:hi-IN-MadhurNeural@pitch=-12Hz,rate=-8%")
-    return dict(voice=chunk.get("voice") or opts["voice_spec"], speed=channel.get("voice_speed", 1.0), lang_hint=opts["lang"],
+    voice = chunk.get("voice") or opts["voice_spec"]
+    if ctx.get("narrator") == "local" and str(voice).startswith("edge:") and opts["lang"] in ("hi", "en"):
+        from services.router import kokoro_for_edge
+        voice = kokoro_for_edge(voice, opts["lang"])  # same gender as the Edge voice it stands in for
+    return dict(voice=voice, speed=channel.get("voice_speed", 1.0), lang_hint=opts["lang"],
                 direction=f"{chunk.get('emotion') or 'storytelling'} emotion, {chunk.get('pace') or 'medium'} pace",
                 expressive=channel.get("expressive_voice", True))
 
@@ -1692,6 +1715,7 @@ async def produce_video(story_id: str, setp, job_id=""):
     ctx = {"story_id": story_id, "story": story, "channel": channel, "chunks": chunks,
            "mode": mode, "style": style, "anchor": anchor, "char_path": char_path, "opts": opts,
            "editor": editor, "clip_plan": set(plan), "deferred": [], "seg_span": 22 if plan else 50,
+           "narrator": await _narrator(story),
            "stock_picks": dict((story.get("media") or {}).get("stock") or {}), "stock_used": set(), "frame_qc": {},
            "seg_budget": max(4.0, (max(30, min(MAX_SECONDS, int(story.get("target_seconds") or 90))) - 3.2)
                              / max(len(chunks), 1))}
@@ -1798,6 +1822,7 @@ async def _segment_ctx(story, channel, chunks) -> dict:
     picks = dict((story.get("media") or {}).get("stock") or {})
     return {"story_id": story["_id"], "story": story, "channel": channel, "chunks": chunks, "opts": opts,
             "mode": story.get("mode") or "slide", "editor": {}, "clip_plan": set(clip_plan(story, chunks)),
+            "narrator": await _narrator(story),
             "style": render_opts.art_style(story, channel),
             "anchor": (story.get("character_sheet") or {}).get("anchor", ""),
             "char_path": char_path if char_path.exists() else None,

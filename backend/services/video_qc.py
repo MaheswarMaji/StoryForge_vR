@@ -118,7 +118,14 @@ def analyse(story: dict) -> dict:
     aud = MEDIA_ROOT / "audio" / sid
     voiced = [i for i in range(len(chunks_)) if (aud / f"{i:02d}.mp3").exists()]
     asked = any(str(c.get("voice") or "").startswith("edge:") for c in chunks_)  # the script names Edge voices
-    if asked or any((aud / f"{i:02d}.mp3.words.json").exists() for i in voiced):  # …or the video used Edge
+    if m.get("narrator") == "local":
+        # the video was narrated locally as a whole (Edge unreachable when it started, 2026-11-07): one engine means no
+        # scene carries Edge narration; such a scene is re-voiced locally by the repair (Kokoro clears words.json)
+        edge_scenes = [i + 1 for i in voiced if (aud / f"{i:02d}.mp3.words.json").exists()]
+        checks.append(_check("voice_engine", not edge_scenes, f"scenes {edge_scenes} still carry Edge narration in a "
+                             "locally narrated video" if edge_scenes else "one voice engine throughout (local)"))
+        vbad = sorted(set(vbad) | set(edge_scenes))
+    elif asked or any((aud / f"{i:02d}.mp3.words.json").exists() for i in voiced):  # …or the video used Edge
         mixed = [i + 1 for i in voiced if not (aud / f"{i:02d}.mp3.words.json").exists()
                  and (not asked or str(chunks_[i].get("voice") or "").startswith("edge:") or not chunks_[i].get("voice"))]
         checks.append(_check("voice_engine", not mixed, f"scenes {mixed} voiced by a fallback engine, not the video's Edge "

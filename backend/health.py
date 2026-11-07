@@ -443,7 +443,10 @@ async def revoice_when_edge_back(db, snap):
     queued = []
     async for st in db.stories.find({"status": {"$in": ["needs_rework", "in_review"]},
                                      "updated_at": {"$gte": now - timedelta(days=3)}},  # current work, not old leftovers
-                                    {"script.chunks.voice": 1, "title_english": 1, "media.revoice_requested_at": 1}):
+                                    {"script.chunks.voice": 1, "title_english": 1, "media.revoice_requested_at": 1,
+                                     "media.narrator": 1}):
+        if (st.get("media") or {}).get("narrator") == "local":
+            continue  # narrated locally as a whole (pipeline._narrator): re-voicing scenes with Edge would mix voices
         last = (st.get("media") or {}).get("revoice_requested_at")
         if last and (now - last).total_seconds() < 6 * 3600:
             continue
