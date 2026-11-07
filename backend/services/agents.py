@@ -122,7 +122,7 @@ CRAFT_GUIDE = """HOW TO WRITE IT (craft — the quality of the video depends on 
    "और फिर". The story never steps back: no scene retells or summarises something already told.
 4. SPOKEN HINDI. Write for the ear: short sentences of 8-18 words, everyday words with a little classical colour (no
    heavy Sanskritised prose, no English words), strong verbs, concrete images (the trembling lamp, the dust of hooves,
-   the cold river), a rhythm that breathes. Each scene is 1-2 COMPLETE sentences, 15-28 words: the sentence never
+   the cold river), a rhythm that breathes. Each scene is 1-2 COMPLETE sentences, 20-28 words: the sentence never
    continues into the next scene (each scene is voiced separately), and no scene starts mid-sentence.
 5. DIALOGUE. In at least a third of the scenes a character speaks a direct line in quotes — short, in their own voice
    (a king commands, a sage is calm and deep, a demon mocks, a child is simple). Dialogue SHOWS feeling; never write
@@ -428,6 +428,10 @@ STORY JSON:
 
 REQUIREMENTS:
 - EXACTLY {n_chunks} chunks of ~10 seconds each (total ≈ {target_seconds}s; may run ±15%).
+- LENGTH: about {int(target_seconds * 2.4)} words of narration in total (≈2.4 spoken words per second), i.e. 20-28 words in
+  every chunk — a shorter script is rejected (2026-11-07: Gemini's 555-word scripts for 300 s were). Count before answering.
+- ENDING: exactly TWO chunks have beat "lesson" — the second-to-last states the one or two lessons, the last asks the
+  viewers' question and ends with the CTA and sign-off. No other chunk is a lesson, a summary or a moral.
 - Across the chunks, cover ALL SIX beats in order: hook (first chunk), story, twist, climax, action, lesson. The story beats get almost all chunks (a long video tells the WHOLE episode in rich detail: setting, characters' motives, rising conflict, turns, climax, aftermath). End with 1-2 "lesson" chunks (the last ones) delivering one or two DISTINCT, clear lessons drawn from the story; the final chunk ends with the CTA woven naturally. Hook is only chunk 1.
 - NEVER repeat a line, a sentence, or the same idea in other words: every chunk must say something new and move the story forward.
 - Each chunk:

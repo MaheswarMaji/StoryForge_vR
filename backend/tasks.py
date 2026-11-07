@@ -731,6 +731,19 @@ async def _run_script_job(job, setp):
         except Exception as e:
             print(f"[script] targeted fix failed: {str(e)[:160]}", flush=True)
 
+    # ── More than two lesson scenes, all at the END (Gemini closes with lesson, lesson, question — Vikram 2026-11-07,
+    # rejected): they are commentary, not story, so the extra ones before the last two are dropped — but only when the
+    # narration stays long enough without them ──
+    if quality.get("too_many_lessons"):
+        chunks_ = script.get("chunks") or []
+        les = [i for i, ch in enumerate(chunks_) if isinstance(ch, dict) and (ch.get("beat") or "").lower() == "lesson"]
+        if les and les == list(range(len(chunks_) - len(les), len(chunks_))) and len(les) > 2:
+            trimmed = {**script, "chunks": chunks_[:les[0]] + chunks_[-2:]}
+            tq = _script_quality_issues(trimmed, int(story.get("target_seconds") or 90))
+            if "too_many_lessons" not in tq and "narration_too_short" not in tq:
+                print(f"[script] dropped {len(les) - 2} extra closing lesson scene(s) {les[:-2]}", flush=True)
+                script, quality = trimmed, tq
+
     # ── Blocking gates (2026-10-22): a script that still fails these after its rewrite is never rendered ─────
     blocking = []
     if quality.get("chunk_count_out_of_range"):

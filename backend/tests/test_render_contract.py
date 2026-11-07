@@ -251,3 +251,15 @@ def test_empty_narration_is_not_reused(tmp_path):
     bad.write_bytes(b"")
     assert pipeline._audio_ok(bad) is False and not bad.exists()
     assert pipeline._audio_ok(tmp_path / "missing.mp3") is False
+
+
+def test_extra_closing_lessons_are_trimmed_logic():
+    """The lesson count that rejected Vikram: 3 trailing lesson scenes → the rule keeps the last two."""
+    import tasks
+    sc = [{"beat": "story", "voiceover": " ".join(["शब्द"] * 24)} for _ in range(28)] + \
+         [{"beat": "lesson", "voiceover": " ".join(["सीख"] * 24)} for _ in range(3)]
+    q = tasks._script_quality_issues({"chunks": sc}, 300)
+    assert q.get("too_many_lessons") == 3
+    les = [i for i, c in enumerate(sc) if c["beat"] == "lesson"]
+    trimmed = {"chunks": sc[:les[0]] + sc[-2:]}
+    assert "too_many_lessons" not in tasks._script_quality_issues(trimmed, 300)
