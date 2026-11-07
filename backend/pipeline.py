@@ -231,6 +231,22 @@ def _fallback_voice(spec: str, lang: str) -> str:
     return f"edge:{edge[1] if male and len(edge) > 1 else edge[0]}"
 
 
+def _audio_ok(p) -> bool:
+    """A real narration file: an empty mp3 left by a stalled voice engine (Kokoro, 2026-11-04) was reused as "already
+    voiced" and failed Chand Sadagar's render in ffmpeg (2026-11-07). A bad file is removed so the scene is re-voiced."""
+    p = Path(p)
+    if not p.exists():
+        return False
+    try:
+        if p.stat().st_size > 1024 and media.ffprobe_duration(p) > 0.2:
+            return True
+    except Exception:
+        pass
+    p.unlink(missing_ok=True)
+    print(f"[pipeline] removed broken narration {p} — it will be voiced again", flush=True)
+    return False
+
+
 async def _synthesize(ctx, chunk, aud: Path) -> float:
     """TTS + narration QC: Whisper must hear the script (services/voice_qc); one re-voice with another engine if not."""
     from services import voice_qc
@@ -382,7 +398,7 @@ async def _render_segment(ctx, i, chunk, audio_urls, frame_urls, sem, setp, job_
         # CPU-busy TTS pass overlaps with GPU-busy image generation instead of
         # stacking their wall-clock costs.
         async def _voice():
-            if aud.exists():
+            if _audio_ok(aud):
                 return media.ffprobe_duration(aud)
             d = await _synthesize(ctx, chunk, aud)
             await _save_cost(aid, "tts", media.tts_cost(chunk.get("voiceover", "")))
@@ -1886,7 +1902,7 @@ async def regenerate_segment(story_id: str, index: int, setp, kind: str = "all",
 
     audio_dir = MEDIA_ROOT / "audio" / aid
     aud = audio_dir / f"{index:02d}.mp3"
-    if kind in {"all", "voice"} or not aud.exists():
+    if kind in {"all", "voice"} or not _audio_ok(aud):
         adur = await _synthesize(ctx, chunk, aud)
         await _save_cost(story_id, "tts", media.tts_cost(chunk.get("voiceover", "")))
     else:
@@ -2326,7 +2342,7 @@ def _script_voiced(story) -> bool:
         return False
     n = len((story.get("script") or {}).get("chunks") or [])
     aud = MEDIA_ROOT / "audio" / story["_id"]
-    return n > 0 and sum(1 for i in range(n) if (aud / f"{i:02d}.mp3").exists()) >= 0.8 * n
+    return n > 0 and sum(1 for i in range(n) if _audio_ok(aud / f"{i:02d}.mp3")) >= 0.8 * n
 
 
 def _editor_approved(story) -> bool:
@@ -2657,7 +2673,7 @@ async def _stitch_item(ctx, i, ch, clips, sem, setp, job_id):
         aud = None
         if vo:
             aud = MEDIA_ROOT / "audio" / aid / f"{i:02d}.mp3"
-            if not aud.exists():
+            if not _audio_ok(aud):
                 await media.synthesize_voice(
                     vo, ctx["opts"]["voice_spec"], channel.get("voice_speed", 1.0), aud,
                     lang_hint=ctx["opts"]["lang"],

@@ -238,3 +238,12 @@ def test_gemini_rotates_past_spent_and_suspended_keys(monkeypatch):
     assert gemini._SPENT.get("k1") == gemini._quota_day() and gemini._SPENT.get("k2") == "forever"
     assert gemini.gemini_key() == "k3"
     gemini._SPENT.clear()
+
+
+def test_empty_narration_is_not_reused(tmp_path):
+    """A 0-byte mp3 left by a stalled voice engine failed Chand Sadagar in ffmpeg: it must be removed and re-voiced."""
+    import pipeline
+    bad = tmp_path / "03.mp3"
+    bad.write_bytes(b"")
+    assert pipeline._audio_ok(bad) is False and not bad.exists()
+    assert pipeline._audio_ok(tmp_path / "missing.mp3") is False

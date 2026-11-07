@@ -220,9 +220,11 @@ async def tts(text: str, voice_spec: str, lang_hint: str, out_path: Path,
             errors.append(f"{provider}: {e}")
         except Exception as e:
             _fail(provider)
+            out_path.unlink(missing_ok=True)  # a failed engine must not leave a partial/empty file (read as "voiced")
             event = await generation.record_event('voice', provider, 'failed', error=e)
             errors.append(f"{provider}: {event['message']}")
 
+    out_path.unlink(missing_ok=True)
     raise generation.ProviderFailure('Voice generation failed — ' + '\n'.join(errors), code='TTS_GENERATION_FAILED')
 
 
