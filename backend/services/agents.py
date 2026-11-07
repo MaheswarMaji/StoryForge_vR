@@ -899,12 +899,14 @@ general commentary, a lesson or a call to follow). Return ONLY JSON: {{"tags": [
                      p["scenes"][0] if p["type"] == "retold_section" else tuple(p["scenes"]))
     agreed = [p for p in found[0] if len(found) == 1 or sig(p) in {sig(q) for q in found[1]}]
     notes = [p for p in agreed if p.get("minor")]
-    blocking = [p for p in agreed if p["type"] == "retold_section"]
-    ask = [p for p in agreed if not p.get("minor") and p["type"] != "retold_section"]
+    # retold sections are confirmed like repeats (2026-11-07): blocked outright, 9 of ~20 autopilot scripts were rejected
+    # in 10 days, and the ones read were the story moving on (Prahlad 17-18: the rage that leads to the pillar challenge;
+    # Savitri 23-24: Yama's SECOND boon) — the labeller had tagged them with an earlier event
+    ask = [p for p in agreed if not p.get("minor")]
     dismissed = []
     if ask:
-        ask, dismissed = await _confirm_flow_problems(chunks, events, ask)
-    problems = blocking + ask
+        ask, dismissed = await _confirm_flow_problems(chunks, events, ask, tags=runs[0])
+    problems = ask
     return {"ok": not problems, "problems": problems, "notes": notes, "dismissed": dismissed, "events": events,
             "tags": runs[0], "runs": len(runs)}
 
@@ -919,7 +921,16 @@ _RELATIONS = """    "retold"      — the later scene narrates again a happening
     "consequence" — the later scene is a result of, or a reaction to, the earlier one"""
 
 
-async def _confirm_flow_problems(chunks: list, events: list, problems: list) -> tuple:
+def _earlier_scenes(p: dict, tags: list) -> list:
+    """The scenes that told the event a retold section 'goes back to' (its first scene's tag), before the section; else
+    the scene where the story had already moved past it (p["ref"])."""
+    first = p["scenes"][0]
+    t = tags[first - 1] if tags and 0 < first <= len(tags) else 0
+    before = [j + 1 for j in range(first - 1) if t and tags[j] == t]
+    return (before[-2:] if before else [p.get("ref") or max(1, first - 1)])
+
+
+async def _confirm_flow_problems(chunks: list, events: list, problems: list, tags: list = None) -> tuple:
     """Repeat and missing candidates (retold sections block without asking; single step-backs are notes). Event tags
     over-report: the source is a few lines, the script tells the scripture in full. 2026-10-25 Savitri: the source's
     "Yama offered several boons" became ONE event, so the three boon rounds (sight, kingdom, a hundred sons for her
@@ -937,6 +948,9 @@ async def _confirm_flow_problems(chunks: list, events: list, problems: list) -> 
     text = lambda n: chunks[n - 1].get("voiceover", "")
     lines = "\n".join(f"{i + 1}. {c.get('voiceover', '')}" for i, c in enumerate(chunks))
     rep = {k: p["scenes"] for k, p in enumerate(problems) if p["type"] == "repeated" and len(p.get("scenes") or []) == 2}
+    # a retold section is asked the same two ways: its scenes against the scenes that first told that event
+    span = lambda ns: ", ".join(map(str, ns)) if len(ns) <= 2 else f"{ns[0]}-{ns[-1]}"
+    ret = {k: (_earlier_scenes(p, tags), p["scenes"]) for k, p in enumerate(problems) if p["type"] == "retold_section"}
     mis = {k: p.get("detail", "").replace("never tells ", "") for k, p in enumerate(problems) if p["type"] == "missing"}
 
     async def ask(intro: str, questions: dict, item: dict, example: str) -> dict:
@@ -972,6 +986,21 @@ async def _confirm_flow_problems(chunks: list, events: list, problems: list) -> 
             r = [v[k].get("relation") for v in (whole, pair)]
             if all(x in ("next_step", "consequence") for x in r):
                 fine[k] = f"scene {b} is a {r[0].replace('_', ' ')} of scene {a}"
+    if ret:
+        rel = {"relation": {"type": "string", "enum": ["retold", "next_step", "consequence"]}}
+        joined = lambda ns: " ".join(text(n) for n in ns)
+        whole = await ask(f"SCENES (narration, in the order the video plays):\n{lines}\n\nFor each question give "
+                          f'"relation" as exactly one of\n{_RELATIONS}',
+                          {k: f"How do scenes {span(b)} relate to scenes {span(a)}?" for k, (a, b) in ret.items()},
+                          rel, '{"q": 1, "relation": "next_step"}')
+        pair = await ask(f'For each question give "relation" (how the LATER scenes relate to the EARLIER ones) as exactly '
+                         f"one of\n{_RELATIONS}",
+                         {k: f"\n  EARLIER SCENES: {joined(a)}\n  LATER SCENES: {joined(b)}" for k, (a, b) in ret.items()},
+                         rel, '{"q": 1, "relation": "next_step"}')
+        for k, (a, b) in ret.items():
+            r = [v[k].get("relation") for v in (whole, pair)]
+            if all(x in ("next_step", "consequence") for x in r):  # both views must clear it, else it still blocks
+                fine[k] = f"scenes {span(b)} are a {r[0].replace('_', ' ')} of scenes {span(a)}"
     if mis:
         found = await ask(f"SCENES (narration, in the order the video plays):\n{lines}\n\nFor each question give \"scene\": "
                           f"the number of the scene that narrates the event, even in other words; 0 if no scene does.",
