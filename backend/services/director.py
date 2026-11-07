@@ -38,6 +38,8 @@ SYSTEM = ("You are an experienced film director and storyboard artist for short,
 STORY_SESSIONS = {"script", "plan-cast", "rewrite", "native-script", "editor", "virality-critic", "story-flow",
                   "script-outline", "script-section", "improve"}
 OTHER_CAP = int(os.environ.get("DIRECTOR_OTHER_DAILY", "40"))
+# the only sessions that may use Gemini: writing the story and rewriting it (2026-11-07)
+CLOUD_SESSIONS = {"script", "rewrite", "plan-cast", "native-script", "script-outline", "script-section", "improve"}
 
 
 def _quota_day() -> str:
@@ -147,7 +149,10 @@ async def ask(prompt: str, images: list = None, schema: dict = None, system: str
     """Director call: Gemini (paced, patient back-off) when enabled and under the daily cap; else the local models —
     unless require_cloud, for creative work where a local fallback produced unusable output (2026-10-22: 9-scene
     Hinglish scripts for 7-minute targets, look-alike casts): then CloudUnavailable, and the caller defers."""
-    if MODE == "gemini" and await _count_call(story=local_session in STORY_SESSIONS and not images):
+    # the free Gemini quota (~65 calls/day) is for WRITING only (owner 2026-11-07: "scripts generated from free gemini
+    # calls"): checks (storyline labels ×6-10 per script, virality critic) and storyboard/dailies spent it first and the
+    # script fell back to the local writer (Satrujit's flat dialogue). Judgements run locally, at temperature 0 as before.
+    if MODE == "gemini" and local_session in CLOUD_SESSIONS and not images and await _count_call(story=True):
         try:
             return await _paced_gemini(system or SYSTEM, prompt, images,
                                        temperature=0.0 if local_session in JUDGE_SESSIONS else 0.4)

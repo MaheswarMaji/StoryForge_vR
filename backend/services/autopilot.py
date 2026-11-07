@@ -13,6 +13,7 @@ Load: at most MAX_BACKLOG renders in flight; clip coverage "mix" (key scenes ani
 """
 import datetime
 import json
+import os
 import uuid
 from datetime import timedelta, timezone
 
@@ -207,7 +208,9 @@ async def tick() -> dict:
     await _series_gate()
     # deferred scripts (strong model unavailable) retry every ~20 min, up to 6 times; rejected scripts: one re-script
     async for s in db.stories.find({"autopilot": True, "status": "draft", "script_deferred_at": {"$exists": True}, "hold": {"$ne": True}}):
-        if int(s.get("script_deferrals") or 0) >= 6:
+        # scripts come only from Gemini now (2026-11-07): a topic waits up to a day for the free quota to reset
+        # (~13:30 IST) instead of being dropped after 2 h or written by the weaker local model
+        if int(s.get("script_deferrals") or 0) >= int(os.environ.get("SCRIPT_MAX_DEFERRALS", "75")):
             await db.stories.update_one({"_id": s["_id"]}, {"$set": {"status": "script_failed",
                                                                      "stage": "Script model unavailable for hours — topic dropped"}})
             continue
