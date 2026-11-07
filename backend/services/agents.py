@@ -686,7 +686,9 @@ Return ONLY valid JSON:
  "silence_before_index": int (segment index AFTER which 0.6s dramatic silence plays; -1 if none),
  "viral_score": {{"total": int, "concept": int, "curiosity": int, "emotion": int, "novelty": int, "thumbnail": int, "title": int, "hook": int, "structure": int, "shareability": int, "verdict": str (one line: reject <60 | weak 60-70 | interesting 70-80 | strong 80-90 | produce first 90+)}},
  "editor_notes": [str] (max 5 short human-readable notes)}}"""
-    data = await ask_json_reasoning(EDITOR_SYSTEM, prompt, session="editor")
+    # Gemini while the day's check budget lasts (director.CHECK_SESSIONS), else the local reasoning model as before
+    from services import director
+    data = await director.ask(prompt, system=EDITOR_SYSTEM, local_session="editor", reasoning=True)
     cost = estimate_llm_cost(prompt, json.dumps(data))
     return data, cost
 

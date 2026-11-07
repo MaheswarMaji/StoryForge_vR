@@ -38,8 +38,13 @@ SYSTEM = ("You are an experienced film director and storyboard artist for short,
 STORY_SESSIONS = {"script", "plan-cast", "rewrite", "native-script", "editor", "virality-critic", "story-flow",
                   "script-outline", "script-section", "improve"}
 OTHER_CAP = int(os.environ.get("DIRECTOR_OTHER_DAILY", "40"))
-# the only sessions that may use Gemini: writing the story and rewriting it (2026-11-07)
+# Gemini for writing the story and rewriting it (2026-11-07) — these may use the whole daily budget …
 CLOUD_SESSIONS = {"script", "rewrite", "plan-cast", "native-script", "script-outline", "script-section", "improve"}
+# … and for the script checks too (owner 2026-11-07: "use gemini call for checks too to reduce local processing time":
+# the local fact check took 1-2 h and one storyline confirmation 45 min on the shared CPU), but only while the day's
+# budget is below CHECK_SHARE, so writing always keeps the rest; past it the checks run locally as before
+CHECK_SESSIONS = {"editor", "story-flow", "virality-critic"}
+CHECK_SHARE = float(os.environ.get("GEMINI_CHECK_SHARE", "0.7"))
 
 
 def _quota_day() -> str:
@@ -48,7 +53,7 @@ def _quota_day() -> str:
     return (datetime.utcnow() - timedelta(hours=8)).strftime("%Y-%m-%d")
 
 
-async def _count_call(story: bool = True) -> bool:
+async def _count_call(story: bool = True, share: float = 1.0) -> bool:
     day = _quota_day()
     doc = await db.settings.find_one({"key": "director_usage"}) or {}
     if (doc.get("exhausted") or "") == day:
@@ -56,7 +61,7 @@ async def _count_call(story: bool = True) -> bool:
     used = int((doc.get("calls") or {}).get(day, 0))
     from services import gemini
     keys = max(1, len([k for k in gemini.gemini_keys() if gemini._SPENT.get(k) != "forever"]))  # cap is per free key
-    if used >= (DAILY_CAP if story else OTHER_CAP) * keys:
+    if used >= (DAILY_CAP if story else OTHER_CAP) * keys * share:
         return False
     await db.settings.update_one({"key": "director_usage"}, {"$inc": {f"calls.{day}": 1}}, upsert=True)
     return True
@@ -163,14 +168,16 @@ async def _paced_gemini(system: str, prompt: str, images: list = None, temperatu
 
 
 async def ask(prompt: str, images: list = None, schema: dict = None, system: str = None, local_session: str = "director",
-              require_cloud: bool = False, local: bool = True) -> dict:
+              require_cloud: bool = False, local: bool = True, reasoning: bool = False) -> dict:
     """Director call: Gemini (paced, patient back-off) when enabled and under the daily cap; else the local models —
     unless require_cloud, for creative work where a local fallback produced unusable output (2026-10-22: 9-scene
     Hinglish scripts for 7-minute targets, look-alike casts): then CloudUnavailable, and the caller defers."""
     # the free Gemini quota (~65 calls/day) is for WRITING only (owner 2026-11-07: "scripts generated from free gemini
     # calls"): checks (storyline labels ×6-10 per script, virality critic) and storyboard/dailies spent it first and the
     # script fell back to the local writer (Satrujit's flat dialogue). Judgements run locally, at temperature 0 as before.
-    if MODE == "gemini" and local_session in CLOUD_SESSIONS and not images and await _count_call(story=True):
+    writing, check = local_session in CLOUD_SESSIONS, local_session in CHECK_SESSIONS
+    if MODE == "gemini" and (writing or check) and not images \
+            and await _count_call(story=True, share=1.0 if writing else CHECK_SHARE):
         try:
             return await _paced_gemini(system or SYSTEM, prompt, images,
                                        temperature=0.0 if local_session in JUDGE_SESSIONS else 0.4)
@@ -187,7 +194,7 @@ async def ask(prompt: str, images: list = None, schema: dict = None, system: str
         from services import vision_qc
         return await vision_qc._ask(images, SYSTEM, prompt, schema or {"type": "object"}, max_tokens=500)
     from services.llm import ask_json
-    return await ask_json(system or SYSTEM, prompt, session=local_session)
+    return await ask_json(system or SYSTEM, prompt, session=local_session, reasoning=reasoning)
 
 
 def _local_creative_ok(images) -> bool:
