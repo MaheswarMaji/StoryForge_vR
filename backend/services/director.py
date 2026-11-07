@@ -54,7 +54,9 @@ async def _count_call(story: bool = True) -> bool:
     if (doc.get("exhausted") or "") == day:
         return False  # Google said the daily quota is used up — every further call would only be refused
     used = int((doc.get("calls") or {}).get(day, 0))
-    if used >= (DAILY_CAP if story else OTHER_CAP):
+    from services import gemini
+    keys = max(1, len([k for k in gemini.gemini_keys() if gemini._SPENT.get(k) != "forever"]))  # cap is per free key
+    if used >= (DAILY_CAP if story else OTHER_CAP) * keys:
         return False
     await db.settings.update_one({"key": "director_usage"}, {"$inc": {f"calls.{day}": 1}}, upsert=True)
     return True
@@ -84,18 +86,34 @@ async def _gemini(system: str, prompt: str, images: list = None, temperature: fl
     last = ""
     # a 30-48 scene script takes Gemini several minutes; 120 s read timeouts showed up as "gemini unavailable ()"
     async with httpx.AsyncClient(timeout=httpx.Timeout(600, connect=30)) as c:
-        for round_ in range(2):  # one retry round: 503 "high demand" is usually gone within seconds
-            for model in gemini.TEXT_MODELS:
-                r = await c.post(f"{gemini.BASE}/models/{model}:generateContent?key={gemini.gemini_key()}", json=body)
-                if r.status_code == 200:
-                    txt = "".join(p.get("text", "") for p in r.json()["candidates"][0]["content"]["parts"])
-                    from services.llm import parse_json
-                    return parse_json(txt)
-                last = f"{model}: {r.status_code} {r.text[:120]}"
-                if r.status_code not in (429, 500, 503):
-                    raise RuntimeError(last)
-            await asyncio.sleep(15)
-    raise RuntimeError(last)
+        # several free keys (2026-11-07): a key whose every model answers 429 has used its daily quota → the next key
+        while gemini.gemini_key():
+            key = gemini.gemini_key()
+            for round_ in range(2):  # one retry round: 503 "high demand" / a per-minute 429 is usually gone soon
+                statuses, daily = [], []
+                for model in gemini.TEXT_MODELS:
+                    r = await c.post(f"{gemini.BASE}/models/{model}:generateContent?key={key}", json=body)
+                    if r.status_code == 200:
+                        txt = "".join(p.get("text", "") for p in r.json()["candidates"][0]["content"]["parts"])
+                        from services.llm import parse_json
+                        return parse_json(txt)
+                    statuses.append(r.status_code)
+                    daily.append(r.status_code == 429 and any(k in r.text for k in ("PerDay", "per day", "perDay")))
+                    last = f"{model}: {r.status_code} {r.text[:120]}".replace(key, "<key>")
+                    if r.status_code in (401, 403):
+                        break
+                    if r.status_code not in (429, 500, 503):
+                        raise RuntimeError(last)
+                if statuses[-1] in (401, 403):
+                    gemini.mark_key_spent(key, forever=True)  # suspended / invalid key
+                    break
+                if all(daily):
+                    gemini.mark_key_spent(key)  # every model: daily quota used → the next key
+                    break
+                await asyncio.sleep(15)
+            else:
+                raise RuntimeError(last)  # 5xx / per-minute limits twice on this key: not a daily-quota matter
+    raise RuntimeError(last or "no Gemini key with quota left today")
 
 
 def _jpeg(path) -> bytes:

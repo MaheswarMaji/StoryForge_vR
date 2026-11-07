@@ -46,9 +46,41 @@ def _record_ok():
     _circuit["open_until"] = 0.0
 
 
-def gemini_key():
+# several free keys (owner 2026-11-07): GEMINI_API_KEY, GEMINI_API_KEY_2 … _9, used in order. A key whose daily quota is
+# gone is set aside until Google's quota day turns (midnight Pacific); a suspended/invalid key for good.
+_SPENT: dict = {}  # key -> quota day it ran out, or "forever"
+
+
+def _quota_day() -> str:
+    from datetime import datetime, timedelta
+    return (datetime.utcnow() - timedelta(hours=8)).strftime("%Y-%m-%d")
+
+
+def gemini_keys() -> list:
     from services.keys import get as _get
-    return _get("GEMINI_API_KEY")
+    out = []
+    for name in ["GEMINI_API_KEY"] + [f"GEMINI_API_KEY_{n}" for n in range(2, 10)]:
+        k = (_get(name) or "").strip()
+        if k and k not in out:
+            out.append(k)
+    return out
+
+
+def live_keys() -> list:
+    day = _quota_day()
+    return [k for k in gemini_keys() if _SPENT.get(k) not in (day, "forever")]
+
+
+def mark_key_spent(key: str, forever: bool = False):
+    _SPENT[key] = "forever" if forever else _quota_day()
+    print(f"[gemini] key #{gemini_keys().index(key) + 1 if key in gemini_keys() else '?'} set aside "
+          f"({'suspended/invalid' if forever else 'daily quota used'}); {len(live_keys())} key(s) left", flush=True)
+
+
+def gemini_key():
+    """The key to use now: the first one with quota left today (None when all are spent)."""
+    keys = live_keys()
+    return keys[0] if keys else None
 
 
 def openai_key():

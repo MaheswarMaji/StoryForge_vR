@@ -197,3 +197,44 @@ def test_prepared_script_is_recognised_and_invalidated_by_narration_change():
     assert pipeline._prepared(s)
     s["script"]["chunks"][0]["voiceover"] = "b"
     assert not pipeline._prepared(s)
+
+
+def test_gemini_rotates_past_spent_and_suspended_keys(monkeypatch):
+    """Several free keys: a key whose every model says daily quota → next key; a suspended key (403) → skipped."""
+    import httpx
+    from services import director, gemini
+    monkeypatch.setattr(gemini, "gemini_keys", lambda: ["k1", "k2", "k3"])
+    gemini._SPENT.clear()
+    calls = []
+
+    class R:
+        def __init__(self, code, text):
+            self.status_code, self.text = code, text
+
+        def json(self):
+            return {"candidates": [{"content": {"parts": [{"text": '{"ok": true}'}]}}]}
+
+    class C:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, json=None):
+            key = url.split("key=")[1]
+            calls.append(key)
+            if key == "k1":
+                return R(429, '{"error": "Quota exceeded … GenerateRequestsPerDayPerProjectPerModel-FreeTier"}')
+            if key == "k2":
+                return R(403, '{"error": "Consumer has been suspended"}')
+            return R(200, "")
+    monkeypatch.setattr(httpx, "AsyncClient", C)
+    out = asyncio.run(director._gemini("s", "p"))
+    assert out == {"ok": True}
+    assert gemini._SPENT.get("k1") == gemini._quota_day() and gemini._SPENT.get("k2") == "forever"
+    assert gemini.gemini_key() == "k3"
+    gemini._SPENT.clear()
