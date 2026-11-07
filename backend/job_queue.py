@@ -67,7 +67,7 @@ async def _update(job_id, **kw):
 # owner 2026-10-23: production stopped until the pipeline is calibrated. A lock in db.settings ("production_lock")
 # keeps every generation job queued — an earlier session resumed production by re-enabling the autopilot and
 # re-queuing jobs; flags on stories and the autopilot alone could not prevent that.
-GENERATION_JOBS = ["produce", "script", "script_segment", "segment_fix", "edit_request", "improve", "auto_repair",
+GENERATION_JOBS = ["produce", "prepare", "script", "script_segment", "segment_fix", "edit_request", "improve", "auto_repair",
                    "variants", "translate"]
 
 

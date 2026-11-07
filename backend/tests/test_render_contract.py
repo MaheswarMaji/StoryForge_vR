@@ -186,3 +186,14 @@ def test_kokoro_threads_are_bounded():
     """64 default torch threads thrashed under server load (70 s per sentence, renders failed at 180 s)."""
     from services import router
     assert 1 <= router.KOKORO_THREADS <= 16
+
+
+def test_prepared_script_is_recognised_and_invalidated_by_narration_change():
+    """prepare_script() runs the CPU part ahead of the render; the render skips it only for that exact script."""
+    import pipeline
+    s = {"_id": "t", "script": {"chunks": [{"voiceover": "a", "visual": "v", "cast": ["x"]}], "editor": {"factual_ok": True}}}
+    assert not pipeline._prepared(s)
+    s["script"]["editor"]["prepared_hash"] = pipeline._script_hash(s)
+    assert pipeline._prepared(s)
+    s["script"]["chunks"][0]["voiceover"] = "b"
+    assert not pipeline._prepared(s)

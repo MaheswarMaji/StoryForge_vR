@@ -944,6 +944,17 @@ async def run_produce_job(job, setp):
         await _story_held(job, e, setp)
 
 
+async def run_prepare_job(job, setp):
+    """Fact check / storyline / virality for a script_ready story while another video renders (pipeline.prepare_script).
+    The story stays script_ready; the render that picks it up later starts drawing at once."""
+    from pipeline import StoryRejected, prepare_script
+    try:
+        done = await prepare_script(job["ref_id"], setp)
+        await setp(100, "Script prepared — ready to render" if done else "Nothing to prepare")
+    except StoryRejected as e:
+        await _story_rejected(job, e)
+
+
 async def _story_held(job, e, setp):
     """The render contract failed before any scene was drawn (services/preflight): the story waits with the reasons —
     nothing is drawn wrong, the script is kept, and the owner is told (2026-10-28)."""
@@ -1318,6 +1329,7 @@ def register_all():
     register("script", run_script_job)
     register("script_segment", run_script_segment_job)
     register("produce", run_produce_job)
+    register("prepare", run_prepare_job)
     register("segment_fix", run_segment_fix_job)
     register("recompile", run_recompile_job)
     register("edit_request", run_edit_request_job)

@@ -245,6 +245,8 @@ async def tick() -> dict:
             continue
         if rendering >= cfg["max_backlog"]:
             break
+        if await db.jobs.count_documents({"type": "prepare", "ref_id": s["_id"], "status": {"$in": ["queued", "running"]}}):
+            continue  # its script is being prepared right now — render it once that is done (never both at once)
         await db.stories.update_one({"_id": s["_id"]}, {"$set": {"status": "rendering", "stage": "Queued (autopilot)", "error": ""}})
         if await enqueue("produce", s["_id"], f"Autopilot: {s.get('title_english') or s['_id']}"):
             queued.append(s["_id"])
@@ -254,6 +256,17 @@ async def tick() -> dict:
             _tg(f"📝 Autopilot script ready → rendering: {s.get('title_hindi') or ''} / {s.get('title_english') or ''}\n"
                 f"{len(ch)} scenes · ~{round((s.get('target_seconds') or 0) / 60, 1)} min · {lessons} lesson(s) · "
                 f"director storyboard {((s.get('script') or {}).get('director') or {}).get('applied', 0)} scenes")
+    # the CPU part of the next render (fact check, storyline, virality: 2-3 h) runs NOW, beside the current render, so the
+    # next render starts drawing at once (owner 2026-11-07: "GPU never idle … parallely keep stories ready"); one at a time
+    if not await db.jobs.count_documents({"type": "prepare", "status": {"$in": ["queued", "running"]}}):
+        from pipeline import _editor_approved, _prepared
+        async for s in db.stories.find({"autopilot": True, "status": "script_ready", "hold": {"$ne": True}}).sort(
+                [("render_priority", -1), ("created_at", 1)]):
+            if _prepared(s) or _editor_approved(s) or (s.get("script") or {}).get("imported_verbatim") \
+                    or (s.get("target_seconds") or 0) < cfg["length_seconds"] - 30:
+                continue
+            if await enqueue("prepare", s["_id"], f"Prepare ahead: {s.get('title_english') or s['_id']}"):
+                break
     st = await status()
     created = None
     scripting = await db.stories.count_documents({"autopilot": True, "status": {"$in": ["draft", "scripting"]}})

@@ -1564,6 +1564,9 @@ async def produce_video(story_id: str, setp, job_id=""):
             # current checker: Yayati carried a v1 result (a moral counted as an event, capped 55) that would have
             # blocked the finished video at the final gate (2026-10-26)
             await _story_gate(story_id, story, set_story, setp, fix=False)
+    elif _prepared(story):
+        editor = story["script"]["editor"]
+        await setp(2, "Script prepared ahead of the render (fact check, storyline, virality) — drawing")
     elif _script_voiced(story):
         # a retry of a render that already passed the fact check and recorded its narration (owner 2026-11-07: "GPU
         # never idle"): re-running 2-3 h of CPU editing on narration that is already spoken kept the GPU idle — Chand
@@ -2276,6 +2279,44 @@ def _script_hash(story) -> str:
     import json as _json
     ch = [{k: c.get(k) for k in ("voiceover", "visual", "video_prompt", "cast")} for c in (story.get("script") or {}).get("chunks") or []]
     return hashlib.sha1(_json.dumps(ch, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
+def _prepared(story) -> bool:
+    """prepare_script() finished this exact script (fact check, storyline gate, viral tune) ahead of its render."""
+    ed = (story.get("script") or {}).get("editor") or {}
+    return bool(ed.get("prepared_hash")) and ed.get("prepared_hash") == _script_hash(story) \
+        and ed.get("factual_ok") is not False and not ed.get("unavailable")
+
+
+async def prepare_script(story_id: str, setp) -> bool:
+    """The CPU part of a render, run AHEAD of it while another video uses the GPU (owner 2026-11-07: "ensure the GPU
+    never remains idle … parallely keep stories ready"): fact check + editor, storyline gate, viral tune — 2-3 h on the
+    CPU that used to run inside the render, one render at a time, with the GPU idle. The render then starts drawing at
+    once (produce_video skips a _prepared script). Same steps and outcomes as in produce_video; StoryRejected propagates."""
+    story = await _load_story(story_id)
+    if (story.get("script") or {}).get("imported_verbatim") or _editor_approved(story) or _prepared(story) \
+            or _script_voiced(story) or not ((story.get("script") or {}).get("chunks")):
+        return False
+    channel = await _load_channel(story)
+
+    async def set_story(**kw):
+        await set_story_async(story_id, **kw)
+    await setp(5, "Preparing the script ahead of its render: fact check & editor pass")
+    chunks, editor = await _editor_pass(story_id, story, channel, set_story)
+    if editor.get("factual_ok") is False:
+        await setp(30, "Fact check found errors — second correction pass")
+        chunks, editor = await _editor_pass(story_id, story, channel, set_story)
+        story["script"].setdefault("editor", {})["second_pass"] = True
+    await setp(55, "Storyline check")
+    await _story_gate(story_id, story, set_story, setp)
+    await setp(75, "Virality tuning")
+    await _viral_tune(story_id, story, channel, set_story, setp)
+    ed = story["script"].setdefault("editor", {})
+    if ed.get("factual_ok") is not False:
+        ed["approved_hash"] = ed["prepared_hash"] = _script_hash(story)
+    await set_story(script=story["script"])
+    print(f"[pipeline] script prepared ahead of render for {story_id}: factual_ok={ed.get('factual_ok')}", flush=True)
+    return _prepared(story)
 
 
 def _script_voiced(story) -> bool:
