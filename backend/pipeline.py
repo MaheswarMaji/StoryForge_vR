@@ -1564,6 +1564,13 @@ async def produce_video(story_id: str, setp, job_id=""):
             # current checker: Yayati carried a v1 result (a moral counted as an event, capped 55) that would have
             # blocked the finished video at the final gate (2026-10-26)
             await _story_gate(story_id, story, set_story, setp, fix=False)
+    elif _script_voiced(story):
+        # a retry of a render that already passed the fact check and recorded its narration (owner 2026-11-07: "GPU
+        # never idle"): re-running 2-3 h of CPU editing on narration that is already spoken kept the GPU idle — Chand
+        # Sadagar re-entered the editor pass on retry because its visuals/cast changed after approval (consistency
+        # fixes) and its virality (62) is under the 85 tuning target
+        editor = story["script"]["editor"]
+        await setp(2, "Fact check passed earlier and the narration is recorded — continuing the render")
     elif _editor_approved(story):
         # the script already passed fact-check and the virality target and has not changed since: a restart or a
         # repair must not re-run 15-30 minutes of LLM editing (owner 2026-10-22: correct only what is defective)
@@ -2269,6 +2276,16 @@ def _script_hash(story) -> str:
     import json as _json
     ch = [{k: c.get(k) for k in ("voiceover", "visual", "video_prompt", "cast")} for c in (story.get("script") or {}).get("chunks") or []]
     return hashlib.sha1(_json.dumps(ch, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
+def _script_voiced(story) -> bool:
+    """The script passed the fact check once and most scenes already have recorded narration (a render being retried)."""
+    ed = (story.get("script") or {}).get("editor") or {}
+    if ed.get("factual_ok") is not True or not ed.get("approved_hash") or ed.get("unavailable"):
+        return False
+    n = len((story.get("script") or {}).get("chunks") or [])
+    aud = MEDIA_ROOT / "audio" / story["_id"]
+    return n > 0 and sum(1 for i in range(n) if (aud / f"{i:02d}.mp3").exists()) >= 0.8 * n
 
 
 def _editor_approved(story) -> bool:
