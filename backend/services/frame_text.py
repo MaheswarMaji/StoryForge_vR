@@ -129,13 +129,63 @@ def _named(name: str, text: str) -> bool:
     return any(w in low for w in words) or name.lower() in low
 
 
+BATCH_PROMPT = """You turn film shot descriptions into still image descriptions for an image generator — one per scene.
+For EVERY scene below write ONE still image description following these rules:
+1. ONE frozen moment: if the shot describes a sequence, keep only its single most dramatic moment.
+2. Fit the scene's framing — close-up / extreme close-up: only what a tight frame shows (face, eyes, expression, hands
+   or one object; no running, walking, feet, full body, crowds or wide scenery); medium: figures from the waist up;
+   wide: full figures in the setting.
+3. Never a montage, time-lapse, split screen, panels or several moments.
+4. EVERY character listed for the scene must be visible and named, and NO ONE ELSE may appear — no other story
+   character, no unnamed onlookers, soldiers or servants — unless the moment is impossible without them; then write
+   "distant crowd" and set "crowd": true. With an empty cast describe the place only.
+5. Start with the framing ("Close-up of …", "Medium shot of …", "Wide shot of …"); say "two-shot" only for exactly two
+   characters. Say where each character is and what they do in that one moment. Keep setting, light, mood and props.
+6. Max 45 words each, present tense, English.
+
+SCENES:
+{scenes}
+
+Return JSON only: {{"scenes": [{{"index": <scene index>, "visual": "...", "crowd": false}}, ...one per scene]}}"""
+
+
+async def _gemini_batch(story: dict, chunks: list, todo: list, names: dict) -> dict:
+    """{scene index: (visual, crowd)} from ONE Gemini call for all pending scenes (owner 2026-11-07: everything textual
+    from Gemini). Unavailable / quota spent → {} and the local per-scene writer does it as before."""
+    from services import director
+    rows = []
+    for i in todo:
+        ch = chunks[i]
+        rows.append(f'- index {i}: framing "{framing(ch)}"; cast: '
+                    f'{", ".join(names.get(x) or x for x in ch.get("cast") or []) or "(none)"}; shot: {_source(ch)}')
+    try:
+        out = await director.ask(BATCH_PROMPT.format(scenes="\n".join(rows)),
+                                 system="You write precise still-image descriptions. JSON only.",
+                                 local_session="frame-text", require_cloud=True, local=False)
+    except Exception as e:
+        print(f"[frame_text] Gemini batch unavailable ({str(e)[:120]}) — local per-scene writer", flush=True)
+        return {}
+    got = {}
+    for r in (out or {}).get("scenes") or []:
+        try:
+            got[int(r.get("index"))] = (str(r.get("visual") or "").strip(), bool(r.get("crowd")))
+        except (TypeError, ValueError):
+            continue
+    return got
+
+
 async def apply(story: dict, chunks: list, only=None, feedback: str = "", model: str = "") -> list:
     """Write image_prompt (+ crowd) for every chunk that has none from this version (or the `only` indexes, always).
     Returns the changed indexes. A failed rewrite leaves that chunk on its original text (the stills still run).
-    feedback: why the previous still failed (the scene review's own words) — used when the ladder repairs a text."""
+    feedback: why the previous still failed (the scene review's own words) — used when the ladder repairs a text.
+    Without feedback, all pending scenes are first written by Gemini in one call; each answer must pass the same code
+    checks as the local writer's, and a scene that does not (or every scene, without Gemini) goes the local way."""
     from services import llm, scene_direction
     names = {c.get("id"): c.get("name") for c in story.get("characters") or []}
     changed = []
+    todo = [i for i, ch in enumerate(chunks or []) if isinstance(ch, dict) and _source(ch)
+            and not ((only is None and ch.get("frame_text") == VERSION) or (only is not None and i not in only))]
+    batch = await _gemini_batch(story, chunks, todo, names) if todo and not feedback and not model else {}
     for i, ch in enumerate(chunks or []):
         if not isinstance(ch, dict) or (only is None and ch.get("frame_text") == VERSION) or \
                 (only is not None and i not in only):
@@ -145,6 +195,16 @@ async def apply(story: dict, chunks: list, only=None, feedback: str = "", model:
             continue
         cast_names = [names.get(x) or x for x in ch.get("cast") or []]
         cast = ", ".join(cast_names) or "(none)"
+        if i in batch:
+            visual, crowd = batch[i]
+            ok = (len(visual.split()) >= 6 and not [n for n in cast_names if not _named(n, visual)]
+                  and not [x for x in scene_direction.mentioned(story, visual) if x not in (ch.get("cast") or [])]
+                  and not violations(framing(ch), visual, len(cast_names))
+                  and (crowd or not extras_named(visual, cast_names)))
+            if ok:
+                _set(ch, visual, crowd or bool(extras_named(visual, cast_names)))
+                changed.append(i)
+                continue
         prompt, visual, out = PROMPT.format(framing=framing(ch), cast=cast, text=src), "", {}
         if feedback:
             prompt += f"\n\nThe last picture drawn from this shot failed review: {feedback}. Write the moment so it cannot happen again."
@@ -180,15 +240,19 @@ async def apply(story: dict, chunks: list, only=None, feedback: str = "", model:
             visual = ""
         if not visual:
             continue
-        ch["image_prompt"] = visual
         # people the text still names are meant to be drawn: never pair them with "Nobody else in the picture"
-        ch["crowd"] = bool((out or {}).get("crowd")) or bool(extras_named(visual, cast_names))
-        ch["frame_text"] = VERSION
-        # the clip prompt follows the picture when it only told what to convey ("Show Yayati's acceptance…")
-        vp = str(ch.get("video_prompt") or "")
-        if ABSTRACT.search(vp):
-            staging = re.search(r"\bStaging:.*", vp, re.S)
-            ch["video_prompt_original"] = vp
-            ch["video_prompt"] = visual + (" " + staging.group(0) if staging else "")
+        _set(ch, visual, bool((out or {}).get("crowd")) or bool(extras_named(visual, cast_names)))
         changed.append(i)
     return changed
+
+
+def _set(ch: dict, visual: str, crowd: bool):
+    ch["image_prompt"] = visual
+    ch["crowd"] = crowd
+    ch["frame_text"] = VERSION
+    # the clip prompt follows the picture when it only told what to convey ("Show Yayati's acceptance…")
+    vp = str(ch.get("video_prompt") or "")
+    if ABSTRACT.search(vp):
+        staging = re.search(r"\bStaging:.*", vp, re.S)
+        ch["video_prompt_original"] = vp
+        ch["video_prompt"] = visual + (" " + staging.group(0) if staging else "")

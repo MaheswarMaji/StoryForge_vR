@@ -165,6 +165,10 @@ def test_failed_still_text_is_rewritten_by_the_larger_model(monkeypatch):
         seen.append(model)
         return {"visual": "Arjuna and Babruvahana face each other.", "crowd": False}
     monkeypatch.setattr(llm, "ask_json", fake)
+
+    async def no_batch(*a, **k):  # this test is about the local writer's model choice, not the Gemini batch
+        return {}
+    monkeypatch.setattr(frame_text, "_gemini_batch", no_batch)
     story = {"characters": [{"id": "a", "name": "Arjuna"}, {"id": "b", "name": "Babruvahana"}]}
     ch = {"cast": ["a", "b"], "visual": "Arjuna embraces Babruvahana", "shot": "medium"}
     asyncio.run(frame_text.apply(story, [dict(ch)], only={0}))

@@ -43,7 +43,11 @@ CLOUD_SESSIONS = {"script", "rewrite", "plan-cast", "native-script", "script-out
 # … and for the script checks too (owner 2026-11-07: "use gemini call for checks too to reduce local processing time":
 # the local fact check took 1-2 h and one storyline confirmation 45 min on the shared CPU), but only while the day's
 # budget is below CHECK_SHARE, so writing always keeps the rest; past it the checks run locally as before
-CHECK_SESSIONS = {"editor", "story-flow", "virality-critic"}
+CHECK_SESSIONS = {"editor", "story-flow", "virality-critic",
+                  # the rest of the text planning too (owner 2026-11-07: everything textual from Gemini): the storyboard
+                  # ("director" — the only image-free call left on that session), the still-moment text for all scenes
+                  # in one call (frame_text), the publishing metadata
+                  "director", "frame-text", "meta"}
 CHECK_SHARE = float(os.environ.get("GEMINI_CHECK_SHARE", "0.7"))
 
 
@@ -168,7 +172,7 @@ async def _paced_gemini(system: str, prompt: str, images: list = None, temperatu
 
 
 async def ask(prompt: str, images: list = None, schema: dict = None, system: str = None, local_session: str = "director",
-              require_cloud: bool = False, local: bool = True, reasoning: bool = False) -> dict:
+              require_cloud: bool = False, local: bool = True, reasoning: bool = False, fast: bool = False) -> dict:
     """Director call: Gemini (paced, patient back-off) when enabled and under the daily cap; else the local models —
     unless require_cloud, for creative work where a local fallback produced unusable output (2026-10-22: 9-scene
     Hinglish scripts for 7-minute targets, look-alike casts): then CloudUnavailable, and the caller defers."""
@@ -194,7 +198,7 @@ async def ask(prompt: str, images: list = None, schema: dict = None, system: str
         from services import vision_qc
         return await vision_qc._ask(images, SYSTEM, prompt, schema or {"type": "object"}, max_tokens=500)
     from services.llm import ask_json
-    return await ask_json(system or SYSTEM, prompt, session=local_session, reasoning=reasoning)
+    return await ask_json(system or SYSTEM, prompt, session=local_session, reasoning=reasoning, fast=fast)
 
 
 def _local_creative_ok(images) -> bool:

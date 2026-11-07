@@ -1,7 +1,7 @@
 import json
 import os
 
-from services.llm import (ask_json, ask_json_fast, ask_json_reasoning,
+from services.llm import (ask_json, ask_json_reasoning,
                           estimate_llm_cost, pick_creative_model)
 from services import render_opts, sfx, shots
 from services.pipeline_guard import (normalize_metadata, normalize_qa,
@@ -645,7 +645,8 @@ Script hook: {story.get('script', {}).get('chunks', [{}])[0].get('voiceover', ''
 Channel: {channel.get('name')}
 
 Return JSON: {{"title": str (<=95 chars, curiosity gap, Hinglish welcome), "description": str (2-3 lines + moral + call to action), "hashtags": [str] (12-18 relevant, mix broad + niche, no # symbol), "thumbnail_text": str (<=5 punchy words for the thumbnail, matching narration language or English)}}"""
-    data = await ask_json_fast(METADATA_SYSTEM, prompt, session="meta")
+    from services import director  # Gemini while the day's budget allows (CHECK_SESSIONS), else the local fast model
+    data = await director.ask(prompt, system=METADATA_SYSTEM, local_session="meta", fast=True)
     data = normalize_metadata(data, story, channel)
     cost = estimate_llm_cost(prompt, json.dumps(data))
     return data, cost
