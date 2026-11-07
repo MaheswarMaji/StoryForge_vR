@@ -71,9 +71,19 @@ def main():
             lent.append(g)
     cores = sorted(set(BASE) | {c for g in lent for c in GROUPS[g][1]})
     main = _main_pid("ollama.service")
-    if main and cores != st.get("cores"):
+    # compare with the processes' ACTUAL affinity, not the last saved state (2026-11-07): after a manual taskset the
+    # model runner sat on 30 cores while this file still said 38 → StoryForge ran 32 threads on 30 cores, llama.cpp's
+    # threads spin-waited for each other and a call took 70 min at 0.1 tok/s with every render — and the GPU — waiting
+    tree = _tree(main) if main else []
+
+    def _actual(p):
+        try:
+            return sorted(os.sched_getaffinity(p))
+        except OSError:
+            return cores
+    if tree and (cores != st.get("cores") or any(_actual(p) != cores for p in tree)):
         spec = ",".join(map(str, cores))
-        for p in _tree(main):
+        for p in tree:
             subprocess.run(["taskset", "-a", "-cp", spec, str(p)], capture_output=True)
         print(f"{time.strftime('%F %T')} main Ollama cores -> {len(cores)} (lent: {lent or 'none'}); RLKB use {use}", flush=True)
     STATE.write_text(json.dumps({"cores": cores, "lent": lent, "idle_runs": runs, "use": use, "at": time.strftime("%F %T"),
