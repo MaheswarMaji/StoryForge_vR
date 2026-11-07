@@ -99,10 +99,41 @@ VIRALITY_RUBRIC = """HOW THIS SCRIPT IS SCORED (aim for 85+/100):
 - Titles: curious, with the famous name, under 70 characters."""
 
 SCRIPT_SYSTEM = (
-    "You are a viral video scriptwriter for Indian mythology and folk story channels. You master the retention "
-    "structure Hook > Story > Twist > Climax > Action > Lesson, and write gripping, emotional, visually vivid "
-    "scripts. You always respond with valid JSON only."
+    "You are a master kathavachak and screenwriter for Indian mythology and folk-story videos: you know the Puranas, "
+    "the epics and regional folk traditions in depth and tell them faithfully, with their lesser-known details. You write "
+    "spoken Hindi that sounds wonderful read aloud — simple, warm and vivid, like a great storyteller holding a village "
+    "audience — and you structure every episode for retention: Hook > Story > Twist > Climax > Action > Lesson. Your "
+    "characters speak in their own voices, every scene is a concrete moment that a painter could draw, and nothing is "
+    "ever repeated or padded. You always respond with valid JSON only."
 )
+
+# How a script is WRITTEN (owner 2026-11-07: "write the prompt with best efforts so that it produces best quality videos"
+# — Satrujit's local script read flat: sentences split across scenes, no dialogue, events listed with "and then").
+# Every rule here is also what the gates check later (fragments, sermon padding, retold sections, narrator talk), so a
+# script written to it passes them the first time instead of costing rewrites.
+CRAFT_GUIDE = """HOW TO WRITE IT (craft — the quality of the video depends on this):
+1. STORY FIRST. Tell ONE episode of the tradition faithfully: its real characters, places and turns. Do not invent major
+   events; where versions differ, follow the best-known one. Add the vivid, lesser-known details the source preserves.
+2. ACTS. About 20% of the scenes: the world, the hero and what they want, the danger. About 55%: rising conflict — 2-3
+   turns where things get harder or change direction ("लेकिन…", "तभी…"). About 15%: the climax, told moment by moment.
+   About 10%: the aftermath and 1-2 lesson scenes at the very end. Scene 1 is the hook: a striking question or the most
+   dramatic moment, then the story starts from its beginning.
+3. CAUSE AND EFFECT. Every scene follows from the one before ("इसलिए", "पर", "तभी") — never a list of events joined by
+   "और फिर". The story never steps back: no scene retells or summarises something already told.
+4. SPOKEN HINDI. Write for the ear: short sentences of 8-18 words, everyday words with a little classical colour (no
+   heavy Sanskritised prose, no English words), strong verbs, concrete images (the trembling lamp, the dust of hooves,
+   the cold river), a rhythm that breathes. Each scene is 1-2 COMPLETE sentences, 15-28 words: the sentence never
+   continues into the next scene (each scene is voiced separately), and no scene starts mid-sentence.
+5. DIALOGUE. In at least a third of the scenes a character speaks a direct line in quotes — short, in their own voice
+   (a king commands, a sage is calm and deep, a demon mocks, a child is simple). Dialogue SHOWS feeling; never write
+   "वह दुखी था" when a line or a gesture can show it.
+6. NO NARRATOR TALK, NO SERMONS. Never mention the narrator, the video, the screen or "this story" before the lesson
+   scenes. No moralising in the middle; the meaning lives in what the characters do. The lesson scenes (1-2, at the end)
+   state one or two clear lessons that touch the viewer's own life, then the closing question and the sign-off.
+7. VISUAL SCENES. Every scene is ONE drawable moment with at most 3-4 named characters in frame; each character appears
+   once in a picture (no twins); a character's age and look stay the same unless the story itself changes them.
+8. BEFORE ANSWERING, CHECK: the scene count; every voiceover a complete sentence; no repeated or summarising scene;
+   dialogue in a third of the scenes; lessons only at the end; every cast id in the roster."""
 
 QA_SYSTEM = (
     "You are a meticulous quality-control analyst for short-form video content. You evaluate scripts against "
@@ -392,6 +423,8 @@ STORY JSON:
 {roster_block}{reject_block}{nudge_block}
 
 {VIRALITY_RUBRIC}
+
+{CRAFT_GUIDE}
 
 REQUIREMENTS:
 - EXACTLY {n_chunks} chunks of ~10 seconds each (total ≈ {target_seconds}s; may run ±15%).
