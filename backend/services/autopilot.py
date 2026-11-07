@@ -237,9 +237,15 @@ async def tick() -> dict:
             _tg(f"🔁 Autopilot: “{s.get('title_english') or s['_id']}” failed on a GPU/studio error ({err.strip()[:100]}). "
                 "Cleared the GPU and retrying the render once; finished work is reused.")
             break
+    # a BACKGROUND series (owner 2026-11-07: "Kapila … if nothing else is at the queue of the GPU, let that get produced
+    # in background") renders only while no other story is waiting; its parts keep their order (render_priority)
+    foreground = await db.stories.count_documents({"autopilot": True, "status": "script_ready", "hold": {"$ne": True},
+                                                   "background_series": {"$ne": True}})
     # owner series first (render_priority, e.g. the Kapila parts in order), then oldest first
     async for s in db.stories.find({"autopilot": True, "status": "script_ready", "hold": {"$ne": True}}).sort(
             [("render_priority", -1), ("created_at", 1)]):
+        if s.get("background_series") and foreground:
+            continue
         if (s.get("target_seconds") or 0) < cfg["length_seconds"] - 30 and not s.get("autopilot_rescripted"):
             # written for an older, shorter length setting (owner 2026-10-21: 3-4 min) — rewrite once before rendering
             await db.stories.update_one({"_id": s["_id"]}, {"$set": {"target_seconds": cfg["length_seconds"], "status": "draft",

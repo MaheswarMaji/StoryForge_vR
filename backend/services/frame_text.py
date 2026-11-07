@@ -149,7 +149,7 @@ SCENES:
 Return JSON only: {{"scenes": [{{"index": <scene index>, "visual": "...", "crowd": false}}, ...one per scene]}}"""
 
 
-async def _gemini_batch(story: dict, chunks: list, todo: list, names: dict) -> dict:
+async def _gemini_batch(story: dict, chunks: list, todo: list, names: dict, feedback: str = "") -> dict:
     """{scene index: (visual, crowd)} from ONE Gemini call for all pending scenes (owner 2026-11-07: everything textual
     from Gemini). Unavailable / quota spent → {} and the local per-scene writer does it as before."""
     from services import director
@@ -158,8 +158,12 @@ async def _gemini_batch(story: dict, chunks: list, todo: list, names: dict) -> d
         ch = chunks[i]
         rows.append(f'- index {i}: framing "{framing(ch)}"; cast: '
                     f'{", ".join(names.get(x) or x for x in ch.get("cast") or []) or "(none)"}; shot: {_source(ch)}')
+    prompt = BATCH_PROMPT.format(scenes="\n".join(rows))
+    if feedback:
+        prompt += (f"\n\nThe last picture drawn from this shot failed review: {feedback}. Write the moment so it cannot "
+                   "happen again.")
     try:
-        out = await director.ask(BATCH_PROMPT.format(scenes="\n".join(rows)),
+        out = await director.ask(prompt,
                                  system="You write precise still-image descriptions. JSON only.",
                                  local_session="frame-text", require_cloud=True, local=False)
     except Exception as e:
@@ -185,7 +189,10 @@ async def apply(story: dict, chunks: list, only=None, feedback: str = "", model:
     changed = []
     todo = [i for i, ch in enumerate(chunks or []) if isinstance(ch, dict) and _source(ch)
             and not ((only is None and ch.get("frame_text") == VERSION) or (only is not None and i not in only))]
-    batch = await _gemini_batch(story, chunks, todo, names) if todo and not feedback and not model else {}
+    # a review-driven rewrite (the frame_gate ladder) also goes to Gemini first, with the review's findings: on the
+    # shared CPU the larger local writer waited over an hour for its slot while the render — and the GPU — stood still
+    # (Manivati scene 31, 2026-11-07); the same code checks decide, the local writer stays the fallback
+    batch = await _gemini_batch(story, chunks, todo, names, feedback) if todo and not model else {}
     for i, ch in enumerate(chunks or []):
         if not isinstance(ch, dict) or (only is None and ch.get("frame_text") == VERSION) or \
                 (only is not None and i not in only):
