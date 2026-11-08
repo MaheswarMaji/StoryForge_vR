@@ -245,6 +245,10 @@ Rules:
 - ONE ENTRY PER INDIVIDUAL — never a group: "a Brahmin family" becomes the Brahmin, his wife, his son and his
   daughter-in-law, each with an own id; "the Pandavas" become five entries; a crowd is not a character.
 - Each "id" is a short lowercase identifier (letters, digits, underscores) unique within the list.
+- ONE PERSON = ONE ENTRY with ONE unique name: a hero seen as a warrior and later as a king, or at another age, is a
+  single entry (the studio draws other ages itself) — never two entries both named "Hemu". No two entries share a name.
+- A god in disguise gets his own entry named by the disguise ("Hunter (Indra in disguise)"), and two disguised beings
+  must look as different from each other as any two characters — never the same plain hunter or Brahmin twice.
 - Each "description" makes the character VISUALLY UNMISTAKABLE from every other character in this list: gender and age
   in years, skin tone, face (beard / moustache / clean-shaven, eyes, distinguishing marks), hair (colour, length,
   style), build, and a costume COLOUR PALETTE that no other character shares, plus one signature accessory. Two
@@ -401,6 +405,21 @@ async def write_script(story: dict, channel: dict, target_seconds: int = 90,
             )
         nudge_block = "\n".join(lines)
 
+    # the storyline check's own key-event list (source_events): the writer tells every one, in order, instead of learning
+    # after the script that it skipped one (2026-11-08)
+    events_block = ""
+    if source:
+        try:
+            events = await source_events(story)
+        except Exception as e:
+            events = []
+            print(f"[script] key events unavailable ({str(e)[:100]}) — writing without the list", flush=True)
+        if len(events) >= 3:
+            events_block = ("\n\nKEY EVENTS OF THIS STORY (from the source, in order). The script MUST tell EVERY one of "
+                            "them — each clearly in at least one scene of its own, in this order, none skipped, merged into "
+                            "a passing mention or told twice; the storyline check verifies exactly this list:\n"
+                            + "\n".join(f"{n + 1}. {e}" for n, e in enumerate(events)))
+
     reject_block = ""
     if reject_ids:
         reject_block = (
@@ -420,7 +439,7 @@ CHANNEL DIRECTION:
 {source_block}
 STORY JSON:
 {json.dumps(story_view, ensure_ascii=False, default=str)}
-{roster_block}{reject_block}{nudge_block}
+{events_block}{roster_block}{reject_block}{nudge_block}
 
 {VIRALITY_RUBRIC}
 
@@ -857,16 +876,14 @@ FLOW_SCHEMA = {"type": "object", "required": ["ok", "problems"], "properties": {
         "type": {"type": "string"}, "scenes": {"type": "array", "items": {"type": "integer"}}, "detail": {"type": "string"}}}}}}
 
 
-async def story_flow_check(story: dict) -> dict:
-    """Does the narration tell the source story once, in order? (owner 2026-10-23: Muchukunda told its ending twice and
-    every per-scene check passed.) The LLM only EXTRACTS — the source's key events in order, then the key event each scene
-    narrates — and code judges: event numbers must move forward (back = out_of_order; an event returning after others =
-    repeated; an event no scene tells = missing). Asked to judge directly, the local model called the broken Muchukunda
-    script fine. {"ok", "problems": [{type, scenes (1-based), detail}], "events", "tags"}."""
+async def source_events(story: dict) -> list:
+    """The source's key events in order (8-16 short phrases), extracted once per source and cached on the story.
+    The storyline check judges a script against them, and the script writer is given the SAME list (2026-11-08:
+    Gemini scripts compressed or skipped episodes the writer never knew were required — Agastya, Prahlad, Indra were
+    rejected for "missing" events)."""
     import hashlib
     from services import director
     from db import db
-    chunks = (story.get("script") or {}).get("chunks") or []
     # stability (2026-10-24): three runs on the same unchanged script gave ok / 1 problem / 3 problems — mostly because
     # the source's event list came out differently each time. The events are extracted once per source and cached;
     # the scene labelling runs twice and only problems found in BOTH runs count.
@@ -890,6 +907,18 @@ Return ONLY JSON: {{"events": ["...", "..."]}}""", system="You extract story str
         events = [str(e).strip() for e in ev.get("events") or [] if str(e).strip()][:16]
         if len(events) >= 3 and story.get("_id"):
             await db.stories.update_one({"_id": story["_id"]}, {"$set": {"flow_events": {"key": key, "events": events}}})
+    return events
+
+
+async def story_flow_check(story: dict) -> dict:
+    """Does the narration tell the source story once, in order? (owner 2026-10-23: Muchukunda told its ending twice and
+    every per-scene check passed.) The LLM only EXTRACTS — the source's key events in order, then the key event each scene
+    narrates — and code judges: event numbers must move forward (back = out_of_order; an event returning after others =
+    repeated; an event no scene tells = missing). Asked to judge directly, the local model called the broken Muchukunda
+    script fine. {"ok", "problems": [{type, scenes (1-based), detail}], "events", "tags"}."""
+    from services import director
+    chunks = (story.get("script") or {}).get("chunks") or []
+    events = await source_events(story)
     if len(events) < 3:
         return {"ok": True, "problems": [], "skipped": "could not extract the source's events"}
     # events are LETTERED and the answer is an enum: numbered events beside numbered scenes, the labeller drifted into
