@@ -2101,7 +2101,11 @@ async def auto_repair(story_id: str, setp, repair: dict):
     for k, (i, kind) in enumerate([(i, "visual") for i in visual] + [(i, "voice") for i in voice]):
         await setp(5 + int(85 * k / max(1, n)), f"Auto-repair {k + 1}/{n}: scene {i + 1} ({kind})")
         try:
-            await regenerate_segment(story_id, i, setp, kind=kind, notes="automatic repair after the quality gate", gate=False)
+            # no free-text notes (2026-11-12): any note makes the studio ask its CPU director model (deepseek-r1:32b,
+            # 240 s limit) for an edit plan; under CPU load it timed out on every failing scene of Neelkanth, Upamanyu
+            # and Indra (11-09, 11-11), the FAILED decision stays cached, and no scene was redrawn. Empty notes = the
+            # studio's deterministic fresh composition, which needs no model.
+            await regenerate_segment(story_id, i, setp, kind=kind, notes="", gate=False)
         except Exception as e:
             print(f"[pipeline] auto-repair of scene {i + 1} failed: {str(e)[:200]}", flush=True)
     await quality_gate(story_id, allow_repair=True)   # bounded by AUTO_REPAIR_MAX rounds (media.auto_repairs)

@@ -314,3 +314,13 @@ def test_fact_check_failing_twice_rejects_before_drawing():
         pipeline._fact_gate({}, {"factual_ok": False, "editor_notes": ["wrong king"]})
     pipeline._fact_gate({}, {"factual_ok": True})
     pipeline._fact_gate({}, {"factual_ok": False, "unavailable": True})  # no verdict: never blocks
+
+
+def test_auto_repair_sends_no_free_text_feedback():
+    """2026-11-12: a free-text note made the studio call its CPU director model, which timed out on every failing
+    scene; automatic repairs must use the deterministic fresh composition (empty notes)."""
+    import inspect
+    import pipeline
+    src = inspect.getsource(pipeline.auto_repair)
+    assert 'notes="automatic repair' not in src
+    assert 'notes=""' in src
