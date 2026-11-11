@@ -105,7 +105,8 @@ async def status(days_ago: int = 0) -> dict:
             "target_min": round(cfg["videos_per_day"] * sum(cfg["lengths"]) / len(cfg["lengths"]) / 60, 1),
             "ready_min": round(ready_min, 1),
             "planned_min": round(planned_min, 1), "ready": len(ready), "in_flight": len(inflight), "rework": len(failed),
-            "renders_in_queue": rendering, "topics_queued": await db.autopilot_topics.count_documents({"used": False})}
+            "renders_in_queue": rendering, "topics_queued": await db.autopilot_topics.count_documents({"used": False, "channel_key": {"$ne": MORAL_POOL}}),
+            "moral_pool": await db.stories.count_documents({"moral_pool": True})}
 
 
 VERIFY_PROMPT = """You are a scholar of the Puranas, the Ramayana, the Mahabharata, the Jatakas, the Panchatantra and
@@ -122,6 +123,12 @@ Is this a real, attested story, and is this summary faithful to it? Judge strict
 Return ONLY JSON: {{"verdict": "authentic|corrected|invented", "source": "<book and section, or the folk tradition>",
 "summary": "<the faithful 4-6 sentence summary with the real names and events (for authentic: the summary itself)>",
 "notes": "<what was wrong, if anything>"}}"""
+
+
+# owner 2026-11-11: stories / topics that are not attested scripture are kept (held) as material for a moral-stories
+# channel instead of being discarded; they must be re-framed as fables (no scripture claim) before use there.
+MORAL_POOL = "moral_pool"
+MORAL_POOL_STAGE = "Kept for a moral-stories channel: not an attested scripture story"
 
 
 async def verify_topic(topic: str) -> dict:
@@ -172,7 +179,13 @@ async def _plan_topics(cfg: dict, channel_key: str) -> int:
         except director.CloudUnavailable:
             break  # the rest are verified on a later tick
         if v["verdict"] not in ("authentic", "corrected") or len(v["summary"]) < 30:
-            print(f"[autopilot] topic dropped ({v['verdict']}): {topic[:80]} — {v['notes'][:120]}", flush=True)
+            # owner 2026-11-11: not for this scripture channel, but kept as moral-story material for another channel
+            # (channel_key MORAL_POOL is no channel, so autopilot never picks it up by itself)
+            print(f"[autopilot] topic kept for moral pool ({v['verdict']}): {topic[:80]} — {v['notes'][:120]}", flush=True)
+            await db.autopilot_topics.insert_one({"_id": uuid.uuid4().hex[:16], "channel_key": MORAL_POOL, "topic": topic,
+                                                  "from_channel": channel_key, "verified": v["verdict"],
+                                                  "verify_notes": v["notes"], "hook": str(t.get("hook") or "")[:300],
+                                                  "used": False, "created_at": utcnow()})
             continue
         await db.autopilot_topics.insert_one({"_id": uuid.uuid4().hex[:16], "channel_key": channel_key,
                                               "topic": v["summary"] if v["verdict"] == "corrected" else topic,
@@ -281,9 +294,10 @@ async def tick() -> dict:
                 continue
             if v["verdict"] not in ("authentic", "corrected") or len(v["summary"]) < 30:
                 await db.stories.update_one({"_id": s["_id"]}, {"$set": {
-                    "hold": True, "topic_verified": v["verdict"],
-                    "stage": f"Dropped: not an attested story ({v['verdict']}) — {v['notes'][:200]}"}})
-                _tg(f"🗑 Topic dropped — “{s.get('title_english') or s['_id']}” is not an attested story: {v['notes'][:200]}")
+                    "hold": True, "topic_verified": v["verdict"], "moral_pool": True,
+                    "stage": f"{MORAL_POOL_STAGE} ({v['verdict']}) — {v['notes'][:200]}"}})
+                _tg(f"📚 Kept for a moral-stories channel — “{s.get('title_english') or s['_id']}” is not an attested "
+                    f"scripture story: {v['notes'][:200]}")
                 continue
             upd = {"topic_verified": v["verdict"], "topic_source": v["source"]}
             if v["verdict"] == "corrected":
