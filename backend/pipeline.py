@@ -513,6 +513,8 @@ def clip_plan(story: dict, chunks: list) -> list:
     # short videos: MIX_MAX_CLIPS (4) as before; long ones (3-4 min, ~21 scenes): about a third of the scenes
     share = float(os.environ.get("MIX_CLIP_SHARE", "0.33")) if n <= 24 else float(os.environ.get("MIX_CLIP_SHARE_LONG", "0.25"))
     cap = max(1, int(os.environ.get("MIX_MAX_CLIPS", "4")), round(n * share))  # 4-10 min videos: a quarter animated
+    if n > 24:  # at most 10 clips (owner's choice for the Kapila series): 45-57-scene videos planned 11-14 clips at
+        cap = min(cap, int(os.environ.get("MAX_CLIPS_LONG", "10")))  # ~20 GPU-min each (2026-11-11 throughput)
     beat = lambda i: (chunks[i].get("beat") or "").lower()
     key_beats = sorted((i for i in range(1, n - 1) if beat(i) in CLIP_BEAT_RANK), key=lambda i: (CLIP_BEAT_RANK[beat(i)], i))
     picks = [0] + ([n - 1] if n > 1 else []) + key_beats   # hook and ending always, then climax > twist > action
