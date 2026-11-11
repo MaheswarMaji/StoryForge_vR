@@ -1128,6 +1128,9 @@ async def run_news_job(job, setp):
     from services import news
     from job_queue import enqueue
 
+    if ((await db.settings.find_one({"key": "scheduler"})) or {}).get("news_paused"):
+        await setp(100, "news paused by the owner (settings.scheduler.news_paused)")
+        return
     channel = await db.channels.find_one({"key": "public_interest"})
     if not channel:
         raise RuntimeError("public_interest channel missing")

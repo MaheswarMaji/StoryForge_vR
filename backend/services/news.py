@@ -5,7 +5,6 @@ from urllib.parse import quote
 
 import httpx
 
-from services import gemini
 
 RSS = "https://news.google.com/rss/search?q={q}&hl=en-IN&gl=IN&ceid=IN:en"
 QUERIES = [
@@ -79,4 +78,7 @@ Return JSON: {{"approved": bool, "reason": str (one line, required when rejected
 "summary": str (2-3 factual sentences for the story record, required when approved),
 "story_title": str (a clean neutral title, required when approved),
 "category": str from [Climate, Disaster, Science & Tech, Economy, Health, Environment, Business]}}"""
-    return await gemini.chat_json(POLICY_SYSTEM, prompt, session="news-triage")
+    # local model (2026-11-12): news triage spent the free Gemini keys the mythology scripts need (up to 14 items per run,
+    # several runs a day; no news video was ever published) — the scripts then waited for the next quota day
+    from services.llm import ask_json_fast
+    return await ask_json_fast(POLICY_SYSTEM, prompt, session="news-triage")

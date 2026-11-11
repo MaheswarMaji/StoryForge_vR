@@ -58,7 +58,7 @@ def _quota_day() -> str:
     return (datetime.utcnow() - timedelta(hours=8)).strftime("%Y-%m-%d")
 
 
-async def _count_call(story: bool = True, share: float = 1.0) -> bool:
+async def _count_call(story: bool = True, share: float = 1.0, session: str = "") -> bool:
     day = _quota_day()
     doc = await db.settings.find_one({"key": "director_usage"}) or {}
     if (doc.get("exhausted") or "") == day:
@@ -68,7 +68,8 @@ async def _count_call(story: bool = True, share: float = 1.0) -> bool:
     keys = max(1, len([k for k in gemini.gemini_keys() if gemini._SPENT.get(k) != "forever"]))  # cap is per free key
     if used >= (DAILY_CAP if story else OTHER_CAP) * keys * share:
         return False
-    await db.settings.update_one({"key": "director_usage"}, {"$inc": {f"calls.{day}": 1}}, upsert=True)
+    await db.settings.update_one({"key": "director_usage"}, {"$inc": {f"calls.{day}": 1,
+                                                                     f"sessions.{day}.{session or 'other'}": 1}}, upsert=True)
     return True
 
 
@@ -182,7 +183,7 @@ async def ask(prompt: str, images: list = None, schema: dict = None, system: str
     # script fell back to the local writer (Satrujit's flat dialogue). Judgements run locally, at temperature 0 as before.
     writing, check = local_session in CLOUD_SESSIONS, local_session in CHECK_SESSIONS
     if MODE == "gemini" and (writing or check) and not images \
-            and await _count_call(story=True, share=1.0 if writing else CHECK_SHARE):
+            and await _count_call(story=True, share=1.0 if writing else CHECK_SHARE, session=local_session):
         try:
             return await _paced_gemini(system or SYSTEM, prompt, images,
                                        temperature=0.0 if local_session in JUDGE_SESSIONS else 0.4)

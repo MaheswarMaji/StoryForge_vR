@@ -1,7 +1,7 @@
 """Engagement agent: triages comments on published videos and DRAFTS replies only where
 absolutely necessary (questions, issues, corrections). Nothing is auto-posted — a human
 approves every reply from the dashboard (draft-only publishing)."""
-from services import gemini, social
+from services import social
 
 TRIAGE_SYSTEM = (
     "You are the community-engagement agent for factual myth/story/news Shorts channels. You decide which "
@@ -25,7 +25,9 @@ For EACH comment index, decide:
 - action: one of "reply" | "acknowledge" (like/heart, no reply) | "ignore" (spam/abuse).
 
 Return JSON: {{"decisions": [{{"index": int, "needs_reply": bool, "action": str, "reply": str}}]}}"""
-    return await gemini.chat_json(TRIAGE_SYSTEM, prompt, session="engagement")
+    # local model (2026-11-12): replies are drafts awaiting approval; the free Gemini keys are kept for the scripts
+    from services.llm import ask_json_fast
+    return await ask_json_fast(TRIAGE_SYSTEM, prompt, session="engagement")
 
 
 async def sync_once(channel_name: str = "StoryForge") -> dict:

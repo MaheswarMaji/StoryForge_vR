@@ -217,7 +217,7 @@ async def _delayed_workers():
     log.info("job queue workers started")
     # engagement defaults to every 6 hours — adjustable live in Settings (db.settings.scheduler)
     asyncio.create_task(_periodic("engagement", 6.0, _engagement_ready))
-    asyncio.create_task(_periodic("news", 6 * 3600 / 3600, lambda: True))
+    asyncio.create_task(_periodic("news", 6 * 3600 / 3600, _news_ready))
 
 
 async def _scheduler_interval(job_type: str, default: float) -> float:
@@ -230,6 +230,12 @@ async def _scheduler_interval(job_type: str, default: float) -> float:
             hours = default
         return max(0.25, min(72.0, hours)) * 3600
     return default * 3600
+
+
+async def _news_ready():
+    # owner 2026-11-12: "news segment we may pause until resume again" — settings.scheduler.news_paused
+    doc = await db.settings.find_one({"key": "scheduler"}) or {}
+    return not doc.get("news_paused")
 
 
 async def _engagement_ready():

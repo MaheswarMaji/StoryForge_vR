@@ -341,3 +341,19 @@ def test_rescript_replans_the_cast():
     src = inspect.getsource(autopilot)
     i = src.index('"autopilot_rescripts": done + 1')
     assert '"characters": []' in src[i:i + 300] and '"library_refs"' in src[i:i + 400]
+
+
+def test_news_and_comment_triage_do_not_spend_gemini():
+    """2026-11-12: the free Gemini keys are for the scripts; news/comment triage runs on the local model."""
+    import inspect
+    from services import engagement, news
+    assert "gemini.chat_json" not in inspect.getsource(news.triage_item)
+    assert "gemini.chat_json" not in inspect.getsource(engagement.triage_comments)
+
+
+def test_news_pause_switch():
+    import inspect
+    import server
+    import tasks
+    assert "_news_ready" in inspect.getsource(server._delayed_workers)
+    assert "news_paused" in inspect.getsource(tasks.run_news_job)
