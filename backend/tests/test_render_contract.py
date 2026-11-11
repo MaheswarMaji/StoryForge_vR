@@ -304,3 +304,13 @@ def test_stopped_launch_never_starts_and_story_leftovers_are_stopped(monkeypatch
         return la
     la = asyncio.run(scenario())
     assert la.cancelled and not started
+
+
+def test_fact_check_failing_twice_rejects_before_drawing():
+    """Neelkanth/Adhika rendered ~11 h and were blocked at the final gate for facts flagged before drawing."""
+    import pipeline
+    import pytest
+    with pytest.raises(pipeline.StoryRejected):
+        pipeline._fact_gate({}, {"factual_ok": False, "editor_notes": ["wrong king"]})
+    pipeline._fact_gate({}, {"factual_ok": True})
+    pipeline._fact_gate({}, {"factual_ok": False, "unavailable": True})  # no verdict: never blocks

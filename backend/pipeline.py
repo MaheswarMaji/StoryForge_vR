@@ -1603,6 +1603,7 @@ async def produce_video(story_id: str, setp, job_id=""):
             chunks, editor = await _editor_pass(story_id, story, channel, set_story)
             story["script"].setdefault("editor", {})["second_pass"] = True
             print(f"[pipeline] fact-check second pass for {story_id}: factual_ok={editor.get('factual_ok')}", flush=True)
+            _fact_gate(story, editor)
         await _story_gate(story_id, story, set_story, setp)
         await _viral_tune(story_id, story, channel, set_story, setp)
         chunks = story["script"]["chunks"]
@@ -2313,6 +2314,15 @@ def _prepared(story) -> bool:
         and ed.get("factual_ok") is not False and not ed.get("unavailable")
 
 
+def _fact_gate(story: dict, editor: dict):
+    """The fact check still fails after its second correction pass → the script is rejected BEFORE anything is drawn
+    (2026-11-11: Neelkanth and Adhika rendered ~11 h each and were blocked at the final gate for exactly this). The
+    autopilot then writes one fresh script; a second failure drops the topic (Telegram). No owner action needed."""
+    if editor.get("factual_ok") is False and not editor.get("unavailable"):
+        notes = "; ".join(str(n) for n in (editor.get("editor_notes") or [])[:3]) or "the editor still flags facts"
+        raise StoryRejected(f"fact check failed after two correction passes: {notes}"[:300])
+
+
 async def prepare_script(story_id: str, setp) -> bool:
     """The CPU part of a render, run AHEAD of it while another video uses the GPU (owner 2026-11-07: "ensure the GPU
     never remains idle … parallely keep stories ready"): fact check + editor, storyline gate, viral tune — 2-3 h on the
@@ -2332,6 +2342,7 @@ async def prepare_script(story_id: str, setp) -> bool:
         await setp(30, "Fact check found errors — second correction pass")
         chunks, editor = await _editor_pass(story_id, story, channel, set_story)
         story["script"].setdefault("editor", {})["second_pass"] = True
+        _fact_gate(story, editor)
     await setp(55, "Storyline check")
     await _story_gate(story_id, story, set_story, setp)
     await setp(75, "Virality tuning")

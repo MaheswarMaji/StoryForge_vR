@@ -987,14 +987,17 @@ async def _story_held(job, e, setp):
 
 
 async def _story_rejected(job, e):
-    """Broken storyline even after a targeted fix: nothing is rendered; the autopilot writes ONE fresh script."""
+    """Broken storyline (or facts, 2026-11-11) even after a targeted fix: nothing is rendered; the autopilot writes ONE
+    fresh script. The message names the actual check (the reason starts with "storyline:" / "fact check …")."""
     await db.stories.update_one({"_id": job["ref_id"]}, {"$set": {"status": "script_failed",
-                                                                  "stage": f"Storyline rejected before rendering: {str(e)[:200]}"}})
+                                                                  "stage": f"Rejected before rendering: {str(e)[:200]}"}})
     try:
         import health
-        s = await db.stories.find_one({"_id": job["ref_id"]}, {"title_english": 1})
-        health.telegram(f"🚫 Storyline check rejected “{(s or {}).get('title_english') or job['ref_id']}” before rendering "
-                        f"({str(e)[:200]}). The autopilot writes a fresh script once.")
+        s = await db.stories.find_one({"_id": job["ref_id"]}, {"title_english": 1, "autopilot_rescripted": 1})
+        nxt = ("This was already its fresh script, so the topic is dropped." if (s or {}).get("autopilot_rescripted")
+               else "The autopilot writes a fresh script once.")
+        health.telegram(f"🚫 Script rejected before rendering — “{(s or {}).get('title_english') or job['ref_id']}”: "
+                        f"{str(e)[:200]}. {nxt}")
     except Exception:
         pass
 
