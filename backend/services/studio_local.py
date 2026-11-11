@@ -525,11 +525,15 @@ class Launch:
         self.finished_at = 0.0
         self.started     = asyncio.Event()
         self.done        = asyncio.Event()
+        self.cancelled   = False
         self.task        = asyncio.create_task(self._run())
 
     async def _run(self):
         try:
             async with gpu():
+                if self.cancelled:  # given up while it waited for the GPU: never start a worker nobody waits for
+                    self.error = "cancelled before start"
+                    return
                 await _wait_gpu_clear()
                 self.log_path.parent.mkdir(parents=True, exist_ok=True)
                 with open(self.log_path, "ab") as log:
@@ -551,11 +555,21 @@ class Launch:
             self.done.set()
 
     def stop(self):
+        """Stop this launch for good (2026-11-11). Queued: it never starts. Running: the whole process group — the
+        supervisor AND its worker/ComfyUI (start_new_session) — not only the supervisor: an abandoned single-scene
+        redraw kept drawing for hours after its render ended and held the stills lock (Indra → Pramati failed twice)."""
+        self.cancelled = True
         if self.proc and self.proc.returncode is None:
+            import signal
             try:
-                self.proc.terminate()
-            except ProcessLookupError:
-                pass
+                os.killpg(self.proc.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                try:
+                    self.proc.terminate()
+                except ProcessLookupError:
+                    pass
+        elif not self.done.is_set():
+            self.task.cancel()
 
     def log_tail(self, lines: int = 12) -> str:
         try:
@@ -579,6 +593,20 @@ async def _wait_gpu_clear(limit_s: int = 1800) -> None:
             said = True
         await asyncio.sleep(10)
     print("[studio_local] GPU wait limit reached; launching stills anyway", flush=True)
+
+
+def stop_story_launches(story_id: str) -> int:
+    """Stop this story's single-scene redraws still queued or running — called when its render/repair job ends, so no
+    picture is drawn for a render that is over (2026-11-11). Whole batches are left alone (a retry reuses them)."""
+    n = 0
+    for key, launch in list(_LAUNCHES.items()):
+        if len(key) == 4 and key[0] == story_id and not launch.done.is_set():
+            launch.stop()
+            _LAUNCHES.pop(key, None)
+            n += 1
+    if n:
+        print(f"[studio_local] {story_id}: stopped {n} single-scene redraw(s) left after its job ended", flush=True)
+    return n
 
 
 def _launch(key, argv, cwd, log_path) -> Launch:
@@ -980,6 +1008,13 @@ async def generate_image(prompt, out_path, config, segment=None):
             try:
                 output = await _wait_for(launch, response_path, scene_id, config, ctx)
             except ProviderFailure as error:
+                if len(launch_key) == 4:
+                    # a single-scene redraw the caller gives up on is stopped, not left running: its picture would be
+                    # drawn after its render had moved on and nobody would use it (the "left running" reattach is for
+                    # whole batches, whose stills a retry reuses)
+                    launch.stop()
+                    _LAUNCHES.pop(launch_key, None)
+                    raise
                 # self-heal once per run: a scene lost to a GPU/Comfy error (out of memory, a crashed ComfyUI) is kept
                 # by the worker as "retained, not retried" and failed the whole render (2026-10-23, S001 "VRAM grow
                 # failed"). Let the batch end, reset the failed attempts and draw them again; finished stills are kept.
@@ -997,6 +1032,11 @@ async def generate_image(prompt, out_path, config, segment=None):
                 _LAUNCHES.pop(launch_key, None)
                 launch = _launch(launch_key, argv, root, run_dir / "storyforge_worker.log")
                 output = await _wait_for(launch, response_path, scene_id, config, ctx)
+            except BaseException:  # the job was cancelled / anything else: a single-scene redraw stops with it
+                if len(launch_key) == 4:
+                    launch.stop()
+                    _LAUNCHES.pop(launch_key, None)
+                raise
         if auxiliary == "character_sheet" and request["characters"]:
             output = _character_sheet_artifact(run_dir, request)
         await _deliver(output, out_path)

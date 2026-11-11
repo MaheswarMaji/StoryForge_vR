@@ -277,3 +277,30 @@ def test_multishot_never_cuts_mid_sentence_and_rejoins_old_cuts():
     assert multishot.rejoin_fragments(chunks) == 1
     assert [c["voiceover"] for c in chunks][1] == "उसने तलवार उठाई, और शत्रु की ओर दौड़ पड़ा।"
     assert "group" not in chunks[1]  # a scene left with one shot is an ordinary scene again
+
+
+def test_stopped_launch_never_starts_and_story_leftovers_are_stopped(monkeypatch):
+    """A single-scene redraw given up while queued must never start its worker (2026-11-11 orphans)."""
+    from services import studio_local
+    started = []
+
+    async def fake_exec(*a, **k):
+        started.append(a)
+        raise AssertionError("must not start")
+
+    async def scenario():
+        monkeypatch.setattr(studio_local.asyncio, "create_subprocess_exec", fake_exec)
+        await studio_local._GLOBAL.acquire()  # the GPU is busy: the launch waits
+        try:
+            from pathlib import Path
+            la = studio_local._launch(("story1", "sig", "S006", "r002"), ["py", "/x/batch.py"], Path("/tmp"), Path("/tmp/l.log"))
+            assert studio_local.stop_story_launches("story1") == 1
+        finally:
+            studio_local._GLOBAL.release()
+        try:
+            await asyncio.wait_for(la.task, 2)
+        except (asyncio.CancelledError, Exception):
+            pass
+        return la
+    la = asyncio.run(scenario())
+    assert la.cancelled and not started

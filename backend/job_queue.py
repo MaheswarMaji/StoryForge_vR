@@ -214,6 +214,12 @@ async def _execute_job(job, idx):
                 {"_id": job["ref_id"], "status": "rendering"},
                 {"$set": {"status": "failed", "stage": f"{job['type']} failed: {message[:160]}", "error": message}})
     finally:
+        if job["type"] in RENDER_JOBS + ["segment_fix", "restage"] and job.get("ref_id"):
+            try:  # no picture is drawn for a render that is over (2026-11-11: Indra's leftovers blocked Pramati)
+                from services import studio_local
+                studio_local.stop_story_launches(job["ref_id"])
+            except Exception as e:
+                log.warning(f"stopping leftover redraws failed: {e}")
         generation_context.reset(context_token)
         _keys.reset(keys_token)
         _social.unbind(social_token)
