@@ -72,6 +72,9 @@ def _unknown_names(story: dict, chunks: list) -> dict:
             for w in re.split(r"[^A-Za-z]+", str(n or "")):
                 if len(w) > 2:
                     known.add(character_library.canon(w))
+                    # "Bana" and "Banasura" are one asura (Usha 2026-11-12: the script's Banasura was "not a character")
+                    stem = w[:-5] if w.lower().endswith("asura") and len(w) > 7 else w
+                    known.update({character_library.canon(stem), character_library.canon(stem + "asura")})
     seen = {}
     for i, ch in enumerate(chunks or []):
         text = f"{ch.get('visual') or ''} {ch.get('video_prompt') or ''}" if isinstance(ch, dict) else ""

@@ -304,9 +304,14 @@ async def tick() -> dict:
                 from services import templates
                 upd["source_text"] = templates.fill(cfg["template"], f"{v['summary']} Hook: {topic.get('hook', '')}")
             await db.stories.update_one({"_id": s["_id"]}, {"$set": upd})
+        # the cast is planned afresh too (2026-11-12): the old roster was pinned as "already established" and kept
+        # the rejected topic's people — Usha & Aniruddha was re-written from the corrected source with Arjuna still
+        # cast, Balarama / Pradyumna / Shiva missing and "Bana" while the script said "Banasura". Nothing was drawn yet.
         await db.stories.update_one({"_id": s["_id"]}, {"$set": {"status": "draft", "autopilot_rescripted": True,
-                                                                 "autopilot_rescripts": done + 1, "script": {}},
-                                                        "$unset": {"flow_events": ""}})
+                                                                 "autopilot_rescripts": done + 1, "script": {},
+                                                                 "characters": []},
+                                                        "$unset": {"flow_events": "", "library_refs": "",
+                                                                   "character_sheet": ""}})
         await enqueue("script", s["_id"], f"Autopilot re-script {done + 1}/{max_rescripts} after rejection")
     rendering = await db.jobs.count_documents({"type": {"$in": ["produce", "auto_repair", "restage"]}, "status": {"$in": ["queued", "running"]}})
     # a render that failed on a GPU / studio error gets ONE automatic retry after the GPU is cleared (2026-10-23: a CUDA

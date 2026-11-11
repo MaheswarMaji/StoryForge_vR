@@ -324,3 +324,20 @@ def test_auto_repair_sends_no_free_text_feedback():
     src = inspect.getsource(pipeline.auto_repair)
     assert 'notes="automatic repair' not in src
     assert 'notes=""' in src
+
+
+def test_asura_suffix_is_the_same_character():
+    from services import script_consistency
+    story = {"characters": [{"id": "bana", "name": "Bana", "description": "x"}]}
+    chunks = [{"visual": "Banasura stands on the rampart"}] * 3
+    assert "Banasura" not in script_consistency._unknown_names(story, chunks)
+    story2 = {"characters": [{"id": "b", "name": "Banasura", "description": "x"}]}
+    assert "Bana" not in script_consistency._unknown_names(story2, [{"visual": "Bana stands tall"}] * 3)
+
+
+def test_rescript_replans_the_cast():
+    import inspect
+    from services import autopilot
+    src = inspect.getsource(autopilot)
+    i = src.index('"autopilot_rescripts": done + 1')
+    assert '"characters": []' in src[i:i + 300] and '"library_refs"' in src[i:i + 400]
