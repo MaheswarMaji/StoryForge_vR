@@ -993,9 +993,12 @@ async def _story_rejected(job, e):
                                                                   "stage": f"Rejected before rendering: {str(e)[:200]}"}})
     try:
         import health
-        s = await db.stories.find_one({"_id": job["ref_id"]}, {"title_english": 1, "autopilot_rescripted": 1})
-        nxt = ("This was already its fresh script, so the topic is dropped." if (s or {}).get("autopilot_rescripted")
-               else "The autopilot writes a fresh script once.")
+        s = await db.stories.find_one({"_id": job["ref_id"]}, {"title_english": 1, "autopilot_rescripted": 1,
+                                                                "autopilot_rescripts": 1})
+        done = int((s or {}).get("autopilot_rescripts") or (1 if (s or {}).get("autopilot_rescripted") else 0))
+        mx = int(os.environ.get("MAX_RESCRIPTS", "2"))
+        nxt = ("Its fresh scripts are used up, so the topic is dropped." if done >= mx
+               else f"The autopilot checks the topic and writes fresh script {done + 1}/{mx}.")
         health.telegram(f"🚫 Script rejected before rendering — “{(s or {}).get('title_english') or job['ref_id']}”: "
                         f"{str(e)[:200]}. {nxt}")
     except Exception:

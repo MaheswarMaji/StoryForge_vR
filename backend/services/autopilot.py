@@ -108,8 +108,38 @@ async def status(days_ago: int = 0) -> dict:
             "renders_in_queue": rendering, "topics_queued": await db.autopilot_topics.count_documents({"used": False})}
 
 
+VERIFY_PROMPT = """You are a scholar of the Puranas, the Ramayana, the Mahabharata, the Jatakas, the Panchatantra and
+Indian regional folk traditions. A video channel wants to tell this story as an AUTHENTIC traditional episode:
+
+{topic}
+
+Is this a real, attested story, and is this summary faithful to it? Judge strictly:
+- "authentic": the episode is told in a named source (book / parva / canto, or a named regional folk tradition) and
+  every name, relationship, event and outcome in the summary matches it.
+- "corrected": the episode is real, but the summary has wrong or invented details (a wrong relationship, an invented
+  character, son or curse, a mixed-up episode). Give the faithful version.
+- "invented": no such episode exists in any tradition you know, or it is a modern invention dressed up as tradition.
+Return ONLY JSON: {{"verdict": "authentic|corrected|invented", "source": "<book and section, or the folk tradition>",
+"summary": "<the faithful 4-6 sentence summary with the real names and events (for authentic: the summary itself)>",
+"notes": "<what was wrong, if anything>"}}"""
+
+
+async def verify_topic(topic: str) -> dict:
+    """Owner 2026-11-11 (root cause A): autopilot topics carried invented mythology (Madhavi made Yayati's wife; a son
+    'Dhaumya' for Sukanya; Varaha in Muchukunda's story; a 'talking jackfruit tree'), so the fact check failed and the
+    storyline check demanded invented events. One Gemini judgement per topic; never the local model (it invented them)."""
+    from services import director
+    r = await director.ask(VERIFY_PROMPT.format(topic=str(topic)[:3000]), system="You verify Indian traditional stories "
+                           "precisely. JSON only.", local_session="verify-topic", require_cloud=True, local=False)
+    verdict = str((r or {}).get("verdict") or "").strip().lower()
+    return {"verdict": verdict if verdict in ("authentic", "corrected", "invented") else "unknown",
+            "source": str((r or {}).get("source") or "")[:200], "summary": str((r or {}).get("summary") or "").strip(),
+            "notes": str((r or {}).get("notes") or "")[:400]}
+
+
 async def _plan_topics(cfg: dict, channel_key: str) -> int:
-    """Director model proposes topics with a viral angle, avoiding recent titles."""
+    """Director model proposes topics with a viral angle, avoiding recent titles — Gemini only, each with its named source,
+    and each verified (verify_topic) before it is queued (2026-11-11)."""
     from services import director
     recent = [s.get("title_english") or s.get("title_hindi") async for s in
               db.stories.find({}, {"title_english": 1, "title_hindi": 1}).sort("created_at", -1).limit(80)]
@@ -119,19 +149,35 @@ async def _plan_topics(cfg: dict, channel_key: str) -> int:
               f"Already made or planned (never repeat these stories): {json.dumps((recent + used)[:150], ensure_ascii=False)}\n\n"
               "Propose 8 NEW story topics for 4-10 minute vertical videos that can go viral: a lesser-known but authentic, "
               "eventful episode from the Puranas, Ramayana, Mahabharata or Indian folk tradition — rich enough for several "
-              "twists, a strong conflict, a visual climax and one or two clear lessons. For each: \"topic\" (the episode, "
-              "the main characters by name and the key events in 4-6 sentences, faithful to the source) and \"hook\" (the "
-              "opening question or shock line). "
+              "twists, a strong conflict, a visual climax and one or two clear lessons. ONLY episodes that are really told "
+              "in a source you can name — never invent or blend stories, characters, relationships, curses or offspring. "
+              "For each: \"source\" (book and section, e.g. \"Mahabharata, Vana Parva — the Sukanya episode\", or the named "
+              "regional folk tradition), \"topic\" (the episode, the main characters by name and the key events in 4-6 "
+              "sentences, faithful to that source) and \"hook\" (the opening question or shock line). "
               "Respectful to every community: never use caste names as insults, slurs or derogatory words for any group, "
               "and avoid topics that demean a caste, religion or community. "
-              "Return ONLY JSON: {\"topics\": [{\"topic\": \"\", \"hook\": \"\"}]}")
-    data = await director.ask(prompt)
+              "Return ONLY JSON: {\"topics\": [{\"source\": \"\", \"topic\": \"\", \"hook\": \"\"}]}")
+    try:  # Gemini only: the local model invented 'rare' stories that the checks then rejected
+        data = await director.ask(prompt, local_session="plan-topics", require_cloud=True, local=False)
+    except director.CloudUnavailable:
+        print("[autopilot] topic planning waits for Gemini (no local topics)", flush=True)
+        return 0
     n = 0
     for t in (data.get("topics") or [])[:8]:
         topic = str(t.get("topic") or "").strip()
         if len(topic) < 30 or SLURS.search(f"{topic} {t.get('hook', '')}"):
             continue  # too thin, or contains a slur — never planned
-        await db.autopilot_topics.insert_one({"_id": uuid.uuid4().hex[:16], "channel_key": channel_key, "topic": topic,
+        try:
+            v = await verify_topic(f"Source given: {t.get('source', '')}\n{topic}")
+        except director.CloudUnavailable:
+            break  # the rest are verified on a later tick
+        if v["verdict"] not in ("authentic", "corrected") or len(v["summary"]) < 30:
+            print(f"[autopilot] topic dropped ({v['verdict']}): {topic[:80]} — {v['notes'][:120]}", flush=True)
+            continue
+        await db.autopilot_topics.insert_one({"_id": uuid.uuid4().hex[:16], "channel_key": channel_key,
+                                              "topic": v["summary"] if v["verdict"] == "corrected" else topic,
+                                              "source": v["source"] or str(t.get("source") or "")[:200],
+                                              "verified": v["verdict"], "verify_notes": v["notes"],
                                               "hook": str(t.get("hook") or "")[:300], "used": False, "created_at": utcnow()})
         n += 1
     return n
@@ -158,7 +204,9 @@ async def _create_story(cfg: dict, topic: dict, length: int = 0) -> str:
             sid = r.json()["story_id"]
     finally:
         await db.user_sessions.delete_many({"session_token": token})
-    await db.stories.update_one({"_id": sid}, {"$set": {"autopilot": True, "autopilot_topic": topic["_id"]}})
+    await db.stories.update_one({"_id": sid}, {"$set": {"autopilot": True, "autopilot_topic": topic["_id"],
+                                                        **({"topic_verified": topic["verified"], "topic_source": topic.get("source", "")}
+                                                           if topic.get("verified") else {})}})
     await db.autopilot_topics.update_one({"_id": topic["_id"]}, {"$set": {"used": True, "story_id": sid, "used_at": utcnow()}})
     return sid
 
@@ -216,9 +264,36 @@ async def tick() -> dict:
             continue
         if (utcnow().replace(tzinfo=None) - s["script_deferred_at"].replace(tzinfo=None)).total_seconds() > 1100:
             await enqueue("script", s["_id"], f"Autopilot script retry #{int(s.get('script_deferrals') or 0) + 1}")
-    async for s in db.stories.find({"autopilot": True, "status": "script_failed", "autopilot_rescripted": {"$ne": True}, "hold": {"$ne": True}}):
-        await db.stories.update_one({"_id": s["_id"]}, {"$set": {"status": "draft", "autopilot_rescripted": True, "script": {}}})
-        await enqueue("script", s["_id"], "Autopilot re-script after rejection")
+    # a rejected script gets up to MAX_RESCRIPTS fresh scripts (was 1: a re-script used early — Golden Fish was written before
+    # the key-events fix and its topic was then dropped, 2026-11-11). Its topic is verified first: an invented story is
+    # dropped instead of re-written (root cause A), a corrected one is re-written from the faithful summary.
+    max_rescripts = int(os.environ.get("MAX_RESCRIPTS", "2"))
+    async for s in db.stories.find({"autopilot": True, "status": "script_failed", "hold": {"$ne": True}}):
+        done = int(s.get("autopilot_rescripts") or (1 if s.get("autopilot_rescripted") else 0))
+        if done >= max_rescripts:
+            continue
+        if not s.get("topic_verified"):
+            topic = await db.autopilot_topics.find_one({"_id": s.get("autopilot_topic")}) or {}
+            try:
+                v = await verify_topic(topic.get("topic") or s.get("source_text") or "")
+            except Exception as e:  # Gemini unavailable: decide on a later tick
+                print(f"[autopilot] topic check of {s['_id']} waits ({str(e)[:80]})", flush=True)
+                continue
+            if v["verdict"] not in ("authentic", "corrected") or len(v["summary"]) < 30:
+                await db.stories.update_one({"_id": s["_id"]}, {"$set": {
+                    "hold": True, "topic_verified": v["verdict"],
+                    "stage": f"Dropped: not an attested story ({v['verdict']}) — {v['notes'][:200]}"}})
+                _tg(f"🗑 Topic dropped — “{s.get('title_english') or s['_id']}” is not an attested story: {v['notes'][:200]}")
+                continue
+            upd = {"topic_verified": v["verdict"], "topic_source": v["source"]}
+            if v["verdict"] == "corrected":
+                from services import templates
+                upd["source_text"] = templates.fill(cfg["template"], f"{v['summary']} Hook: {topic.get('hook', '')}")
+            await db.stories.update_one({"_id": s["_id"]}, {"$set": upd})
+        await db.stories.update_one({"_id": s["_id"]}, {"$set": {"status": "draft", "autopilot_rescripted": True,
+                                                                 "autopilot_rescripts": done + 1, "script": {}},
+                                                        "$unset": {"flow_events": ""}})
+        await enqueue("script", s["_id"], f"Autopilot re-script {done + 1}/{max_rescripts} after rejection")
     rendering = await db.jobs.count_documents({"type": {"$in": ["produce", "auto_repair", "restage"]}, "status": {"$in": ["queued", "running"]}})
     # a render that failed on a GPU / studio error gets ONE automatic retry after the GPU is cleared (2026-10-23: a CUDA
     # error in the stills batch left Garuda failed and nothing retried it)

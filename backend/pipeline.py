@@ -2493,13 +2493,23 @@ async def _story_gate(story_id, story, set_story, setp, fix: bool = True):
         # sections, missing events and two or more repeats still block.
         flow = {**flow, "ok": True, "notes": list(flow.get("notes") or []) + [{**flow["problems"][0], "minor": True}],
                 "problems": []}
+    if not flow["ok"] and len(flow["problems"]) == 1 and flow["problems"][0]["type"] == "missing":
+        # one missing MINOR event is a review note too (2026-11-11: Prahlad was rejected for one episode of five
+        # attempts on his life); a missing climax/ending (the last three events) or two missing events still block
+        events = list(flow.get("events") or [])
+        gone = str(flow["problems"][0].get("detail") or "").replace("never tells ", "").strip().strip("'\"")
+        if events and gone and gone not in events[-3:]:
+            flow = {**flow, "ok": True, "notes": list(flow.get("notes") or []) + [{**flow["problems"][0], "minor": True}],
+                    "problems": []}
     story["script"]["flow"] = {**flow, "version": agents.FLOW_EVENTS_VERSION}
     v = await virality.score(story, flow)
     story["script"]["viral_score"] = v
     await set_story(script=story["script"])
     print(f"[pipeline] story gate {story_id}: flow ok={flow['ok']} virality={v['total']} {v['components']} caps={v['caps']}", flush=True)
     if fix and not flow["ok"]:
-        raise StoryRejected("storyline: " + "; ".join(f"{p.get('type')} {p.get('scenes')}" for p in flow["problems"])[:300])
+        # name the event for "missing" (it has no scenes: the message read "missing []")
+        raise StoryRejected("storyline: " + "; ".join(
+            f"{p.get('type')} {p.get('scenes') or p.get('detail', '')}" for p in flow["problems"])[:300])
 
 
 # ================= virality tune (before any rendering) =================
