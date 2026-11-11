@@ -263,3 +263,17 @@ def test_extra_closing_lessons_are_trimmed_logic():
     les = [i for i, c in enumerate(sc) if c["beat"] == "lesson"]
     trimmed = {"chunks": sc[:les[0]] + sc[-2:]}
     assert "too_many_lessons" not in tasks._script_quality_issues(trimmed, 300)
+
+
+def test_multishot_never_cuts_mid_sentence_and_rejoins_old_cuts():
+    """Clause cuts were voiced as broken sentences and blocked videos at the final gate (2026-11-11)."""
+    from services import multishot
+    one_sentence = 'राजा ने कहा, "मैं जाऊँगा, चाहे कुछ भी हो", और वह चल पड़ा क्योंकि उसका संकल्प अटल था।'
+    assert multishot.split_voiceover(one_sentence, 2) == [one_sentence]
+    chunks = [{"voiceover": "पहला दृश्य पूरा वाक्य है।"},
+              {"voiceover": "उसने तलवार उठाई,", "group": 1, "shot_index": 0, "shots_in_group": 2},
+              {"voiceover": "और शत्रु की ओर दौड़ पड़ा।", "group": 1, "shot_index": 1, "shots_in_group": 2},
+              {"voiceover": "अंत में सब शांत हो गया।"}]
+    assert multishot.rejoin_fragments(chunks) == 1
+    assert [c["voiceover"] for c in chunks][1] == "उसने तलवार उठाई, और शत्रु की ओर दौड़ पड़ा।"
+    assert "group" not in chunks[1]  # a scene left with one shot is an ordinary scene again

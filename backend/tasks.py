@@ -490,6 +490,7 @@ def _apply_multishot(story: dict, script: dict, characters: list):
     if mode == "off" or not script.get("chunks"):
         return
     new, mapping = multishot.expand(script["chunks"], characters, mode)
+    multishot.rejoin_fragments(new)  # belt and braces: no shot may end mid-sentence
     if len(new) > MAX_SCENES:  # never drop narration to fit
         print(f"[script] multi-shot skipped: {len(new)} shots exceed 24", flush=True)
     elif len(new) != len(script["chunks"]):

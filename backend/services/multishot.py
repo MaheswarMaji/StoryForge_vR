@@ -19,16 +19,70 @@ MIN_SHOT_WORDS = 5     # ~2 s of narration; a shorter shot reads as a glitch, no
 
 
 def split_voiceover(text: str, parts: int) -> list:
-    """Split narration into `parts` contiguous pieces on sentence (else clause) boundaries, balanced by words; [text]
-    when no split leaves every piece at least MIN_SHOT_WORDS long."""
+    """Split narration into `parts` contiguous pieces on SENTENCE boundaries only, balanced by words; [text] when no
+    split leaves every piece at least MIN_SHOT_WORDS long. Never at a comma/clause (2026-11-11): each shot is voiced
+    separately, so a clause cut was heard as a broken sentence, and the final gate then blocked the video for
+    "unfinished sentences" after ~11 h of rendering (Chand Sadagar, Indra, Adhika; 21 of 31 ready scripts affected)."""
     text = " ".join(str(text or "").split())
-    for pattern in (r"(?<=[.!?।॥])\s+", r"(?<=[.!?।॥,;:—–])\s+"):
-        units = [u for u in re.split(pattern, text) if u]
-        if len(units) >= parts:
-            out = _group(units, parts)
-            if len(out) == parts and min(len(o.split()) for o in out) >= MIN_SHOT_WORDS:
-                return out
+    units = [u for u in re.split(r"(?<=[.!?।॥])\s+", text) if u]
+    if len(units) >= parts:
+        out = _group(units, parts)
+        if len(out) == parts and min(len(o.split()) for o in out) >= MIN_SHOT_WORDS:
+            return out
     return [text]
+
+
+CLAUSE_END = ",;:—–-"
+
+
+def rejoin_fragments(chunks: list) -> int:
+    """Merge a shot whose narration stops mid-sentence back into the next shot of the SAME scene (group), in place.
+    Self-healing for scripts split before split_voiceover became sentence-only. The merged shot keeps the first shot's
+    picture and framing. Returns the number of merges."""
+    import difflib
+    merged = 0
+    i = 0
+    while i < len(chunks) - 1:
+        a, b = chunks[i], chunks[i + 1]
+        va = str((a or {}).get("voiceover") or "").strip()
+        vb = str((b or {}).get("voiceover") or "").strip() if isinstance(b, dict) else ""
+        if isinstance(a, dict) and isinstance(b, dict) and va and va[-1] in CLAUSE_END:
+            same_scene = a.get("group") is not None and a.get("group") == b.get("group")
+            # the writer itself sometimes carries a sentence into the next scene (Agastya 47→48): join those too while
+            # the result stays one speakable scene and the next scene is not the closing lesson
+            next_scene = (len(f"{va} {vb}".split()) <= 50 and (b.get("beat") or "").lower() != "lesson")
+            if same_scene or next_scene:
+                a["voiceover"] = f"{va} {vb}".strip()
+                del chunks[i + 1]
+                merged += 1
+                continue  # the merged shot may still end mid-sentence: look at it again
+        i += 1
+    # a line narrated twice (the writer's near-repeat, exposed by a join) is dropped — the same rule as the script
+    # gate's duplicate check (tasks._script_quality_issues: >0.8 similar to ANY earlier line), so a repaired script
+    # can never fail it
+    seen, i = [], 0
+    while i < len(chunks):
+        ch = chunks[i]
+        key = " ".join(str((ch or {}).get("voiceover") or "").split()).lower() if isinstance(ch, dict) else ""
+        if key and any(k == key or difflib.SequenceMatcher(None, k, key).ratio() > 0.8 for k in seen):
+            del chunks[i]
+            merged += 1
+            continue
+        if key:
+            seen.append(key)
+        i += 1
+    groups = {}
+    for ch in chunks:
+        if isinstance(ch, dict) and ch.get("group") is not None:
+            groups.setdefault(ch["group"], []).append(ch)
+    for shots in groups.values():  # renumber; a scene left with one shot is an ordinary scene again
+        for n, ch in enumerate(shots):
+            if len(shots) == 1:
+                for k in ("group", "shot_index", "shots_in_group"):
+                    ch.pop(k, None)
+            else:
+                ch["shot_index"], ch["shots_in_group"] = n, len(shots)
+    return merged
 
 
 def _group(units: list, parts: int) -> list:

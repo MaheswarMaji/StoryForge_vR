@@ -1615,6 +1615,15 @@ async def produce_video(story_id: str, setp, job_id=""):
     # cast must match what each shot's text shows, before any still is drawn (covers scripts written earlier); a
     # render that already has stills keeps the casts they were drawn and checked against
     has_stills = any((MEDIA_ROOT / "frames" / story_id).glob("[0-9][0-9].png"))
+    if not has_stills:
+        # a shot cut mid-sentence by the old multi-shot splitter is joined back before anything is drawn or voiced:
+        # the final gate blocked such videos for "unfinished sentences" after the whole render (2026-11-11)
+        from services import multishot
+        n = multishot.rejoin_fragments(story["script"]["chunks"])
+        if n:
+            chunks = story["script"]["chunks"][:MAX_SCENES]
+            await set_story(script=story["script"])
+            print(f"[pipeline] {story_id}: {n} mid-sentence shot cut(s) joined back before drawing", flush=True)
     fixed = [] if has_stills else scene_direction.reconcile_cast(story, chunks)
     if fixed:
         print(f"[pipeline] cast reconciled with the shot text for {story_id}: shots {fixed}", flush=True)
