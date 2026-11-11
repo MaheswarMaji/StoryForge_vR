@@ -1222,7 +1222,25 @@ async def run_character_portrait_job(job, setp):
     await db.characters.update_one({"_id": cid}, {"$set": {"portrait_status": "rendering"}})
     try:
         await setp(10, "Rendering the reference portrait on the studio GPU")
-        await character_library.generate_portrait(cid, payload.get("style", ""), int(payload.get("seed") or 0), note=note)
+        style_key = str(payload.get("style_key") or "")
+        if style_key:  # the per-art-style portrait the stills use (2026-11-11: gods redrawn without their mounts)
+            from services import render_opts
+            style = render_opts.ART_STYLES.get(style_key) or style_key
+        else:
+            style = payload.get("style", "")
+        path = await character_library.generate_portrait(cid, style, int(payload.get("seed") or 0), note=note)
+        if style_key and path:
+            import shutil
+            from services import assets
+            c = await db.characters.find_one({"_id": cid})
+            dest = character_library._dir(c["owner_id"]) / f"{cid}_{style_key}.png"
+            if dest.exists():
+                shutil.copyfile(dest, dest.with_name(f"{dest.stem}.before_{utcnow():%Y%m%d%H%M}.png"))  # keep the old one
+            shutil.copyfile(path, dest)
+            cut = dest.with_name(f"{dest.stem}_cut.png")
+            res = await asyncio.to_thread(assets._cutout, dest, cut)
+            await db.characters.update_one({"_id": cid}, {"$set": {
+                f"portraits.{style_key}": str(dest), **({f"cutouts.{style_key}": str(cut)} if res.get("ok") else {})}})
         await setp(100, "Portrait ready")
     except Exception as e:
         await db.characters.update_one({"_id": cid}, {"$set": {"portrait_status": "failed", "portrait_error": str(e)[:300]}})

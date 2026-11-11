@@ -19,8 +19,7 @@ STANDARD = [
      "skin, golden crown, yellow dhoti, exactly four arms: upper right hand holds an axe, upper left hand a noose (pasha), "
      "lower right hand raised palm-out in blessing, lower left hand a bowl of modak sweets; a small grey mouse at his feet"),
     ("kartikeya", "Kartikeya", ["Murugan", "Skanda", "Subramanya", "Kumara"], "deity",
-     "Kartikeya: human face, youthful warrior god, golden skin, golden crown, red dhoti, holding a vel spear, riding or "
-     "standing beside a peacock"),
+     "Kartikeya: human face, youthful warrior god, golden skin, golden crown, red dhoti, holding a vel spear"),
     ("vishnu", "Vishnu", ["Narayana", "Hari", "Narayan"], "deity",
      "Vishnu: human face, blue skin, tall golden crown, yellow silk dhoti, exactly four arms: upper right hand a spinning "
      "discus (Sudarshana chakra), upper left hand a white conch, lower right hand a golden mace, lower left hand a pink "
@@ -34,11 +33,11 @@ STANDARD = [
      "a wooden ladle, lower left hand a water pot; seated on a lotus"),
     ("saraswati", "Saraswati", ["Sarasvati", "Sharada", "Vani"], "deity",
      "Saraswati: human face, fair skin, white silk sari, pearl jewellery, exactly four arms: lower two hands play a veena, "
-     "upper right hand prayer beads, upper left hand a palm-leaf book; a white swan beside her"),
+     "upper right hand prayer beads, upper left hand a palm-leaf book"),
     ("durga", "Durga", ["Durga Maa", "Ambe", "Bhavani"], "deity",
      "Durga: human face, golden skin, fierce calm eyes, red sari, golden crown, exactly ten arms fanned out holding (right "
      "side, top to bottom) a discus, a sword, a trident, an arrow, a lotus and (left side) a conch, a bow, a shield, a mace, "
-     "one hand in blessing; riding a lion"),
+     "one hand in blessing; standing"),
     ("kali", "Kali", ["Mahakali", "Kalika"], "deity",
      "Kali: human face, dark blue-black skin, wild black hair, red tongue out, three eyes, garland of skulls, skirt of "
      "arms, exactly four arms: upper left hand a curved sword, lower left hand a severed demon head, upper right hand "
@@ -64,7 +63,7 @@ STANDARD = [
      "Radha: human face, fair skin, pink and gold lehenga, flower jewellery, long black hair, holding a lotus"),
     ("indra", "Indra", ["Devendra", "Shakra", "Devraj"], "deity",
      "Indra: human face, fair golden skin, tall jewelled crown, royal blue and gold robes, holding the thunderbolt "
-     "(vajra), white elephant Airavata nearby"),
+     "(vajra)"),
     ("narada", "Narada", ["Narad Muni", "Devarshi Narada"], "epic",
      "Narada: human face, sage with a white beard and top-knot, saffron robes, playing a veena (string instrument), "
      "chanting 'Narayana'"),
