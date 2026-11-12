@@ -55,9 +55,17 @@ def cast_chars(story: dict, chunk: dict) -> list:
     return [by[i] for i in (chunk.get("cast") or []) if i in by]
 
 
+CLOSE_UP = re.compile(r"\b(extreme )?close[- ]?up\b", re.I)
+
+
 def allows_extras(chunk: dict, story: dict = None) -> bool:
-    """Background figures are legitimate: a public setting, a crowd in the text, or a group character in the cast."""
-    if chunk.get("crowd") or EXTRAS.search(f"{chunk.get('visual', '')} {chunk.get('video_prompt', '')}"):
+    """Background figures are legitimate: a public setting, a crowd in the text, or a group character in the cast —
+    but a setting word does not open a CLOSE-UP to bystanders (2026-11-12: "Close-up of Sage Dadhichi … illusions of
+    a grand palace" let 'palace' allow extras, the model drew a crowd and the check counted Dadhichi 7 times)."""
+    if chunk.get("crowd"):
+        return True
+    close = CLOSE_UP.search(str(chunk.get("image_prompt") or chunk.get("visual") or ""))
+    if not close and EXTRAS.search(f"{chunk.get('visual', '')} {chunk.get('video_prompt', '')}"):
         return True
     return bool(story) and any(is_group(c) for c in cast_chars(story, chunk))
 

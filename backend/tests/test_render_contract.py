@@ -631,3 +631,11 @@ def test_descriptions_are_cut_at_a_clause_not_mid_word():
     out = pipeline._clause_cut(v, 150)
     assert len(out) <= 150 and v.startswith(out) and not out.endswith((",", " ")) and out.split()[-1] in v.split(", ")[-3] + " conch mace discus dhoti"
     assert pipeline._clause_cut("short text", 150) == "short text"
+
+
+def test_close_up_does_not_invite_bystanders():
+    from services import scene_direction as sd
+    assert not sd.allows_extras({"image_prompt": "Close-up of Sage Dadhichi's face, illusions of a grand palace",
+                                 "visual": "the palace of illusions"})
+    assert sd.allows_extras({"image_prompt": "Wide shot of the palace hall", "visual": "the palace hall"})
+    assert sd.allows_extras({"image_prompt": "Close-up of the king", "crowd": True})
