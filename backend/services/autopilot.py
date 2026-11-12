@@ -316,20 +316,31 @@ async def tick() -> dict:
     rendering = await db.jobs.count_documents({"type": {"$in": ["produce", "auto_repair", "restage"]}, "status": {"$in": ["queued", "running"]}})
     # a render that failed on a GPU / studio error gets ONE automatic retry after the GPU is cleared (2026-10-23: a CUDA
     # error in the stills batch left Garuda failed and nothing retried it)
-    async for s in db.stories.find({"autopilot": True, "status": "failed", "render_retried": {"$ne": True}, "hold": {"$ne": True}}):
+    # up to MAX_RENDER_RETRIES (2026-11-12, was 1): Pramati's one retry hit the since-fixed stills-queue timeout and it
+    # stayed failed at 14/37; Vishala (46/50) failed on a stalled voice engine, which was not retried at all. A retry
+    # waits 30 min after the failure and reuses every finished scene.
+    max_retries = int(os.environ.get("MAX_RENDER_RETRIES", "3"))
+    async for s in db.stories.find({"autopilot": True, "status": "failed", "hold": {"$ne": True}}):
+        done = int(s.get("render_retries") or (1 if s.get("render_retried") else 0))
+        if done >= max_retries:
+            continue
+        age = (utcnow().replace(tzinfo=None) - (s.get("updated_at") or utcnow()).replace(tzinfo=None)).total_seconds()
         err = f"{s.get('error') or ''} {s.get('stage') or ''}"
-        if any(k in err for k in ("STUDIO_FAILED", "CUDA", "out of memory", "Comfy", "studio", "ProviderFailure", "POLL_TIMEOUT")) \
+        if any(k in err for k in ("STUDIO_FAILED", "CUDA", "out of memory", "Comfy", "studio", "ProviderFailure", "POLL_TIMEOUT",
+                                  "Voice generation failed", "kokoro", "stalled")) and age > 1800 \
                 and not await db.jobs.count_documents({"type": "produce", "status": {"$in": ["queued", "running"]}}):
             from services import studio_local
             if studio_local.stills_alive(s["_id"]):
                 continue  # its stills batch is still drawing the other scenes — retry once it has ended
             await _free_gpu()
             cleared = _clear_failed_stills(s["_id"])
-            await db.stories.update_one({"_id": s["_id"]}, {"$set": {"render_retried": True, "status": "rendering",
-                                                                     "stage": "Automatic retry after a GPU/studio error", "error": ""}})
-            await enqueue("produce", s["_id"], f"Autopilot retry: {s.get('title_english') or s['_id']}")
-            _tg(f"🔁 Autopilot: “{s.get('title_english') or s['_id']}” failed on a GPU/studio error ({err.strip()[:100]}). "
-                "Cleared the GPU and retrying the render once; finished work is reused.")
+            await db.stories.update_one({"_id": s["_id"]}, {"$set": {"render_retried": True, "render_retries": done + 1,
+                                                                     "status": "rendering", "error": "",
+                                                                     "stage": f"Automatic retry {done + 1}/{max_retries} after a "
+                                                                              "GPU/studio/voice error"}})
+            await enqueue("produce", s["_id"], f"Autopilot retry {done + 1}/{max_retries}: {s.get('title_english') or s['_id']}")
+            _tg(f"🔁 Autopilot: “{s.get('title_english') or s['_id']}” failed ({err.strip()[:100]}). Cleared the GPU and "
+                f"retrying the render ({done + 1}/{max_retries}); finished scenes are reused.")
             break
     # a BACKGROUND series (owner 2026-11-07: "Kapila … if nothing else is at the queue of the GPU, let that get produced
     # in background") renders only while no other story is waiting; its parts keep their order (render_priority)

@@ -483,3 +483,11 @@ def test_stray_end_comma_is_corrected_without_revoicing(monkeypatch):
     assert asyncio.run(pipeline._complete_fragments("s", [0, 1])) == []   # nothing needs new audio
     assert story["script"]["chunks"][0]["voiceover"].endswith("थीं।")
     assert story["script"]["chunks"][1]["voiceover"].endswith(",")       # a "जब …," clause is not closed by a full stop
+
+
+def test_failed_renders_get_spaced_retries():
+    import inspect
+    from services import autopilot
+    src = inspect.getsource(autopilot)
+    assert 'MAX_RENDER_RETRIES' in src and '"render_retries": done + 1' in src and "age > 1800" in src
+    assert '"Voice generation failed"' in src
