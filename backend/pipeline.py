@@ -2335,13 +2335,15 @@ async def prepare_script(story_id: str, setp) -> bool:
     CPU that used to run inside the render, one render at a time, with the GPU idle. The render then starts drawing at
     once (produce_video skips a _prepared script). Same steps and outcomes as in produce_video; StoryRejected propagates."""
     story = await _load_story(story_id)
-    if (story.get("script") or {}).get("imported_verbatim") or _editor_approved(story) or _prepared(story) \
-            or _script_voiced(story) or not ((story.get("script") or {}).get("chunks")):
+    if not ((story.get("script") or {}).get("chunks")):
         return False
-    channel = await _load_channel(story)
 
     async def set_story(**kw):
         await set_story_async(story_id, **kw)
+    if (story.get("script") or {}).get("imported_verbatim") or _editor_approved(story) or _prepared(story) \
+            or _script_voiced(story):
+        return await _prepare_frames(story_id, story, set_story, setp)  # the still texts may still be missing
+    channel = await _load_channel(story)
     await setp(5, "Preparing the script ahead of its render: fact check & editor pass")
     chunks, editor = await _editor_pass(story_id, story, channel, set_story)
     if editor.get("factual_ok") is False:
@@ -2358,7 +2360,45 @@ async def prepare_script(story_id: str, setp) -> bool:
         ed["approved_hash"] = ed["prepared_hash"] = _script_hash(story)
     await set_story(script=story["script"])
     print(f"[pipeline] script prepared ahead of render for {story_id}: factual_ok={ed.get('factual_ok')}", flush=True)
+    await _prepare_frames(story_id, story, set_story, setp)
     return _prepared(story)
+
+
+def frames_pending(story) -> bool:
+    """Scenes still without their still-image text (frame_text) and nothing drawn yet."""
+    from services import frame_text
+    if os.environ.get("FRAME_TEXT", "1") != "1" or any((MEDIA_ROOT / "frames" / story["_id"]).glob("[0-9][0-9].png")):
+        return False
+    return any(isinstance(ch, dict) and frame_text._source(ch) and ch.get("frame_text") != frame_text.VERSION
+               for ch in ((story.get("script") or {}).get("chunks") or [])[:MAX_SCENES])
+
+
+async def _prepare_frames(story_id, story, set_story, setp) -> bool:
+    """The still-image text of every scene (frame_text) AHEAD of the render (owner 2026-11-12: "keep gpu busy"): without
+    Gemini the local writer takes an hour or more for a long video, and inside the render it held the render slot while
+    the GPU stood idle (Virasena 11-12; the Neelkanth repair waited behind it). Same steps, same order as produce_video
+    (sentence re-join, cast reconcile, frame text), which then finds them done. Re-join and reconcile only move text
+    and casts mechanically, so a fact-checked script keeps its approval (its hashes follow)."""
+    if not frames_pending(story):
+        return False
+    from services import frame_text, multishot
+    all_chunks = story["script"]["chunks"]
+    ed = story["script"].setdefault("editor", {})
+    before = _script_hash(story)
+    n = multishot.rejoin_fragments(all_chunks)
+    fixed = scene_direction.reconcile_cast(story, story["script"]["chunks"][:MAX_SCENES])
+    if n or fixed:
+        after = _script_hash(story)
+        for k in ("approved_hash", "prepared_hash"):
+            if ed.get(k) == before:
+                ed[k] = after
+    chunks = story["script"]["chunks"][:MAX_SCENES]
+    await setp(85, "Writing one still-image moment per scene, ahead of the render")
+    done = await frame_text.apply(story, chunks)
+    await set_story(script=story["script"])
+    print(f"[pipeline] still texts prepared ahead of render for {story_id}: {len(done)} scene(s), "
+          f"{n} re-join(s), cast reconciled in {len(fixed)}", flush=True)
+    return True
 
 
 def _script_voiced(story) -> bool:

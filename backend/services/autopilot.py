@@ -362,11 +362,12 @@ async def tick() -> dict:
     # the CPU part of the next render (fact check, storyline, virality: 2-3 h) runs NOW, beside the current render, so the
     # next render starts drawing at once (owner 2026-11-07: "GPU never idle … parallely keep stories ready"); one at a time
     if not await db.jobs.count_documents({"type": "prepare", "status": {"$in": ["queued", "running"]}}):
-        from pipeline import _editor_approved, _prepared
+        from pipeline import _editor_approved, _prepared, frames_pending
         async for s in db.stories.find({"autopilot": True, "status": "script_ready", "hold": {"$ne": True}}).sort(
                 [("render_priority", -1), ("created_at", 1)]):
-            if _prepared(s) or _editor_approved(s) or (s.get("script") or {}).get("imported_verbatim") \
-                    or (s.get("target_seconds") or 0) < cfg["length_seconds"] - 30:
+            # the still texts are prepared ahead too (2026-11-12), also for a script whose fact check is already done
+            if (_prepared(s) or _editor_approved(s) or (s.get("script") or {}).get("imported_verbatim")
+                    or (s.get("target_seconds") or 0) < cfg["length_seconds"] - 30) and not frames_pending(s):
                 continue
             if await enqueue("prepare", s["_id"], f"Prepare ahead: {s.get('title_english') or s['_id']}"):
                 break

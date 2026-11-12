@@ -357,3 +357,39 @@ def test_news_pause_switch():
     import tasks
     assert "_news_ready" in inspect.getsource(server._delayed_workers)
     assert "news_paused" in inspect.getsource(tasks.run_news_job)
+
+
+def test_still_texts_prepared_ahead_keep_the_approval(monkeypatch, tmp_path):
+    """2026-11-12: frame_text runs in prepare (beside another render), and a prepared script stays prepared."""
+    import asyncio
+    import pipeline
+    from services import frame_text
+
+    monkeypatch.setattr(pipeline, "MEDIA_ROOT", tmp_path)
+    chunks = [{"voiceover": "Arjuna lifts the bow.", "visual": "Arjuna lifts the bow", "cast": ["arjuna"]},
+              {"voiceover": "Krishna smiles.", "visual": "Krishna smiles at him", "cast": ["krishna"]}]
+    story = {"_id": "t1", "characters": [{"id": "arjuna", "name": "Arjuna"}, {"id": "krishna", "name": "Krishna"}],
+             "script": {"chunks": chunks, "editor": {"factual_ok": True}}}
+    h = pipeline._script_hash(story)
+    story["script"]["editor"].update(approved_hash=h, prepared_hash=h)
+    assert pipeline._prepared(story) and pipeline.frames_pending(story)
+
+    async def fake_apply(st, chs, **kw):
+        for c in chs:
+            c.update(image_prompt=c["visual"], frame_text=frame_text.VERSION)
+        return list(range(len(chs)))
+    monkeypatch.setattr(frame_text, "apply", fake_apply)
+    saved = {}
+
+    async def set_story(**kw):
+        saved.update(kw)
+
+    async def setp(*a):
+        pass
+    assert asyncio.run(pipeline._prepare_frames("t1", story, set_story, setp)) is True
+    assert pipeline._prepared(story) and not pipeline.frames_pending(story) and saved.get("script")
+    assert asyncio.run(pipeline._prepare_frames("t1", story, set_story, setp)) is False  # nothing left to do
+    (tmp_path / "frames" / "t1").mkdir(parents=True)
+    (tmp_path / "frames" / "t1" / "00.png").write_bytes(b"x")
+    chunks[0]["frame_text"] = "old"
+    assert not pipeline.frames_pending(story)  # once drawing started, the render owns the texts
