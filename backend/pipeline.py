@@ -352,6 +352,26 @@ async def _ai_frame(ctx, i, chunk, frame):
     from services import router
 
     aid = ctx["story_id"]
+    marker = frame.with_suffix(".redraw")
+    if marker.exists():
+        # a scene whose text changed after the video was drawn (improvement round, revert, edit): the studio stills
+        # batch is per 24 scenes and a changed text makes it redraw ALL of them (Vishala 2026-11-13: 24 scenes drawn
+        # for one) — this scene alone, fresh from the cast portraits
+        from services import studio_repair
+        ids = chunk.get("cast") or []
+        cast_chars = [c for c in ctx["story"].get("characters") or [] if c.get("id") in ids]
+        refs = [studio_repair.portrait(aid, c.get("id"), ctx["story"]) for c in cast_chars]
+        if cast_chars and all(refs) and studio_repair.available():
+            try:
+                img = await studio_repair.scene(aid, i, refs, _repair_prompts(ctx, i, chunk, cast_chars),
+                                                seed=int(time.time()) % 90000 + 17 * i)
+                frame.write_bytes(Path(img).read_bytes())
+                marker.unlink(missing_ok=True)
+                await _save_cost(aid, "image", media.IMAGE_PRICE)
+                print(f"[pipeline] scene {i + 1} of {aid}: redrawn alone (text changed), not its studio batch", flush=True)
+                return {"provider": "studio_repair_scene"}
+            except Exception as e:
+                print(f"[pipeline] single-scene redraw of {i + 1} failed, studio batch instead: {str(e)[:160]}", flush=True)
     res = await router.image(
         f"STRICT CONTINUITY LOCK — copy every visible recurring character from the attached reference image and this bible exactly: {ctx['anchor']} "
         f"ART DIRECTION LOCK: {ctx['style']}. "
@@ -2874,6 +2894,9 @@ def _invalidate_for_settings(story_id, story, opts) -> dict:
 
 def _invalidate_caches(story_id, changed):
     for i in changed:  # only edited segments re-render
+        frame = MEDIA_ROOT / "frames" / story_id / f"{i:02d}.png"
+        if frame.exists():  # this scene alone is redrawn (_ai_frame), not its whole 24-scene studio batch
+            frame.with_suffix(".redraw").write_text("text changed")
         for sub, ext in (("audio", "mp3"), ("frames", "png")):
             (MEDIA_ROOT / sub / story_id / f"{i:02d}.{ext}").unlink(missing_ok=True)
         (MEDIA_ROOT / "clips" / story_id / f"{i:02d}.mp4").unlink(missing_ok=True)
@@ -2921,6 +2944,9 @@ async def improve_video(story_id: str, setp, job_id=""):
     accepted = new_score is not None and new_score > base
     if not accepted:
         await set_story_async(story_id, script=prev_script, stage="Reverting — no score gain")
+        # the edited scenes' narration and pictures were made from the REJECTED text: re-made from the restored one
+        # (2026-11-13: Vishala's scene 28 kept its rewritten narration after a revert)
+        _invalidate_caches(story_id, changed)
         await setp(55, "Reverting to previous script")
         await produce_video(story_id, setp, job_id=job_id)
 

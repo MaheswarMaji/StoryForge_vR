@@ -859,3 +859,16 @@ def test_a_repair_planned_inside_a_running_job_is_not_lost():
     from services import autopilot
     assert '"media.repair_wanted": todo' in inspect.getsource(pipeline.quality_gate)
     assert "_queue_wanted_repair()" in inspect.getsource(autopilot.tick)
+
+
+def test_changed_scene_is_redrawn_alone_and_a_revert_remakes_it(tmp_path, monkeypatch):
+    import inspect
+    import pipeline
+    monkeypatch.setattr(pipeline, "MEDIA_ROOT", tmp_path)
+    (tmp_path / "frames" / "s").mkdir(parents=True)
+    (tmp_path / "frames" / "s" / "03.png").write_bytes(b"x")
+    pipeline._invalidate_caches("s", {3})
+    assert not (tmp_path / "frames" / "s" / "03.png").exists() and (tmp_path / "frames" / "s" / "03.redraw").exists()
+    assert "studio_repair.scene" in inspect.getsource(pipeline._ai_frame)
+    src = inspect.getsource(pipeline.improve_video)
+    assert src.index("_invalidate_caches(story_id, changed)", src.index("if not accepted")) > src.index("if not accepted")
