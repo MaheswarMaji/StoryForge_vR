@@ -851,3 +851,11 @@ def test_gemini_empty_answer_tries_the_next_model(monkeypatch):
     monkeypatch.setattr(director.httpx, "AsyncClient", FakeClient)
     monkeypatch.setattr(gemini, "gemini_key", lambda: "k1")
     assert asyncio.run(director._gemini("s", "p")) == {"ok": 2} and len(posts) == 2
+
+
+def test_a_repair_planned_inside_a_running_job_is_not_lost():
+    import inspect
+    import pipeline
+    from services import autopilot
+    assert '"media.repair_wanted": todo' in inspect.getsource(pipeline.quality_gate)
+    assert "_queue_wanted_repair()" in inspect.getsource(autopilot.tick)

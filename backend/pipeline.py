@@ -2123,8 +2123,12 @@ async def quality_gate(story_id: str, content_block: bool = False, allow_repair:
             upd.update({"status": "needs_rework", "stage": f"Quality gate: {why[:200]} — automatic repair queued",
                         "media.auto_repairs": repairs + 1})
             await db.stories.update_one({"_id": story_id}, {"$set": upd})
-            await enqueue("auto_repair", story_id, f"Auto-repair: {story.get('title_english') or story_id}",
-                          payload={"repair": todo})
+            jid = await enqueue("auto_repair", story_id, f"Auto-repair: {story.get('title_english') or story_id}",
+                                payload={"repair": todo})
+            if not jid:
+                # this gate runs INSIDE an auto_repair / improve job of the same story, so the queue refuses a second
+                # one (Satrujit's planned narration fix was lost, 2026-11-12): kept here, queued by the autopilot tick
+                await db.stories.update_one({"_id": story_id}, {"$set": {"media.repair_wanted": todo}})
             print(f"[pipeline] quality gate failed for {story_id} ({rep['blocking']}) — auto-repair queued: {todo}", flush=True)
             return rep
         upd.update(status="needs_rework", stage=f"Quality gate failed: {why[:300]}")

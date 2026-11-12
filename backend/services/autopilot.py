@@ -147,6 +147,24 @@ async def verify_topic(topic: str) -> dict:
 REWORK_SKIP = ("Cancelled", "Withdrawn")
 
 
+async def _queue_wanted_repair() -> bool:
+    """A repair the gate planned while a job of the same story was still running (media.repair_wanted)."""
+    from job_queue import enqueue
+    s = await db.stories.find_one({"status": "needs_rework", "hold": {"$ne": True},
+                                   "media.repair_wanted": {"$exists": True, "$ne": None}},
+                                  {"title_english": 1, "media.repair_wanted": 1})
+    if not s:
+        return False
+    plan = (s.get("media") or {}).get("repair_wanted") or {}
+    if await db.jobs.count_documents({"ref_id": s["_id"], "status": {"$in": ["queued", "running"]},
+                                      "type": {"$in": ["auto_repair", "improve", "produce"]}}):
+        return False
+    await db.stories.update_one({"_id": s["_id"]}, {"$unset": {"media.repair_wanted": ""}})
+    jid = await enqueue("auto_repair", s["_id"], f"Auto-repair: {s.get('title_english') or s['_id']}", payload={"repair": plan})
+    print(f"[autopilot] planned repair queued for {s['_id']}: {jid}", flush=True)
+    return bool(jid)
+
+
 async def _queue_improvement() -> bool:
     """A finished video the gate marked improve_wanted (virality below the floor, owner 2026-11-12 option b) gets its
     next improvement round (pipeline.improve_video: ≤2 rounds, kept only if the score rises)."""
@@ -418,7 +436,7 @@ async def tick() -> dict:
     # one repair waits at a time; it is claimed before any queued new render (job_queue.PRIORITY)
     if not await db.jobs.count_documents({"type": {"$in": ["auto_repair", "improve"]}, "status": "queued"}) \
             and await db.jobs.count_documents({"type": {"$in": ["auto_repair", "improve"]}, "status": "running"}) < RENDER_SLOTS:
-        if await _queue_improvement() or await _sweep_rework():
+        if await _queue_wanted_repair() or await _queue_improvement() or await _sweep_rework():
             rendering += 1
     # a BACKGROUND series (owner 2026-11-07: "Kapila … if nothing else is at the queue of the GPU, let that get produced
     # in background") renders only while no other story is waiting; its parts keep their order (render_priority)
