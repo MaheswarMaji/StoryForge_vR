@@ -2050,6 +2050,21 @@ async def quality_gate(story_id: str, content_block: bool = False, allow_repair:
             print(f"[pipeline] quality gate failed for {story_id} ({rep['blocking']}) — auto-repair queued: {todo}", flush=True)
             return rep
         upd.update(status="needs_rework", stage=f"Quality gate failed: {why[:300]}")
+        # nothing automatic is left for this result: the owner hears it once, with the exact reasons (2026-11-12)
+        sig = hashlib.sha1(json.dumps([rep.get("blocking"), rep.get("failed_scenes")], default=str).encode()).hexdigest()[:12]
+        sweeps = int(story.get("rework_sweeps") or 0)
+        sweep_left = story.get("autopilot") and sweeps < int(os.environ.get("MAX_REWORK_SWEEPS", "2")) \
+            and not set(rep.get("blocking") or []) <= {"fact_check", "viral_score"}
+        if allow_repair and not sweep_left and media_.get("owner_told") != sig:
+            upd["media.owner_told"] = sig
+            try:
+                import health
+                health.telegram(f"🛠 Needs your decision — “{story.get('title_english') or story_id}” (quality "
+                                f"{rep['score']}/100) after {repairs} automatic repair round(s)"
+                                + (f" and {sweeps} rework sweep(s)" if sweeps else "") + f":\n{why[:600]}\n"
+                                f"https://storyforge.driftquant.com/stories/{story_id}")
+            except Exception:
+                pass
     await db.stories.update_one({"_id": story_id}, {"$set": upd})
     print(f"[pipeline] quality gate {story_id}: {'PASS' if rep['ok'] else 'FAIL'} {rep['score']}/100 {rep['blocking']}", flush=True)
     try:  # every video's stage-by-stage numbers, compared with the calibrated levels (services/quality_record)
@@ -2064,7 +2079,15 @@ async def auto_repair(story_id: str, setp, repair: dict):
     """Re-make the scenes the quality gate failed (fresh still + animation with the scene direction, or new narration),
     then run the gate again without a further repair."""
     visual, voice = list(repair.get("visual") or []), list(repair.get("voice") or [])
-    recheck = [i for i in (repair.get("recheck") or []) if i not in visual]
+    # a scene the owner edited in the director panel is final (owner 2026-10-27: "restrain from generating images from
+    # scratch") — never redrawn by a repair; the gate keeps reporting it
+    edited = {int(k) for k in (((await _load_story(story_id)).get("media") or {}).get("image_edits") or {})
+              if str(k).isdigit()}
+    if edited & set(visual):
+        print(f"[pipeline] auto-repair of {story_id}: owner-edited scenes {sorted(i + 1 for i in edited & set(visual))} "
+              "are kept as edited", flush=True)
+    visual = [i for i in visual if i not in edited]
+    recheck = [i for i in (repair.get("recheck") or []) if i not in visual and i not in edited]
     if recheck:  # scenes whose character QC never ran: check them now; only real failures get re-made
         from services import vision_qc
         story = await _load_story(story_id)

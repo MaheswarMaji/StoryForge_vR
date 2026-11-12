@@ -531,3 +531,47 @@ def test_repair_that_changes_no_picture_is_reported(monkeypatch, tmp_path):
     asyncio.run(pipeline.auto_repair("s", setp, {"visual": [0, 1]}))
     assert {"media.repair_unchanged": {"1": "the redraw returned the same picture"}} in sets
     assert sent and "scenes [1]" in sent[0]
+
+
+def test_rework_sweeper_and_owner_notice_are_wired():
+    import inspect
+    import pipeline
+    from services import autopilot
+    sw = inspect.getsource(autopilot._sweep_rework)
+    assert '"recheck": recheck' in sw and '"media.auto_repairs": 0' in sw and "REWORK_SKIP" in sw
+    assert "_sweep_rework()" in inspect.getsource(autopilot.tick)
+    g = inspect.getsource(pipeline.quality_gate)
+    assert "owner_told" in g and "sweep_left" in g
+
+
+def test_owner_edited_scene_is_never_redrawn_by_a_repair(monkeypatch, tmp_path):
+    import asyncio
+    import pipeline
+    monkeypatch.setattr(pipeline, "MEDIA_ROOT", tmp_path)
+    story = {"_id": "s", "media": {"auto_repairs": 1, "image_edits": {"0": [{"op": "edit"}]}}, "script": {"chunks": [{}, {}]}}
+    done = []
+
+    class FakeColl:
+        async def update_one(self, q, u):
+            pass
+
+    class FakeDb:
+        stories = FakeColl()
+
+    async def load(_):
+        return story
+
+    async def regen(sid, i, setp, kind, notes, gate):
+        done.append((i, kind))
+
+    async def gate(*a, **k):
+        return {}
+
+    async def setp(*a):
+        pass
+    monkeypatch.setattr(pipeline, "db", FakeDb())
+    monkeypatch.setattr(pipeline, "_load_story", load)
+    monkeypatch.setattr(pipeline, "regenerate_segment", regen)
+    monkeypatch.setattr(pipeline, "quality_gate", gate)
+    asyncio.run(pipeline.auto_repair("s", setp, {"visual": [0, 1]}))
+    assert done == [(1, "visual")]

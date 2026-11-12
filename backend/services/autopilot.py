@@ -144,6 +144,49 @@ async def verify_topic(topic: str) -> dict:
             "notes": str((r or {}).get("notes") or "")[:400]}
 
 
+REWORK_SKIP = ("Cancelled", "Withdrawn")
+
+
+async def _sweep_rework() -> bool:
+    """One sweep (see tick). A script that failed for its script (Revati: duplicate lines) goes back for a fresh
+    script instead. Returns True when a repair was queued."""
+    from job_queue import enqueue
+    max_sweeps = int(os.environ.get("MAX_REWORK_SWEEPS", "2"))
+    # a render refused for its script is a script failure: the re-script path takes it (MAX_RESCRIPTS)
+    async for s in db.stories.find({"autopilot": True, "status": "failed", "hold": {"$ne": True},
+                                    "error": {"$regex": "^Script has|refusing to render"}}, {"title_english": 1}):
+        await db.stories.update_one({"_id": s["_id"]}, {"$set": {"status": "script_failed",
+                                                                 "stage": "Script rejected before rendering — a fresh script follows"}})
+    best = None
+    now = utcnow().replace(tzinfo=None)
+    async for s in db.stories.find({"autopilot": True, "status": "needs_rework", "hold": {"$ne": True}},
+                                   {"title_english": 1, "stage": 1, "media.quality": 1, "media.frame_qc": 1,
+                                    "rework_sweeps": 1, "rework_swept_at": 1}):
+        if str(s.get("stage") or "").startswith(REWORK_SKIP) or int(s.get("rework_sweeps") or 0) >= max_sweeps:
+            continue
+        last = s.get("rework_swept_at")
+        if last and (now - last.replace(tzinfo=None)).total_seconds() < 6 * 3600:
+            continue
+        q = (s.get("media") or {}).get("quality") or {}
+        if not q.get("blocking") or set(q["blocking"]) <= {"fact_check", "viral_score"}:
+            continue  # nothing a picture / voice repair can change: the owner decides (one Telegram from the gate)
+        n = len(q.get("failed_scenes") or [])  # 0 = a text-only repair (Satrujit): cheapest, first
+        if best is None or n < best[0]:
+            best = (n, s)
+    if not best:
+        return False
+    s = best[1]
+    fq = (s.get("media") or {}).get("frame_qc") or {}
+    recheck = sorted(int(k) for k, v in fq.items() if isinstance(v, dict) and not v.get("ok", True))
+    await db.stories.update_one({"_id": s["_id"]}, {"$set": {"media.auto_repairs": 0, "rework_swept_at": utcnow(),
+                                                             "rework_sweeps": int(s.get("rework_sweeps") or 0) + 1,
+                                                             "stage": "Rework sweep: re-checking the failing scenes, then repairing"}})
+    jid = await enqueue("auto_repair", s["_id"], f"Rework sweep: {s.get('title_english') or s['_id']}",
+                        payload={"repair": {"recheck": recheck, "sweep": True}})
+    print(f"[autopilot] rework sweep queued for {s['_id']} ({best[0]} failing scenes, re-check {recheck}): {jid}", flush=True)
+    return bool(jid)
+
+
 async def _plan_topics(cfg: dict, channel_key: str) -> int:
     """Director model proposes topics with a viral angle, avoiding recent titles — Gemini only, each with its named source,
     and each verified (verify_topic) before it is queued (2026-11-11)."""
@@ -342,6 +385,14 @@ async def tick() -> dict:
             _tg(f"🔁 Autopilot: “{s.get('title_english') or s['_id']}” failed ({err.strip()[:100]}). Cleared the GPU and "
                 f"retrying the render ({done + 1}/{max_retries}); finished scenes are reused.")
             break
+    # rework sweeper (owner 2026-11-12: "how we can automate repairs so that quality improved and issues get redressed"):
+    # when no render is queued or running, the stuck video closest to done (fewest failing scenes) gets a sweep — its
+    # failing scenes are re-checked with the current checks first (checker errors clear without a redraw), then the
+    # normal repair rounds (every blocking check has its repair). At most MAX_REWORK_SWEEPS per video, 6 h apart.
+    if not await db.jobs.count_documents({"type": {"$in": ["produce", "auto_repair", "restage", "improve"]},
+                                          "status": {"$in": ["queued", "running"]}}):
+        if await _sweep_rework():
+            rendering += 1
     # a BACKGROUND series (owner 2026-11-07: "Kapila … if nothing else is at the queue of the GPU, let that get produced
     # in background") renders only while no other story is waiting; its parts keep their order (render_priority)
     foreground = await db.stories.count_documents({"autopilot": True, "status": "script_ready", "hold": {"$ne": True},
