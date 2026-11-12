@@ -110,8 +110,13 @@ async def chat_text(prompt: str, system: str = None) -> str:
                 r = await client.post(f"{BASE}/models/{model}:generateContent?key={gemini_key()}", json=body)
                 if r.status_code == 200:
                     _record_ok()
-                    parts = r.json()["candidates"][0]["content"]["parts"]
-                    return "".join(p.get("text", "") for p in parts)
+                    cand = (r.json().get("candidates") or [{}])[0]
+                    parts = (cand.get("content") or {}).get("parts") or []
+                    txt = "".join(p.get("text", "") for p in parts)
+                    if txt.strip():
+                        return txt
+                    last = f"{model}: empty answer ({cand.get('finishReason', '?')})"
+                    break  # the next model
                 last = f"{model}: {r.status_code} {r.text[:140]}"
                 if r.status_code == 429:
                     _record_429()

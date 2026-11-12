@@ -143,7 +143,15 @@ async def _gemini(system: str, prompt: str, images: list = None, temperature: fl
                         raise RuntimeError(f"{model}: read timeout (request counted, not retried)")
                     if r.status_code == 200:
                         await _count_request(kid, model)
-                        txt = "".join(p.get("text", "") for p in r.json()["candidates"][0]["content"]["parts"])
+                        cand = (r.json().get("candidates") or [{}])[0]
+                        txt = "".join(p.get("text", "") for p in (cand.get("content") or {}).get("parts") or [])
+                        if not txt.strip():
+                            # an answer without text (safety block, length cut — finishReason): the next model, not a
+                            # KeyError 'parts' that deferred Prahlad's script (2026-11-12)
+                            last = f"{model}: empty answer ({cand.get('finishReason', '?')})"
+                            statuses.append(200)
+                            daily.append(False)
+                            continue
                         from services.llm import parse_json
                         return parse_json(txt)
                     statuses.append(r.status_code)

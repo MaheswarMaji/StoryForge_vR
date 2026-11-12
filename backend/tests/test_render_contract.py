@@ -809,3 +809,45 @@ def test_a_used_up_model_is_skipped(monkeypatch):
     monkeypatch.setattr(gemini, "gemini_key", lambda: "k1")
     assert asyncio.run(director._gemini("s", "p")) == {"ok": 1}
     assert gemini.TEXT_MODELS[0] not in posts[0] and gemini.TEXT_MODELS[1] in posts[0]
+
+
+def test_gemini_empty_answer_tries_the_next_model(monkeypatch):
+    import asyncio
+    from services import director, gemini
+    answers = [{"candidates": [{"finishReason": "SAFETY"}]},
+               {"candidates": [{"content": {"parts": [{"text": "{\"ok\": 2}"}]}}]}]
+    posts = []
+
+    class R:
+        status_code = 200
+
+        def __init__(self, d):
+            self.d = d
+
+        def json(self):
+            return self.d
+
+    class FakeClient:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, json=None):
+            posts.append(url)
+            return R(answers[len(posts) - 1])
+
+    async def used():
+        return {}
+
+    async def count(*a, **k):
+        pass
+    monkeypatch.setattr(director, "_requests_used", used)
+    monkeypatch.setattr(director, "_count_request", count)
+    monkeypatch.setattr(director.httpx, "AsyncClient", FakeClient)
+    monkeypatch.setattr(gemini, "gemini_key", lambda: "k1")
+    assert asyncio.run(director._gemini("s", "p")) == {"ok": 2} and len(posts) == 2
