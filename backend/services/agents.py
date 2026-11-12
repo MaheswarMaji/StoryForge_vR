@@ -704,7 +704,11 @@ TASKS:
 5. VIRAL SCORE (0-100, weighted): concept 20, curiosity 15, emotion 15, novelty 10, thumbnail 10, title 10, hook 10, retention structure 5, shareability 5.
 
 Return ONLY valid JSON:
-{{"factual_ok": bool,
+{{"fact_errors": [{{"index": int, "wrong": str, "source_says": str}}] (EVERY place where the script as given contradicts
+   the SOURCE: who did what to whom, relationships, offspring, objects, order of events — [] when there is none.
+   Repetition, hook, beat, pacing or style problems are NOT fact errors),
+ "factual_ok": bool (true when, AFTER your corrections, every event, character and relationship matches the SOURCE;
+   repetition, hook, beat or style fixes never make it false),
  "corrections": [{{"index": int, "voiceover": str, "visual": str, "video_prompt": str, "reason": str}}],
  "hook_line": str (improved voiceover for segment 0, or "" if already strong),
  "silence_before_index": int (segment index AFTER which 0.6s dramatic silence plays; -1 if none),

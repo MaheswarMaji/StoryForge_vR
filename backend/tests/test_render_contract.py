@@ -702,3 +702,16 @@ def test_duplicate_cast_ids_are_dropped_not_held():
     import inspect
     import pipeline
     assert "list(dict.fromkeys(_ch[\"cast\"]))" in inspect.getsource(pipeline.produce_video)
+
+
+def test_style_polish_is_not_a_fact_error():
+    """Usha & Aniruddha 2026-11-12: factual_ok false with only editorial notes rejected a faithful script."""
+    import inspect
+    import pipeline
+    import pytest
+    src = inspect.getsource(pipeline._editor_pass)
+    assert "not fact_errors" in src and 'editor["factual_ok"] = True' in src
+    with pytest.raises(pipeline.StoryRejected) as e:
+        pipeline._fact_gate({}, {"factual_ok": False, "fact_errors": [{"index": 3, "wrong": "Arjuna fights Bana",
+                                                                        "source_says": "Balarama and Pradyumna"}]})
+    assert "scene 4: Arjuna fights Bana" in str(e.value)

@@ -136,8 +136,17 @@ async def _editor_pass(story_id, story, channel, set_story):
         if changed:
             _invalidate_caches(story_id, changed)  # only the edited segments re-render
             story["script"]["chunks"] = chunks
+        # 2026-11-12: "factual_ok": false with NO fact error listed came from style/repetition polish and rejected
+        # Usha & Aniruddha (notes: visual repetition, hook, a drafting error) — only a named fact error counts
+        fact_errors = [f for f in (editor.get("fact_errors") or []) if isinstance(f, dict) and str(f.get("wrong") or "").strip()]
+        factual_ok = editor.get("factual_ok")
+        if factual_ok is False and isinstance(editor.get("fact_errors"), list) and not fact_errors:
+            factual_ok = True
+            editor["factual_ok"] = True  # callers decide on a second pass from this, too
+            print(f"[pipeline] editor for {story_id}: 'not factual' without any fact error listed — treated as factual", flush=True)
         story["script"]["editor"] = {
-            "factual_ok": editor.get("factual_ok"),
+            "factual_ok": factual_ok,
+            "fact_errors": fact_errors[:10],
             "silence_before_index": editor.get("silence_before_index", -1),
             "corrections_applied": applied + (1 if hook_line else 0),
             "notes": editor.get("editor_notes", []),
@@ -2516,7 +2525,10 @@ def _fact_gate(story: dict, editor: dict):
     (2026-11-11: Neelkanth and Adhika rendered ~11 h each and were blocked at the final gate for exactly this). The
     autopilot then writes one fresh script; a second failure drops the topic (Telegram). No owner action needed."""
     if editor.get("factual_ok") is False and not editor.get("unavailable"):
-        notes = "; ".join(str(n) for n in (editor.get("editor_notes") or [])[:3]) or "the editor still flags facts"
+        errs = [f for f in (editor.get("fact_errors") or []) if isinstance(f, dict)]
+        notes = ("; ".join(f"scene {int(f.get('index', -1)) + 1}: {f.get('wrong')} (source: {f.get('source_says')})"
+                           for f in errs[:3] if isinstance(f, dict))
+                 or "; ".join(str(n) for n in (editor.get("editor_notes") or [])[:3]) or "the editor still flags facts")
         raise StoryRejected(f"fact check failed after two correction passes: {notes}"[:300])
 
 
