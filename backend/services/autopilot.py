@@ -406,9 +406,9 @@ async def tick() -> dict:
     # normal repair rounds (every blocking check has its repair). At most MAX_REWORK_SWEEPS per video, 6 h apart.
     # a free render slot with nothing waiting for it (2026-11-12: two slots, the GPU never waits on one job's CPU work)
     from job_queue import RENDER_SLOTS
-    render_types = ["produce", "auto_repair", "restage", "improve"]
-    if not await db.jobs.count_documents({"type": {"$in": render_types}, "status": "queued"}) \
-            and await db.jobs.count_documents({"type": {"$in": render_types}, "status": "running"}) < RENDER_SLOTS:
+    # one repair waits at a time; it is claimed before any queued new render (job_queue.PRIORITY)
+    if not await db.jobs.count_documents({"type": {"$in": ["auto_repair", "improve"]}, "status": "queued"}) \
+            and await db.jobs.count_documents({"type": {"$in": ["auto_repair", "improve"]}, "status": "running"}) < RENDER_SLOTS:
         if await _queue_improvement() or await _sweep_rework():
             rendering += 1
     # a BACKGROUND series (owner 2026-11-07: "Kapila … if nothing else is at the queue of the GPU, let that get produced

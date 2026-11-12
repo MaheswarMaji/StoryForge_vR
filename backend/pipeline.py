@@ -1695,6 +1695,9 @@ async def produce_video(story_id: str, setp, job_id=""):
     for _ch in (story["script"].get("chunks") or []):
         if isinstance(_ch, dict) and "cast" not in _ch:
             _ch["cast"] = []
+        elif isinstance(_ch, dict) and isinstance(_ch.get("cast"), list) and len(set(_ch["cast"])) < len(_ch["cast"]):
+            # one id twice in a scene's cast (Virasena scene 3, 2026-11-12) is mechanical: dropped, never a hold
+            _ch["cast"] = list(dict.fromkeys(_ch["cast"]))
     await db.stories.update_one(
         {"_id": story_id},
         {"$set": {"script.chunks": story["script"]["chunks"]}})
@@ -2261,6 +2264,8 @@ async def _complete_fragments(story_id: str, idx: list) -> list:
             continue
         ch = chunks[i]
         old = str(ch.get("voiceover") or "").strip()
+        if old and old[-1] not in ",;:—–-" and len(old.split()) >= 4:
+            continue  # no longer a fragment (fixed by an earlier round): never rewrite a finished line
         body = old.rstrip(",;:—–- ").strip()
         if old and old[-1] in ",;:—–-" and len(body.split()) >= 8 and not re.match(SUBORDINATE_START, body):
             # a whole sentence that only ends in a stray comma (the local writer's style; Satrujit 7 scenes): the audio

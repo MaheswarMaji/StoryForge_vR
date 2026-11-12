@@ -242,8 +242,9 @@ def reconcile_cast(story: dict, chunks: list) -> list:
         part = set(mentioned(story, " ".join(re.findall(r"\b([\w-]+)['’]s\b", raw))))
         unnamed = re.search(r"\b(silhouette|figure|shadow|stranger|warrior|someone)\b", text.lower())
         named += [x for x in ch.get("cast") or [] if x not in named and (x in part or unnamed)]
-        named = named[:4]
-        if named and set(named) != set(ch.get("cast") or []):
+        named = list(dict.fromkeys(named))[:4]  # one id once (a duplicate held Virasena before drawing, 2026-11-12)
+        if named and named != list(ch.get("cast") or []) and (set(named) != set(ch.get("cast") or [])
+                                                              or len(ch.get("cast") or []) != len(named)):
             ch["cast"] = named
             changed.append(i)
     return changed

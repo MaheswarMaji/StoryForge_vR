@@ -9,7 +9,9 @@ log = logging.getLogger("queue")
 
 HEARTBEAT = {"last_beat": None, "active": 0, "workers": 0}
 HANDLERS = {}
-PRIORITY = {"produce": 0, "publish": 0, "improve": 0, "script": 1, "script_segment": 1,
+# repairs before new renders (2026-11-12): at priority 2 an auto_repair waited behind every queued produce and the rework
+# sweeper never got a slot — a nearly finished video comes before a new one
+PRIORITY = {"produce": 0, "publish": 0, "improve": -1, "auto_repair": -1, "script": 1, "script_segment": 1,
             "segment_fix": 1, "edit_request": 1,
             "ocr": 2, "segment": 2, "news": 3, "engagement": 3, "translate": 1, "variants": 1}
 FAILURE_COLLECTION = {"ocr": "books", "segment": "books", "script": "stories",

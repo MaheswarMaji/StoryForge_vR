@@ -658,3 +658,47 @@ def test_two_render_slots_never_the_same_story():
     import job_queue
     src = inspect.getsource(job_queue._claim_next)
     assert job_queue.RENDER_SLOTS >= 2 and "len(running) >= RENDER_SLOTS" in src and '"$nor"' in src
+
+
+def test_a_fixed_line_is_never_rewritten_again(monkeypatch):
+    import asyncio
+    import pipeline
+    from services import director
+    story = {"_id": "s", "script": {"chunks": [{"voiceover": "राजा ने वन में प्रवेश किया और ऋषि को प्रणाम किया।"}]}}
+
+    class FakeColl:
+        async def update_one(self, q, u):
+            raise AssertionError("must not write")
+
+    class FakeDb:
+        stories = FakeColl()
+
+    async def load(_):
+        return story
+
+    async def ask(*a, **k):
+        raise AssertionError("must not ask the model")
+    monkeypatch.setattr(pipeline, "db", FakeDb())
+    monkeypatch.setattr(pipeline, "_load_story", load)
+    monkeypatch.setattr(director, "ask", ask)
+    assert asyncio.run(pipeline._complete_fragments("s", [0])) == []
+
+
+def test_repairs_come_before_new_renders():
+    import job_queue
+    assert job_queue.PRIORITY["auto_repair"] < job_queue.PRIORITY["produce"]
+    assert job_queue.PRIORITY["improve"] < job_queue.PRIORITY["produce"]
+
+
+def test_duplicate_cast_ids_are_dropped_not_held():
+    from services import scene_direction as sd
+    story = {"characters": [{"id": "virasena", "name": "King Virasena"}]}
+    ch = [{"visual": "the king looks at the loom", "cast": ["virasena", "virasena"]}]
+    sd.reconcile_cast(story, ch)
+    assert ch[0]["cast"] in (["virasena", "virasena"], ["virasena"])  # untouched when the text names nobody
+    ch2 = [{"visual": "King Virasena looks at the loom", "cast": ["virasena", "virasena"]}]
+    sd.reconcile_cast(story, ch2)
+    assert ch2[0]["cast"] == ["virasena"]
+    import inspect
+    import pipeline
+    assert "list(dict.fromkeys(_ch[\"cast\"]))" in inspect.getsource(pipeline.produce_video)
