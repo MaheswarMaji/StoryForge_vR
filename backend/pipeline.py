@@ -733,8 +733,28 @@ HEAD_REPAIRS = int(os.environ.get("FRAME_QC_HEAD_REPAIRS", "1"))  # 2026-10-21: 
 SCENE_RERENDERS = int(os.environ.get("FRAME_QC_SCENE_RERENDERS", "3"))
 
 
-def _repair_prompts(ctx, i, chunk, cast_chars: list) -> str:
-    """Contrasting full-scene prompt: one reference per character in order, identity anchors, positions."""
+def _fix_lines(chunk, cast_chars: list, issues: list) -> str:
+    """What the previous picture got wrong, said as what the new one must be (2026-11-12: the redraws were never told
+    the defect; positive wording, no animal words — naming them invites them)."""
+    text = " ".join(str(x) for x in issues or [])
+    if not text:
+        return ""
+    names = [c.get("name") for c in cast_chars]
+    out = []
+    if re.search(r"extra|duplicat|appears \d+ times|head", text):
+        out.append(f"FIX: the whole picture contains exactly {len(names)} figure{'s' if len(names) != 1 else ''} — "
+                   f"{', '.join(names)} — each shown once; everything else is setting and sky, with nothing else alive in it.")
+    if re.search(r"arm", text):
+        out.append("FIX: every figure has exactly the number of arms its description gives, all attached naturally.")
+    shot = str(chunk.get("image_prompt") or chunk.get("visual") or "").lower()
+    if "close-up" in shot or "close up" in shot:
+        out.append(f"FIX: a true close-up — {names[0] if names else 'the subject'} fills the frame from the chest up.")
+    return " ".join(out)
+
+
+def _repair_prompts(ctx, i, chunk, cast_chars: list, issues: list = None) -> str:
+    """Contrasting full-scene prompt: one reference per character in order, identity anchors, positions, and (issues)
+    what the previous picture got wrong, as what the new one must be."""
     from services import studio_repair, vision_qc
     story = ctx["story"]
     style = ctx["style"]
@@ -763,7 +783,8 @@ def _repair_prompts(ctx, i, chunk, cast_chars: list) -> str:
             # crowd scene (Yayati 41: "cheering people" vs "Nobody else", four redraws, 2026-10-26)
             + ("Background people stay small and distant, every one with a different face from the named characters."
                if scene_direction.allows_extras(chunk, story) else "Nobody else in the picture.")
-            + "\nSCENE: " + scene)
+            + "\nSCENE: " + scene
+            + ("\n" + _fix_lines(chunk, cast_chars, issues) if issues and not scene_direction.allows_extras(chunk, story) else ""))
 
 
 def _safe_prompt(ctx, chunk, c: dict) -> str:
@@ -800,6 +821,7 @@ async def frame_gate(ctx, i, chunk, frame: Path, setp=None, repair: bool = True)
     aid = ctx["story_id"]
     attempts, heads, scenes, generic, removals, actions = 0, 0, 0, 0, 0, []
     described = set()  # description repairs done for this scene ("crowd", "text") — each at most once
+    best = None  # (problems, image bytes, qc): the scene ends on its best attempt, not its last (2026-11-12)
 
     async def say(text):
         if setp:
@@ -818,6 +840,8 @@ async def frame_gate(ctx, i, chunk, frame: Path, setp=None, repair: bool = True)
         if qc is None:
             print(f"[pipeline] frame QC unavailable for scene {i + 1}: {str(err)[:160]}", flush=True)
             return {"ok": True, "skipped": True, "error": str(err)[:200], "actions": actions}
+        if best is None or len(qc["issues"]) < best[0]:
+            best = (len(qc["issues"]), frame.read_bytes(), qc)
         if qc["ok"] or not repair:
             break  # repair=False: a director image edit is the owner's directed change — checked, never redrawn
         print(f"[pipeline] scene {i + 1} failed character QC ({'; '.join(qc['issues'])[:200]})", flush=True)
@@ -860,11 +884,14 @@ async def frame_gate(ctx, i, chunk, frame: Path, setp=None, repair: bool = True)
                         scenes += 1
                         step = f"description repair: still text rewritten ({chunk['image_prompt'][:80]}…) and redrawn"
                         await say("character QC — rewriting the scene's description, then redrawing it once")
-                        img = await studio_repair.scene(aid, i, refs, _repair_prompts(ctx, i, chunk, cast_chars),
+                        img = await studio_repair.scene(aid, i, refs, _repair_prompts(ctx, i, chunk, cast_chars, qc["issues"]),
                                                         seed=2500 + i)
                         await _apply_repair(ctx, i, frame, img)
+            # an animal (or figure) the scene's cast does not have is an EXTRA figure — removed, not "head-repaired"
+            # onto a cast member (2026-11-12: Indra's head was repainted while the elephant beside him stayed)
             if step is None and (removals < 2 and studio_repair.available()  # one per extra figure, up to two
-                    and any("extra or duplicated character" in str(x) for x in qc["issues"])):
+                    and any("extra or duplicated character" in str(x) or "but this scene's cast has 0" in str(x)
+                            for x in qc["issues"])):
                 removals += 1
                 loc = await vision_qc.locate_extra(story, chunk, frame)
                 if loc:
@@ -930,7 +957,7 @@ async def frame_gate(ctx, i, chunk, frame: Path, setp=None, repair: bool = True)
                     if all(refs):
                         step = f"contrasting re-render {scenes}/{SCENE_RERENDERS} (Qwen-Image-Edit 20B{rewritten})"
                         await say(f"character QC — redrawing on the larger image model ({scenes}/{SCENE_RERENDERS})")
-                        img = await studio_repair.scene(aid, i, refs, _repair_prompts(ctx, i, chunk, cast_chars),
+                        img = await studio_repair.scene(aid, i, refs, _repair_prompts(ctx, i, chunk, cast_chars, qc["issues"]),
                                                         seed=2000 * scenes + i)
                         await _apply_repair(ctx, i, frame, img)
                     else:
@@ -976,6 +1003,13 @@ async def frame_gate(ctx, i, chunk, frame: Path, setp=None, repair: bool = True)
         attempts += 1
         ctx["qc_repairs"] = ctx.get("qc_repairs", 0) + 1
         print(f"[pipeline] scene {i + 1} remediation {attempts}: {step}", flush=True)
+    if repair and not qc["ok"] and best and best[0] < len(qc["issues"]) and frame.read_bytes() != best[1]:
+        frame.write_bytes(best[1])  # a later rung made it worse: back to the best attempt
+        for side in frame.parent.glob(f"{frame.name}.*.json"):
+            side.unlink(missing_ok=True)
+        (MEDIA_ROOT / "clips" / aid / f"{i:02d}.mp4").unlink(missing_ok=True)
+        actions.append(f"kept the best attempt ({best[0]} problem(s) instead of {len(qc['issues'])})")
+        qc = best[2]
     stage = await _stage_gate(ctx, i, chunk, frame, say, actions, repair=repair) if qc["ok"] or not repair else {"ok": True}
     issues = qc["issues"] + [p["why"] for p in stage.get("problems", [])]
     if not repair:
@@ -1961,7 +1995,8 @@ async def regenerate_segment(story_id: str, index: int, setp, kind: str = "all",
             if cast_chars and all(refs) and studio_repair.available():
                 try:
                     seed = int(time.time()) % 90000 + 31 * index
-                    img = await studio_repair.scene(aid, index, refs, _repair_prompts(ctx, index, chunk, cast_chars),
+                    issues = (((story.get("media") or {}).get("frame_qc") or {}).get(str(index)) or {}).get("issues") or []
+                    img = await studio_repair.scene(aid, index, refs, _repair_prompts(ctx, index, chunk, cast_chars, issues),
                                                     seed=seed)
                     await _apply_repair(ctx, index, frame, img)
                     res = {"provider": "studio_repair_fresh"}

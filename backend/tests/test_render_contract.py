@@ -588,3 +588,37 @@ def test_auto_repair_redraws_fresh_without_the_failed_picture():
     assert 'fresh=kind in ("visual", "all")' in a
     r = inspect.getsource(pipeline.regenerate_segment)
     assert "studio_repair.scene(aid, index, refs, _repair_prompts" in r
+
+
+def test_frame_gate_ends_on_its_best_attempt(monkeypatch, tmp_path):
+    import asyncio
+    import pipeline
+    from services import studio_repair, vision_qc
+    monkeypatch.setattr(pipeline, "MEDIA_ROOT", tmp_path)
+    frame = tmp_path / "00.png"
+    frame.write_bytes(b"first")
+    results = iter([{"ok": False, "issues": ["x"]}, {"ok": False, "issues": ["x", "y", "z"]}])
+    monkeypatch.setattr(vision_qc, "enabled", lambda: True)
+
+    async def check(story, chunk, f):
+        return next(results)
+    monkeypatch.setattr(vision_qc, "frame_check", check)
+    monkeypatch.setattr(studio_repair, "available", lambda: False)
+
+    async def regen(ctx, i, chunk, f, fb, n):
+        f.write_bytes(b"worse")
+    monkeypatch.setattr(pipeline, "_regenerate_frame", regen)
+    monkeypatch.setattr(pipeline, "FRAME_QC_RETRIES", 1)
+    ctx = {"mode": "slide", "story": {"_id": "s", "characters": []}, "story_id": "s", "frame_qc": {}, "chunks": [{}] * 10}
+    out = asyncio.run(pipeline.frame_gate(ctx, 0, {"cast": []}, frame))
+    assert frame.read_bytes() == b"first" and out["issues"] == ["x"]
+    assert any("kept the best attempt" in a for a in out["actions"])
+
+
+def test_redraw_prompt_names_the_fix_positively():
+    import pipeline
+    cast = [{"name": "Goddess Lakshmi"}, {"name": "Lord Indra"}]
+    line = pipeline._fix_lines({"image_prompt": "Wide shot"}, cast, ["1 figure(s) with a elephant head but this scene's cast has 0"])
+    assert "exactly 2 figures" in line and "Lakshmi" in line and "elephant" not in line.lower()
+    assert pipeline._fix_lines({}, cast, []) == ""
+    assert "close-up" in pipeline._fix_lines({"image_prompt": "Close-up of the sage"}, cast[:1], ["Sage appears 7 times"])
