@@ -428,6 +428,8 @@ async def write_script(story: dict, channel: dict, target_seconds: int = 90,
             ". This attempt MUST use only the allowed IDs listed above."
         )
 
+    from services import channel_learning
+    learn_block = await channel_learning.prompt_block(("hook", "script", "length"))
     prompt = f"""Create a ~{target_seconds} second vertical video script for this story, for the channel "{channel.get('name')}".
 
 CHANNEL DIRECTION:
@@ -444,7 +446,7 @@ STORY JSON:
 {VIRALITY_RUBRIC}
 
 {CRAFT_GUIDE}
-
+{learn_block}
 REQUIREMENTS:
 - EXACTLY {n_chunks} chunks of ~10 seconds each (total ≈ {target_seconds}s; may run ±15%).
 - LENGTH: about {int(target_seconds * 2.4)} words of narration in total (≈2.4 spoken words per second), i.e. 20-28 words in
@@ -661,12 +663,15 @@ SCRIPT: {script}"""
 # ── Metadata ──────────────────────────────────────────────────────────────────
 
 async def make_metadata(story: dict, channel: dict):
+    from services import channel_learning
+    learn_block = await channel_learning.prompt_block(("title", "thumbnail"))
     prompt = f"""Generate viral publishing metadata for a 60-120s YouTube Shorts / Instagram Reels video.
 
 Story: {json.dumps({k: story.get(k) for k in ("title_hindi", "title_english", "moral", "category", "emotional_tone")}, ensure_ascii=False, default=str)}
 Script hook: {story.get('script', {}).get('chunks', [{}])[0].get('voiceover', '')}
 Channel: {channel.get('name')}
 
+{learn_block}
 Return JSON: {{"title": str (<=95 chars, curiosity gap, Hinglish welcome), "description": str (2-3 lines + moral + call to action), "hashtags": [str] (12-18 relevant, mix broad + niche, no # symbol), "thumbnail_text": str (<=5 punchy words for the thumbnail, matching narration language or English)}}"""
     from services import director  # Gemini while the day's budget allows (CHECK_SESSIONS), else the local fast model
     data = await director.ask(prompt, system=METADATA_SYSTEM, local_session="meta", fast=True)

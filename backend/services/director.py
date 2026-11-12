@@ -40,7 +40,8 @@ STORY_SESSIONS = {"script", "plan-cast", "rewrite", "native-script", "editor", "
 OTHER_CAP = int(os.environ.get("DIRECTOR_OTHER_DAILY", "40"))
 # Gemini for writing the story and rewriting it (2026-11-07) — these may use the whole daily budget …
 CLOUD_SESSIONS = {"script", "rewrite", "plan-cast", "native-script", "script-outline", "script-section", "improve",
-                  "plan-topics", "verify-topic"}  # topics: Gemini only, sourced and verified (2026-11-11)
+                  "plan-topics", "verify-topic",
+                  "channel-learn"}  # the channel's own YouTube results → playbook (services/channel_learning, 2026-11-12)  # topics: Gemini only, sourced and verified (2026-11-11)
 # … and for the script checks too (owner 2026-11-07: "use gemini call for checks too to reduce local processing time":
 # the local fact check took 1-2 h and one storyline confirmation 45 min on the shared CPU), but only while the day's
 # budget is below CHECK_SHARE, so writing always keeps the rest; past it the checks run locally as before

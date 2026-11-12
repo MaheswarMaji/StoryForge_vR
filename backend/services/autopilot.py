@@ -222,6 +222,8 @@ async def _plan_topics(cfg: dict, channel_key: str) -> int:
               "Respectful to every community: never use caste names as insults, slurs or derogatory words for any group, "
               "and avoid topics that demean a caste, religion or community. "
               "Return ONLY JSON: {\"topics\": [{\"source\": \"\", \"topic\": \"\", \"hook\": \"\"}]}")
+    from services import channel_learning
+    prompt += await channel_learning.prompt_block(("topic",))
     try:  # Gemini only: the local model invented 'rare' stories that the checks then rejected
         data = await director.ask(prompt, local_session="plan-topics", require_cloud=True, local=False)
     except director.CloudUnavailable:
@@ -275,7 +277,9 @@ async def _create_story(cfg: dict, topic: dict, length: int = 0) -> str:
             sid = r.json()["story_id"]
     finally:
         await db.user_sessions.delete_many({"session_token": token})
+    from services import channel_learning
     await db.stories.update_one({"_id": sid}, {"$set": {"autopilot": True, "autopilot_topic": topic["_id"],
+                                                        "channel_playbook_version": await channel_learning.current_version(),
                                                         **({"topic_verified": topic["verified"], "topic_source": topic.get("source", "")}
                                                            if topic.get("verified") else {})}})
     await db.autopilot_topics.update_one({"_id": topic["_id"]}, {"$set": {"used": True, "story_id": sid, "used_at": utcnow()}})
@@ -324,6 +328,11 @@ async def tick() -> dict:
     if not cfg["enabled"]:
         return {"reason": "autopilot disabled"}
     queued = []
+    try:  # the channel learns from its own YouTube numbers — in its own process, never blocking this tick
+        from services import channel_learning
+        channel_learning.spawn()
+    except Exception as e:
+        print(f"[autopilot] channel learning not started: {str(e)[:160]}", flush=True)
     await _series_gate()
     # deferred scripts (strong model unavailable) retry every ~20 min, up to 6 times; rejected scripts: one re-script
     async for s in db.stories.find({"autopilot": True, "status": "draft", "script_deferred_at": {"$exists": True}, "hold": {"$ne": True}}):

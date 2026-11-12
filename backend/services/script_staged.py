@@ -119,6 +119,8 @@ async def write(story: dict, channel: dict, target_seconds: int, roster: list, l
             + f"CHARACTERS (cast ids):\n{cast_lines or '- (none)'}\n")
 
     # 1. outline
+    from services import channel_learning
+    learn_block = await channel_learning.prompt_block(("hook", "script", "length", "title"))
     prompt = f"""{base}
 Write the OUTLINE of a {target_seconds}-second Hindi mythology video: EXACTLY {n} scenes of ~10 seconds, in story order.
 Each scene: beat ({'|'.join(BEATS)}), event (ONE new event in one English sentence: who does what), cast (ids visible).
@@ -127,7 +129,7 @@ conflict, setbacks, turns. Every scene is a NEW event that moves the story forwa
 around scene {int(n * 0.7)}, the climax around scene {int(n * 0.85)}, then 1-2 lesson scenes as the very last scenes. A
 new question or surprise every ~6 scenes keeps viewers watching. Also give title_hindi and title_english (curious, with a
 famous name, under 70 characters).{nudge}
-Return JSON only."""
+{learn_block}Return JSON only."""
     out, issues = {}, []
     for attempt in range(3):
         out = await ask_json("You are a master story editor for Hindi mythology videos. JSON only.", prompt,

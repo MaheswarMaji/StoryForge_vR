@@ -715,3 +715,22 @@ def test_style_polish_is_not_a_fact_error():
         pipeline._fact_gate({}, {"factual_ok": False, "fact_errors": [{"index": 3, "wrong": "Arjuna fights Bana",
                                                                         "source_says": "Balarama and Pradyumna"}]})
     assert "scene 4: Arjuna fights Bana" in str(e.value)
+
+
+def test_retention_drops_map_to_scenes():
+    from services import channel_learning as cl
+    curve = [[0.0, 1.0], [0.02, 0.9], [0.25, 0.85], [0.5, 0.4], [0.75, 0.35], [1.0, 0.3]]
+    starts = [(0, 0.0), (1, 10.0), (2, 20.0), (3, 30.0)]
+    chunks = [{"voiceover": "a"}, {"voiceover": "b"}, {"voiceover": "c"}, {"voiceover": "d"}]
+    d = cl.drops(curve, 40.0, starts, chunks, top=1)
+    assert d[0]["scene"] == 3 and d[0]["at_s"] == 20.0 and d[0]["narration"] == "c"
+
+
+def test_playbook_reaches_topic_script_and_title_prompts():
+    import inspect
+    from services import agents, autopilot, script_staged
+    assert "channel_learning.prompt_block" in inspect.getsource(agents.write_script)
+    assert "channel_learning.prompt_block" in inspect.getsource(agents.make_metadata)
+    assert "channel_learning.prompt_block" in inspect.getsource(script_staged.write)
+    assert "channel_learning.prompt_block" in inspect.getsource(autopilot._plan_topics)
+    assert "channel_learning.spawn()" in inspect.getsource(autopilot.tick)

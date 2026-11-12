@@ -263,7 +263,7 @@ def yt_video_details(video_ids) -> dict:
     out = {}
     for i in range(0, len(video_ids), 50):
         chunk = video_ids[i:i + 50]
-        r = yt.videos().list(part="snippet,statistics", ids=",".join(chunk)).execute()
+        r = yt.videos().list(part="snippet,statistics,contentDetails", id=",".join(chunk)).execute()
         for it in r.get("items", []):
             s, st = it.get("snippet", {}), it.get("statistics", {})
             out[it["id"]] = {
