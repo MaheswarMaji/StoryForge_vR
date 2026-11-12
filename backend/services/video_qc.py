@@ -131,6 +131,7 @@ def analyse(story: dict) -> dict:
         checks.append(_check("voice_engine", not mixed, f"scenes {mixed} voiced by a fallback engine, not the video's Edge "
                              "voice" if mixed else "one voice engine throughout"))
         vbad = sorted(set(vbad) | set(mixed))
+    fb = []
     if mode == "clip":
         rep = m.get("clip_report") or {}
         fb = [int(k) + 1 for k, v in rep.items() if v.get("status") != "animated"]
@@ -199,7 +200,12 @@ def analyse(story: dict) -> dict:
             "failed_scenes": sorted(set(bad + vbad)),
             # what an automatic repair would re-make (0-based scene indices)
             "repair": {"visual": sorted({b - 1 for b in bad} | set(short_i)), "voice": sorted({b - 1 for b in vbad} - {b - 1 for b in bad}),
-                       "recheck": sorted(b - 1 for b in skipped)}}
+                       "recheck": sorted(b - 1 for b in skipped),
+                       # 2026-11-12: every blocking check gets a repair — unfinished narration is completed and re-voiced
+                       # (picture kept); clips that did not animate are animated again when too few animated
+                       "text": sorted(i for i in (q.get("fragments") or []) if isinstance(i, int)),
+                       "motion": sorted({b - 1 for b in fb} - {b - 1 for b in bad} - set(short_i))
+                       if "clips_animated" in [c["name"] for c in blocking] else []}}
 
 
 async def run(story: dict) -> dict:

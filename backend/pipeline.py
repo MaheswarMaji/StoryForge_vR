@@ -2041,7 +2041,7 @@ async def quality_gate(story_id: str, content_block: bool = False, allow_repair:
     else:
         why = "; ".join(f"{c['name']}: {c['detail']}" for c in rep["checks"] if c["blocking"] and not c["ok"])
         todo = rep.get("repair") or {}
-        if allow_repair and repairs < AUTO_REPAIR_MAX and (todo.get("visual") or todo.get("voice") or todo.get("recheck")):
+        if allow_repair and repairs < AUTO_REPAIR_MAX and any(todo.get(k) for k in ("visual", "voice", "recheck", "text", "motion")):
             upd.update({"status": "needs_rework", "stage": f"Quality gate: {why[:200]} — automatic repair queued",
                         "media.auto_repairs": repairs + 1})
             await db.stories.update_one({"_id": story_id}, {"$set": upd})
@@ -2097,8 +2097,14 @@ async def auto_repair(story_id: str, setp, repair: dict):
                 chunks[i]["camera"] = "static"
         await db.stories.update_one({"_id": story_id}, {"$set": {"script.chunks": chunks}})
         print(f"[pipeline] auto-repair round {rnd} for {story_id}: escalated (slower narration {voice}, static camera {visual})", flush=True)
-    n = len(visual) + len(voice)
-    for k, (i, kind) in enumerate([(i, "visual") for i in visual] + [(i, "voice") for i in voice]):
+    # unfinished narration (2026-11-12, no_fragments had no repair: Satrujit, Chand Sadagar, Indra stayed blocked): the
+    # line is completed for the picture already drawn, then re-voiced — a redrawn scene re-voices with it ("all")
+    fixed = await _complete_fragments(story_id, list(repair.get("text") or []))
+    work = [(i, "all" if i in fixed else "visual") for i in visual] \
+        + [(i, "voice") for i in sorted(set(voice) | (set(fixed) - set(visual)))] \
+        + [(i, "motion") for i in (repair.get("motion") or []) if i not in visual]
+    n = len(work)
+    for k, (i, kind) in enumerate(work):
         await setp(5 + int(85 * k / max(1, n)), f"Auto-repair {k + 1}/{n}: scene {i + 1} ({kind})")
         try:
             # no free-text notes (2026-11-12): any note makes the studio ask its CPU director model (deepseek-r1:32b,
@@ -2109,6 +2115,63 @@ async def auto_repair(story_id: str, setp, repair: dict):
         except Exception as e:
             print(f"[pipeline] auto-repair of scene {i + 1} failed: {str(e)[:200]}", flush=True)
     await quality_gate(story_id, allow_repair=True)   # bounded by AUTO_REPAIR_MAX rounds (media.auto_repairs)
+
+
+# a clause that needs its main sentence: "जब राजा ने देखा," — never closed with a full stop
+SUBORDINATE_START = r"^(?:जब|यदि|अगर|क्योंकि|जैसे ही|ताकि|हालांकि|हालाँकि|चूंकि|चूँकि|जो|जिस|जिसे|जिसने|जहाँ|जहां)\b"
+
+
+async def _complete_fragments(story_id: str, idx: list) -> list:
+    """Narration lines left unfinished ("…के अनुसार,") rewritten as one or two complete sentences telling the moment the
+    scene's picture already shows — the picture stays. Kept only if it ends a sentence, has 6-35 words and repeats no
+    other line. Returns the scene indexes whose narration changed (they need new audio); a complete sentence that only
+    ends in a stray comma gets its end mark corrected and needs none."""
+    import difflib
+    from services import director
+    if not idx:
+        return []
+    story = await _load_story(story_id)
+    chunks = (story.get("script") or {}).get("chunks") or []
+    done = []
+    for i in idx:
+        if not 0 <= i < len(chunks):
+            continue
+        ch = chunks[i]
+        old = str(ch.get("voiceover") or "").strip()
+        body = old.rstrip(",;:—–- ").strip()
+        if old and old[-1] in ",;:—–-" and len(body.split()) >= 8 and not re.match(SUBORDINATE_START, body):
+            # a whole sentence that only ends in a stray comma (the local writer's style; Satrujit 7 scenes): the audio
+            # already speaks the full sentence — only the text's end mark is corrected, nothing is re-voiced
+            await db.stories.update_one({"_id": story_id}, {"$set": {f"script.chunks.{i}.voiceover": body + "।",
+                                                                     f"script.chunks.{i}.voiceover_before_fix": old}})
+            chunks[i]["voiceover"] = body + "।"
+            print(f"[pipeline] scene {i + 1} of {story_id}: stray end comma corrected (narration unchanged)", flush=True)
+            continue
+        nxt = str(chunks[i + 1].get("voiceover") or "") if i + 1 < len(chunks) else ""
+        prev = str(chunks[i - 1].get("voiceover") or "") if i > 0 else ""
+        prompt = (f"Scene picture: {ch.get('image_prompt') or ch.get('visual') or ''}\n"
+                  f"Previous narration: {prev}\nThis scene's narration (UNFINISHED): {old}\nNext narration: {nxt}\n\n"
+                  "Rewrite ONLY this scene's narration as one or two complete, natural spoken Hindi sentences in Devanagari "
+                  "(10-30 words) that tell exactly the moment in the picture and lead into the next narration. Do not repeat "
+                  "the previous or next narration, no moral, no English words. "
+                  'Return ONLY JSON: {"voiceover": ""}')
+        try:
+            data = await director.ask(prompt, local_session="rewrite")
+            new = str((data or {}).get("voiceover") or "").strip()
+        except Exception as e:
+            print(f"[pipeline] narration completion of scene {i + 1} failed: {str(e)[:160]}", flush=True)
+            continue
+        others = [str(c.get("voiceover") or "") for j, c in enumerate(chunks) if j != i]
+        if not new or new[-1] not in ".!?।॥" or not 6 <= len(new.split()) <= 35 \
+                or any(difflib.SequenceMatcher(None, new, o).ratio() > 0.7 for o in others if o):
+            print(f"[pipeline] narration completion of scene {i + 1} rejected: {new[:80]!r}", flush=True)
+            continue
+        await db.stories.update_one({"_id": story_id}, {"$set": {f"script.chunks.{i}.voiceover": new,
+                                                                 f"script.chunks.{i}.voiceover_before_fix": old}})
+        chunks[i]["voiceover"] = new
+        done.append(i)
+        print(f"[pipeline] completed the unfinished narration of scene {i + 1} of {story_id}", flush=True)
+    return done
 
 
 async def apply_review_edits(story_id: str, notes: str, setp):

@@ -405,3 +405,81 @@ def test_animal_characters_have_their_own_head():
     assert h({"name": "Old Man Dev", "id": "horse_trader_1", "description": "Male, 60"}) == "human"
     assert h({"name": "Hemu (Horse)", "id": "hemu_horse", "description": "a lion-head crest on his helmet"}) == "human"
     assert h({"name": "Sage", "description": "sits by a tree trunk"}) == "human"
+
+
+def test_unfinished_narration_is_completed_and_revoiced(monkeypatch):
+    import asyncio
+    import pipeline
+    from services import director
+    story = {"_id": "s", "script": {"chunks": [
+        {"voiceover": "राजा ने वन में प्रवेश किया।"},
+        {"voiceover": "इंद्र के वरदान के अनुसार,", "visual": "Indra blesses the king"},
+        {"voiceover": "राजा ने सिर झुकाया।"}]}}
+    sets = []
+
+    class FakeColl:
+        async def update_one(self, q, u):
+            sets.append(u["$set"])
+
+    class FakeDb:
+        stories = FakeColl()
+
+    async def load(_):
+        return story
+    monkeypatch.setattr(pipeline, "db", FakeDb())
+    monkeypatch.setattr(pipeline, "_load_story", load)
+    answers = iter([{"voiceover": "इंद्र के वरदान के अनुसार राजा को अपार बल मिला और वह आगे बढ़ा।"}])
+
+    async def ask(*a, **k):
+        return next(answers)
+    monkeypatch.setattr(director, "ask", ask)
+    assert asyncio.run(pipeline._complete_fragments("s", [1])) == [1]
+    assert sets and sets[0]["script.chunks.1.voiceover"].endswith("।")
+    assert sets[0]["script.chunks.1.voiceover_before_fix"] == "इंद्र के वरदान के अनुसार,"
+
+    # an answer that is still unfinished, or repeats another line, is not kept
+    answers2 = iter([{"voiceover": "राजा ने सिर झुकाया,"}, {"voiceover": "राजा ने वन में प्रवेश किया।"}])
+
+    async def ask2(*a, **k):
+        return next(answers2)
+    monkeypatch.setattr(director, "ask", ask2)
+    story["script"]["chunks"][1]["voiceover"] = "इंद्र के वरदान के अनुसार,"
+    assert asyncio.run(pipeline._complete_fragments("s", [1, 1])) == []
+
+
+def test_gate_queues_text_and_motion_repairs():
+    import inspect
+    import pipeline
+    src = inspect.getsource(pipeline.quality_gate)
+    assert '"text", "motion"' in src
+    a = inspect.getsource(pipeline.auto_repair)
+    assert "_complete_fragments" in a and '"motion"' in a
+
+
+def test_stray_end_comma_is_corrected_without_revoicing(monkeypatch):
+    import asyncio
+    import pipeline
+    story = {"_id": "s", "script": {"chunks": [
+        {"voiceover": "शत्रुजित और मंत्री के बीच एक भीषण द्वंद्व हुआ, उनकी तलवारें बिजली की तरह टकरा रही थीं,"},
+        {"voiceover": "जब राजा ने वन में बहुत दूर तक चलकर एक पुराना मंदिर देखा,"}]}}
+    sets = []
+
+    class FakeColl:
+        async def update_one(self, q, u):
+            sets.append(u["$set"])
+
+    class FakeDb:
+        stories = FakeColl()
+
+    async def load(_):
+        return story
+
+    async def ask(*a, **k):
+        raise RuntimeError("no model in this test")
+    from services import director
+    monkeypatch.setattr(pipeline, "db", FakeDb())
+    monkeypatch.setattr(pipeline, "_load_story", load)
+    monkeypatch.setattr(director, "ask", ask)
+    assert asyncio.run(pipeline._complete_fragments("s", [0, 1])) == []   # nothing needs new audio
+    assert story["script"]["chunks"][0]["voiceover"].endswith("थीं।")
+    assert story["script"]["chunks"][1]["voiceover"].endswith(",")       # a "जब …," clause is not closed by a full stop
