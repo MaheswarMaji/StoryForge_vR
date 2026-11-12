@@ -2104,16 +2104,34 @@ async def auto_repair(story_id: str, setp, repair: dict):
         + [(i, "voice") for i in sorted(set(voice) | (set(fixed) - set(visual)))] \
         + [(i, "motion") for i in (repair.get("motion") or []) if i not in visual]
     n = len(work)
+    unchanged = {}  # scene → why: a redraw that left the old picture (2026-11-12: 11-09/11-11 repairs changed nothing for hours)
     for k, (i, kind) in enumerate(work):
         await setp(5 + int(85 * k / max(1, n)), f"Auto-repair {k + 1}/{n}: scene {i + 1} ({kind})")
+        frame = MEDIA_ROOT / "frames" / story_id / f"{i:02d}.png"
+        before = hashlib.sha1(frame.read_bytes()).hexdigest() if kind in ("visual", "all") and frame.exists() else None
         try:
             # no free-text notes (2026-11-12): any note makes the studio ask its CPU director model (deepseek-r1:32b,
             # 240 s limit) for an edit plan; under CPU load it timed out on every failing scene of Neelkanth, Upamanyu
             # and Indra (11-09, 11-11), the FAILED decision stays cached, and no scene was redrawn. Empty notes = the
             # studio's deterministic fresh composition, which needs no model.
             await regenerate_segment(story_id, i, setp, kind=kind, notes="", gate=False)
+            if before and frame.exists() and hashlib.sha1(frame.read_bytes()).hexdigest() == before:
+                unchanged[i + 1] = "the redraw returned the same picture"
         except Exception as e:
             print(f"[pipeline] auto-repair of scene {i + 1} failed: {str(e)[:200]}", flush=True)
+            if before:
+                unchanged[i + 1] = str(e)[:160]
+    if unchanged:
+        s_ = await _load_story(story_id)
+        msg = (f"⚠️ Auto-repair of “{s_.get('title_english') or story_id}”: no new picture for scenes "
+               f"{sorted(unchanged)} — {next(iter(unchanged.values()))}")
+        print(f"[pipeline] {msg}", flush=True)
+        await db.stories.update_one({"_id": story_id}, {"$set": {"media.repair_unchanged": {str(k): v for k, v in unchanged.items()}}})
+        try:
+            import health
+            health.telegram(msg)
+        except Exception:
+            pass
     await quality_gate(story_id, allow_repair=True)   # bounded by AUTO_REPAIR_MAX rounds (media.auto_repairs)
 
 

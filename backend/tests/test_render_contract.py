@@ -491,3 +491,43 @@ def test_failed_renders_get_spaced_retries():
     src = inspect.getsource(autopilot)
     assert 'MAX_RENDER_RETRIES' in src and '"render_retries": done + 1' in src and "age > 1800" in src
     assert '"Voice generation failed"' in src
+
+
+def test_repair_that_changes_no_picture_is_reported(monkeypatch, tmp_path):
+    import asyncio
+    import health
+    import pipeline
+    monkeypatch.setattr(pipeline, "MEDIA_ROOT", tmp_path)
+    (tmp_path / "frames" / "s").mkdir(parents=True)
+    (tmp_path / "frames" / "s" / "00.png").write_bytes(b"old")
+    (tmp_path / "frames" / "s" / "01.png").write_bytes(b"old")
+    story = {"_id": "s", "title_english": "T", "media": {"auto_repairs": 1}, "script": {"chunks": [{}, {}]}}
+    sets, sent = [], []
+
+    class FakeColl:
+        async def update_one(self, q, u):
+            sets.append(u["$set"])
+
+    class FakeDb:
+        stories = FakeColl()
+
+    async def load(_):
+        return story
+
+    async def regen(sid, i, setp, kind, notes, gate):
+        if i == 1:
+            (tmp_path / "frames" / "s" / "01.png").write_bytes(b"new")
+
+    async def gate(*a, **k):
+        return {}
+
+    async def setp(*a):
+        pass
+    monkeypatch.setattr(pipeline, "db", FakeDb())
+    monkeypatch.setattr(pipeline, "_load_story", load)
+    monkeypatch.setattr(pipeline, "regenerate_segment", regen)
+    monkeypatch.setattr(pipeline, "quality_gate", gate)
+    monkeypatch.setattr(health, "telegram", lambda t: sent.append(t))
+    asyncio.run(pipeline.auto_repair("s", setp, {"visual": [0, 1]}))
+    assert {"media.repair_unchanged": {"1": "the redraw returned the same picture"}} in sets
+    assert sent and "scenes [1]" in sent[0]
