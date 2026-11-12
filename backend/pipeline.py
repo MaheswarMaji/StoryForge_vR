@@ -2473,7 +2473,10 @@ def frames_pending(story) -> bool:
     from services import frame_text
     if os.environ.get("FRAME_TEXT", "1") != "1" or any((MEDIA_ROOT / "frames" / story["_id"]).glob("[0-9][0-9].png")):
         return False
-    return any(isinstance(ch, dict) and frame_text._source(ch) and ch.get("frame_text") != frame_text.VERSION
+    # a scene the writer could not do (frame_text_tried) keeps its original text, as inside a render — not pending, or
+    # the autopilot re-queued the same prepare every 20 min (Kapila scenes 8 and 13, 2026-11-12)
+    return any(isinstance(ch, dict) and frame_text._source(ch) and frame_text.VERSION not in
+               (ch.get("frame_text"), ch.get("frame_text_tried"))
                for ch in ((story.get("script") or {}).get("chunks") or [])[:MAX_SCENES])
 
 
@@ -2499,6 +2502,9 @@ async def _prepare_frames(story_id, story, set_story, setp) -> bool:
     chunks = story["script"]["chunks"][:MAX_SCENES]
     await setp(85, "Writing one still-image moment per scene, ahead of the render")
     done = await frame_text.apply(story, chunks)
+    for ch in chunks:
+        if isinstance(ch, dict) and ch.get("frame_text") != frame_text.VERSION:
+            ch["frame_text_tried"] = frame_text.VERSION
     await set_story(script=story["script"])
     print(f"[pipeline] still texts prepared ahead of render for {story_id}: {len(done)} scene(s), "
           f"{n} re-join(s), cast reconciled in {len(fixed)}", flush=True)

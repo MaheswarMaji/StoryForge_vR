@@ -389,6 +389,10 @@ def test_still_texts_prepared_ahead_keep_the_approval(monkeypatch, tmp_path):
     assert asyncio.run(pipeline._prepare_frames("t1", story, set_story, setp)) is True
     assert pipeline._prepared(story) and not pipeline.frames_pending(story) and saved.get("script")
     assert asyncio.run(pipeline._prepare_frames("t1", story, set_story, setp)) is False  # nothing left to do
+    chunks[1].pop("frame_text")  # the writer could not do this scene: tried once, then not pending again
+    chunks[1]["frame_text_tried"] = frame_text.VERSION
+    assert not pipeline.frames_pending(story)
+    chunks[1]["frame_text"] = frame_text.VERSION
     (tmp_path / "frames" / "t1").mkdir(parents=True)
     (tmp_path / "frames" / "t1" / "00.png").write_bytes(b"x")
     chunks[0]["frame_text"] = "old"
