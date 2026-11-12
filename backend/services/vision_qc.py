@@ -20,6 +20,7 @@ import base64
 import hashlib
 import io
 import json
+import re
 import os
 from pathlib import Path
 
@@ -260,11 +261,41 @@ def head_type(text: str) -> str:
     return "human"
 
 
+# animals who are characters themselves (2026-11-12: Airavata, "male, 50 (elephant years), four tusks", counted as
+# human-headed → every scene with him failed "elephant head, bible has 0" and no redraw could pass)
+ANIMAL_NAMES = {"airavata": "elephant", "airavat": "elephant", "jatayu": "bird", "sampati": "bird",
+                "uchchaihshravas": "horse", "uchchaishravas": "horse", "nandi": "bull", "garuda": "bird"}
+
+
+_OBJECT_AFTER = (r"\s*(?:crest|buckle|emblem|motif|ornament|helmet|armlet|clasp|handle|hilt|staff|ring|shield|banner|"
+                 r"belt|brooch|pendant|carving|carvings|engraving|insignia|mace|throne|seal|amulet|earring|earrings|"
+                 r"pattern|design|crown|necklace|medallion|standard|flag|sceptre|scepter)")
+
+
 def character_head(c: dict) -> str:
-    """Head type a bible character is described with ("elephant head", "curved trunk", ... else human)."""
+    """Head type a bible character is described with ("elephant head", "curved trunk", ... else human), or the animal
+    the character IS: a known divine animal (Airavata, Garuda, Nandi …), a name ending in an animal word ("The Lion",
+    "Ashvamedha horse" — not "Hemu (Horse)" or "horse_trader"), or "(elephant years)". An ornament ("a lion-head
+    crest", "lion-face buckle") is not the character's head (Hemu was counted as lion-headed for his helmet crest)."""
     desc = str(c.get("description") or "").lower()
-    return next((k for k, ws in HEAD_TYPES.items() if any(f"{w} head" in desc or f"{w}-head" in desc or f"{w} face" in desc
-                                                         or (w == "trunk" and w in desc) for w in ws)), "human")
+    for k, ws in HEAD_TYPES.items():
+        for w in ws:
+            if w == "trunk":
+                if re.search(r"\btrunk\b", desc) and not re.search(r"\btrunks?\s+of\b|\btree trunk", desc):
+                    return k
+                continue
+            for m in re.finditer(rf"\b{w}[ -](?:head|face)(?:ed)?", desc):
+                if not re.match(_OBJECT_AFTER, desc[m.end():]):
+                    return k
+    name = re.sub(r"\(.*?\)", " ", str(c.get("name") or "")).lower()
+    words = re.findall(r"[a-z]+", name)
+    for w in words + re.findall(r"[a-z]+", str(c.get("id") or "").lower()):
+        if w in ANIMAL_NAMES:
+            return ANIMAL_NAMES[w]
+    for k, ws in HEAD_TYPES.items():
+        if (words and words[-1] in ws and words[-1] not in ("trunk", "beak")) or any(f"({w} years)" in desc for w in ws):
+            return k
+    return "human"
 
 
 def bible_head_counts(story: dict) -> dict:

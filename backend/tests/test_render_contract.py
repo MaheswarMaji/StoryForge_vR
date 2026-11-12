@@ -393,3 +393,15 @@ def test_still_texts_prepared_ahead_keep_the_approval(monkeypatch, tmp_path):
     (tmp_path / "frames" / "t1" / "00.png").write_bytes(b"x")
     chunks[0]["frame_text"] = "old"
     assert not pipeline.frames_pending(story)  # once drawing started, the render owns the texts
+
+
+def test_animal_characters_have_their_own_head():
+    from services.vision_qc import character_head as h
+    assert h({"name": "Airavata", "id": "airavata", "description": "male, 50 (elephant years), four tusks"}) == "elephant"
+    assert h({"name": "Garuda", "description": "golden wings"}) == "bird"
+    assert h({"name": "The Lion", "id": "lion_1", "description": "a tawny lion"}) == "lion"
+    assert h({"name": "Lord Ganesha", "description": "elephant head, pot belly"}) == "elephant"
+    # roles, riders and ornaments are not heads
+    assert h({"name": "Old Man Dev", "id": "horse_trader_1", "description": "Male, 60"}) == "human"
+    assert h({"name": "Hemu (Horse)", "id": "hemu_horse", "description": "a lion-head crest on his helmet"}) == "human"
+    assert h({"name": "Sage", "description": "sits by a tree trunk"}) == "human"
