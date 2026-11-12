@@ -234,6 +234,8 @@ async def learn(force: bool = False) -> dict:
         "niche — through better topics, titles, hooks and storytelling, never through clickbait that the video does "
         "not deliver, never through misinformation about the scriptures.\n\n"
         f"PER-VIDEO RESULTS ({len(rows)} videos, {total} views in total):\n{json.dumps(rows, ensure_ascii=False, default=str)}\n\n"
+        f"OWNER'S FIXED RULES (never contradict, never repeat them as your own rules): "
+        f"{json.dumps(old.get('owner_rules') or [], ensure_ascii=False)[:1500]}\n"
         f"CURRENT PLAYBOOK (v{old.get('version', 0)}): {json.dumps(old.get('rules') or [], ensure_ascii=False)[:3000]}\n"
         f"LAST EXPERIMENT: {json.dumps(old.get('experiment') or {}, ensure_ascii=False)}\n\n"
         "Compare the videos: which topics, title styles (language mix, question, emoji, length), hooks, lengths, upload "
@@ -275,10 +277,12 @@ async def prompt_block(areas: tuple) -> str:
     """The playbook rules for these areas as prompt text ('' when none)."""
     book = (await db.settings.find_one({"key": "channel_playbook"})) or {}
     rules = [r for r in book.get("rules") or [] if r.get("area") in areas]
+    owner = [r for r in book.get("owner_rules") or [] if r.get("area") in areas]
     exp = book.get("experiment") or {}
-    if not rules and not (exp.get("area") in areas):
+    if not rules and not owner and not (exp.get("area") in areas):
         return ""
-    lines = [f"- [{r['area']}, {r['confidence']} confidence] {r['rule']}" for r in rules]
+    lines = [f"- [{r['area']}, the owner's rule — always] {r['rule']}" for r in owner]
+    lines += [f"- [{r['area']}, {r['confidence']} confidence] {r['rule']}" for r in rules]
     if exp.get("area") in areas and exp.get("try"):
         lines.append(f"- [experiment] {exp['try']}")
     return ("\nCHANNEL LEARNINGS (from this channel's own YouTube results — follow the medium/high-confidence ones, lean "

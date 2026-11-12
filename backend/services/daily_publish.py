@@ -7,12 +7,16 @@ the job and reports the link or the error on Telegram; with nothing approved it 
 At most per_day uploads a day, and a video already on the channel is never uploaded again (2026-10-25: Garuda went up
 twice from two clicks). Settings: db.settings key "daily_publish".
 """
+import os
 import asyncio
 from datetime import datetime, timedelta, timezone
 
 from db import db
 
 IST = timezone(timedelta(hours=5, minutes=30))
+# the timer's time (owner 2026-11-12: 18:30 IST for two weeks, until 26 Nov — the channel's best video went up on an
+# evening; the channel playbook compares both times afterwards). Keep in step with storyforge-publish.timer.
+UPLOAD_TIME = os.environ.get("DAILY_UPLOAD_TIME", "18:30")
 DEFAULTS = {"enabled": True, "platform": "youtube", "publisher_id": "", "channel_ids": [], "per_day": 1}
 LABEL = "Daily upload"
 
@@ -75,7 +79,7 @@ async def tick(wait_min: int = 45) -> dict:
         waiting = [s async for s in db.stories.find({"status": "in_review", "media.quality.ok": True,
                                                      **({"channel_id": {"$in": cfg["channel_ids"]}} if cfg["channel_ids"] else {})},
                                                     {"title_english": 1, "title_hindi": 1, "metadata.title": 1}).sort("updated_at", -1).limit(5)]
-        _tg("📭 Daily upload (07:00): no approved video is waiting, so nothing went up today."
+        _tg(f"📭 Daily upload ({UPLOAD_TIME}): no approved video is waiting, so nothing went up today."
             + ("\nReady for your review:\n" + "\n".join(f"• {_title(s)}\n  {base}{s['_id']}" for s in waiting)
                if waiting else "\nNo finished video is waiting for review either."))
         return {"reason": "nothing approved", "awaiting_review": len(waiting)}
@@ -108,5 +112,5 @@ async def summary_line() -> str:
     q = await queue(cfg)
     review = await db.stories.count_documents({"status": "in_review", "media.quality.ok": True,
                                                **({"channel_id": {"$in": cfg["channel_ids"]}} if cfg["channel_ids"] else {})})
-    nxt = f"tomorrow 07:00: {_title(q[0])}" if q else "nothing approved for tomorrow 07:00"
+    nxt = f"next upload {UPLOAD_TIME}: {_title(q[0])}" if q else f"nothing approved for the next {UPLOAD_TIME} upload"
     return f"📢 Upload queue: {len(q)} approved ({nxt}); {review} passed video(s) waiting for your review."
