@@ -2099,7 +2099,7 @@ async def quality_gate(story_id: str, content_block: bool = False, allow_repair:
         print(f"[pipeline] quality gate unavailable: {str(e)[:200]}", flush=True)
         return {}
     media_ = story.get("media") or {}
-    upd = {"media.quality": {**rep, "checked_at": utcnow().isoformat()}}
+    upd = {"media.quality": {**rep, "checked_at": utcnow().isoformat()}, "media.improve_wanted": False}
     repairs = int(media_.get("auto_repairs") or 0)
     if rep["ok"]:
         if not content_block and story.get("status") in ("in_review", "needs_rework", "rendering"):
@@ -2116,6 +2116,22 @@ async def quality_gate(story_id: str, content_block: bool = False, allow_repair:
             print(f"[pipeline] quality gate failed for {story_id} ({rep['blocking']}) — auto-repair queued: {todo}", flush=True)
             return rep
         upd.update(status="needs_rework", stage=f"Quality gate failed: {why[:300]}")
+        # virality below the floor (owner 2026-11-12, option b): the improvement coach rewrites the weakest scenes, the
+        # changed scenes are re-made and the round is kept only if the score rises — at most 2 rounds, autopilot
+        # scripts only (an owner-supplied or locked script is never rewritten)
+        sc_ = story.get("script") or {}
+        if allow_repair and "viral_score" in (rep.get("blocking") or []) and story.get("autopilot") \
+                and not sc_.get("imported_verbatim") and not sc_.get("owner_locked") \
+                and len(story.get("improvements") or []) < 2:
+            # queued by the autopilot tick (services/autopilot._queue_improvement), never from here: this gate also runs
+            # INSIDE an improve job, where a second improve job for the same story would be refused
+            n_ = len(story.get("improvements") or []) + 1
+            upd["stage"] = (f"Virality {((sc_.get('viral_score') or {}).get('total'))}/100 below the floor — "
+                            f"improvement round {n_}/2 next")
+            upd["media.improve_wanted"] = True
+            await db.stories.update_one({"_id": story_id}, {"$set": upd})
+            print(f"[pipeline] quality gate {story_id}: virality below the floor — improvement round {n_} wanted", flush=True)
+            return rep
         # nothing automatic is left for this result: the owner hears it once, with the exact reasons (2026-11-12)
         sig = hashlib.sha1(json.dumps([rep.get("blocking"), rep.get("failed_scenes")], default=str).encode()).hexdigest()[:12]
         sweeps = int(story.get("rework_sweeps") or 0)

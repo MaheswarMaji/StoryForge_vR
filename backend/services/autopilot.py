@@ -147,6 +147,21 @@ async def verify_topic(topic: str) -> dict:
 REWORK_SKIP = ("Cancelled", "Withdrawn")
 
 
+async def _queue_improvement() -> bool:
+    """A finished video the gate marked improve_wanted (virality below the floor, owner 2026-11-12 option b) gets its
+    next improvement round (pipeline.improve_video: ≤2 rounds, kept only if the score rises)."""
+    from job_queue import enqueue
+    s = await db.stories.find_one({"autopilot": True, "status": "needs_rework", "hold": {"$ne": True},
+                                   "media.improve_wanted": True}, {"title_english": 1, "improvements": 1})
+    if not s or len(s.get("improvements") or []) >= 2:
+        return False
+    n = len(s.get("improvements") or []) + 1
+    await db.stories.update_one({"_id": s["_id"]}, {"$set": {"media.improve_wanted": False}})
+    jid = await enqueue("improve", s["_id"], f"Virality improvement {n}/2: {s.get('title_english') or s['_id']}")
+    print(f"[autopilot] virality improvement round {n} queued for {s['_id']}: {jid}", flush=True)
+    return bool(jid)
+
+
 async def _sweep_rework() -> bool:
     """One sweep (see tick). A script that failed for its script (Revati: duplicate lines) goes back for a fresh
     script instead. Returns True when a repair was queued."""
@@ -391,7 +406,7 @@ async def tick() -> dict:
     # normal repair rounds (every blocking check has its repair). At most MAX_REWORK_SWEEPS per video, 6 h apart.
     if not await db.jobs.count_documents({"type": {"$in": ["produce", "auto_repair", "restage", "improve"]},
                                           "status": {"$in": ["queued", "running"]}}):
-        if await _sweep_rework():
+        if await _queue_improvement() or await _sweep_rework():
             rendering += 1
     # a BACKGROUND series (owner 2026-11-07: "Kapila … if nothing else is at the queue of the GPU, let that get produced
     # in background") renders only while no other story is waiting; its parts keep their order (render_priority)

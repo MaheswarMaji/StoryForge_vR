@@ -639,3 +639,15 @@ def test_close_up_does_not_invite_bystanders():
                                  "visual": "the palace of illusions"})
     assert sd.allows_extras({"image_prompt": "Wide shot of the palace hall", "visual": "the palace hall"})
     assert sd.allows_extras({"image_prompt": "Close-up of the king", "crowd": True})
+
+
+def test_low_virality_gets_automatic_improvement_rounds():
+    import inspect
+    import pipeline
+    from services import autopilot
+    g = inspect.getsource(pipeline.quality_gate)
+    assert '"media.improve_wanted"' in g and "imported_verbatim" in g and "owner_locked" in g
+    assert 'enqueue("improve"' not in g  # never from inside the gate (it also runs inside an improve job)
+    q = inspect.getsource(autopilot._queue_improvement)
+    assert 'enqueue("improve"' in q and ">= 2" in q
+    assert "_queue_improvement()" in inspect.getsource(autopilot.tick)
