@@ -161,6 +161,8 @@ async def _queue_wanted_repair() -> bool:
         return False
     await db.stories.update_one({"_id": s["_id"]}, {"$unset": {"media.repair_wanted": ""}})
     jid = await enqueue("auto_repair", s["_id"], f"Auto-repair: {s.get('title_english') or s['_id']}", payload={"repair": plan})
+    if jid:
+        await db.jobs.update_one({"_id": jid}, {"$set": {"priority": -2}})  # before a long improvement round
     print(f"[autopilot] planned repair queued for {s['_id']}: {jid}", flush=True)
     return bool(jid)
 
@@ -433,10 +435,14 @@ async def tick() -> dict:
     # normal repair rounds (every blocking check has its repair). At most MAX_REWORK_SWEEPS per video, 6 h apart.
     # a free render slot with nothing waiting for it (2026-11-12: two slots, the GPU never waits on one job's CPU work)
     from job_queue import RENDER_SLOTS
+    # a repair the gate already planned (usually minutes of work) is queued at once, ahead of other repairs —
+    # Satrujit's punctuation fix waited all night behind a queued virality round (2026-11-13)
+    if await _queue_wanted_repair():
+        rendering += 1
     # one repair waits at a time; it is claimed before any queued new render (job_queue.PRIORITY)
     if not await db.jobs.count_documents({"type": {"$in": ["auto_repair", "improve"]}, "status": "queued"}) \
             and await db.jobs.count_documents({"type": {"$in": ["auto_repair", "improve"]}, "status": "running"}) < RENDER_SLOTS:
-        if await _queue_wanted_repair() or await _queue_improvement() or await _sweep_rework():
+        if await _queue_improvement() or await _sweep_rework():
             rendering += 1
     # a BACKGROUND series (owner 2026-11-07: "Kapila … if nothing else is at the queue of the GPU, let that get produced
     # in background") renders only while no other story is waiting; its parts keep their order (render_priority)
