@@ -85,6 +85,31 @@ async def _mark_exhausted(err: str):
 JUDGE_SESSIONS = {"story-flow", "virality-critic"}
 
 
+# Google's free tier (measured 2026-11-12 from its 429 details): 20 requests per day per PROJECT per MODEL
+# (GenerateRequestsPerDayPerProjectPerModel-FreeTier), i.e. ~60/day per key with 3 models. Counted per request here —
+# the old per-call counter could not see retries, timeouts or which model was used up.
+PER_MODEL_DAY = int(os.environ.get("GEMINI_PER_MODEL_DAY", "20"))
+
+
+def _key_id(key: str) -> str:
+    import hashlib
+    return hashlib.sha256(key.encode()).hexdigest()[:8]
+
+
+async def _requests_used() -> dict:
+    doc = await db.settings.find_one({"key": "gemini_requests"}) or {}
+    return (doc.get("days") or {}).get(_quota_day()) or {}
+
+
+async def _count_request(kid: str, model: str, spent: bool = False):
+    day = _quota_day()
+    f = f"days.{day}.{kid}:{model.replace('.', '_')}"
+    if spent:
+        await db.settings.update_one({"key": "gemini_requests"}, {"$max": {f: PER_MODEL_DAY}}, upsert=True)
+    else:
+        await db.settings.update_one({"key": "gemini_requests"}, {"$inc": {f: 1}}, upsert=True)
+
+
 async def _gemini(system: str, prompt: str, images: list = None, temperature: float = 0.4) -> dict:
     from services import gemini
     if not gemini.gemini_key():
@@ -101,16 +126,30 @@ async def _gemini(system: str, prompt: str, images: list = None, temperature: fl
         # several free keys (2026-11-07): a key whose every model answers 429 has used its daily quota → the next key
         while gemini.gemini_key():
             key = gemini.gemini_key()
+            used = await _requests_used()
+            kid = _key_id(key)
+            models = [m for m in gemini.TEXT_MODELS if used.get(f"{kid}:{m.replace('.', '_')}", 0) < PER_MODEL_DAY]
+            if not models:  # every model of this key has had its 20 requests today (Google's free-tier unit)
+                gemini.mark_key_spent(key)
+                continue
             for round_ in range(2):  # one retry round: 503 "high demand" / a per-minute 429 is usually gone soon
                 statuses, daily = [], []
-                for model in gemini.TEXT_MODELS:
-                    r = await c.post(f"{gemini.BASE}/models/{model}:generateContent?key={key}", json=body)
+                for model in models:
+                    try:
+                        r = await c.post(f"{gemini.BASE}/models/{model}:generateContent?key={key}", json=body)
+                    except httpx.TimeoutException:
+                        # Google usually finishes and COUNTS a request the client gave up on: never re-sent
+                        await _count_request(kid, model)
+                        raise RuntimeError(f"{model}: read timeout (request counted, not retried)")
                     if r.status_code == 200:
+                        await _count_request(kid, model)
                         txt = "".join(p.get("text", "") for p in r.json()["candidates"][0]["content"]["parts"])
                         from services.llm import parse_json
                         return parse_json(txt)
                     statuses.append(r.status_code)
                     daily.append(r.status_code == 429 and any(k in r.text for k in ("PerDay", "per day", "perDay")))
+                    if daily[-1]:
+                        await _count_request(kid, model, spent=True)  # this model's 20 are gone for today
                     last = f"{model}: {r.status_code} {r.text[:120]}".replace(key, "<key>")
                     if r.status_code in (401, 403):
                         break
@@ -167,10 +206,10 @@ async def _paced_gemini(system: str, prompt: str, images: list = None, temperatu
                 break  # the daily quota is gone: retries would only be refused (and counted)
             # transient network errors are retried too: the Tailscale resolver drops lookups now and then
             # ("Name or service not known" ×8 on 2026-10-22)
-            if not any(c in f"{type(e).__name__} {e}" for c in ("429", "503", "500", "high demand", "RESOURCE_EXHAUSTED",
-                                                               "Name or service not known", "Temporary failure",
-                                                               "ConnectError", "ConnectTimeout", "ReadTimeout")):
-                break
+            if "not retried" in str(e) or not any(c in f"{type(e).__name__} {e}" for c in (
+                    "429", "503", "500", "high demand", "RESOURCE_EXHAUSTED", "Name or service not known",
+                    "Temporary failure", "ConnectError", "ConnectTimeout")):
+                break  # a read timeout is NOT retried: Google already counted it
     raise RuntimeError(str(last)[:300])
 
 

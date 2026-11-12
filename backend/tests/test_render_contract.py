@@ -734,3 +734,78 @@ def test_playbook_reaches_topic_script_and_title_prompts():
     assert "channel_learning.prompt_block" in inspect.getsource(script_staged.write)
     assert "channel_learning.prompt_block" in inspect.getsource(autopilot._plan_topics)
     assert "channel_learning.spawn()" in inspect.getsource(autopilot.tick)
+
+
+def test_gemini_counts_requests_and_never_resends_a_timeout(monkeypatch):
+    import asyncio
+    import httpx
+    import pytest
+    from services import director, gemini
+    counted, posts = [], []
+
+    async def used():
+        return {}
+
+    async def count(kid, model, spent=False):
+        counted.append((model, spent))
+
+    class FakeClient:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, json=None):
+            posts.append(url)
+            raise httpx.ReadTimeout("slow")
+    monkeypatch.setattr(director, "_requests_used", used)
+    monkeypatch.setattr(director, "_count_request", count)
+    monkeypatch.setattr(director.httpx, "AsyncClient", FakeClient)
+    monkeypatch.setattr(gemini, "gemini_key", lambda: "k1")
+    with pytest.raises(RuntimeError) as e:
+        asyncio.run(director._gemini("s", "p"))
+    assert "not retried" in str(e.value) and len(posts) == 1 and counted == [(gemini.TEXT_MODELS[0], False)]
+
+
+def test_a_used_up_model_is_skipped(monkeypatch):
+    import asyncio
+    from services import director, gemini
+    kid = director._key_id("k1")
+    m0 = gemini.TEXT_MODELS[0].replace(".", "_")
+
+    async def used():
+        return {f"{kid}:{m0}": director.PER_MODEL_DAY}
+    posts = []
+
+    class R:
+        status_code = 200
+
+        def json(self):
+            return {"candidates": [{"content": {"parts": [{"text": "{\"ok\": 1}"}]}}]}
+
+    class FakeClient:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, json=None):
+            posts.append(url)
+            return R()
+
+    async def count(*a, **k):
+        pass
+    monkeypatch.setattr(director, "_requests_used", used)
+    monkeypatch.setattr(director, "_count_request", count)
+    monkeypatch.setattr(director.httpx, "AsyncClient", FakeClient)
+    monkeypatch.setattr(gemini, "gemini_key", lambda: "k1")
+    assert asyncio.run(director._gemini("s", "p")) == {"ok": 1}
+    assert gemini.TEXT_MODELS[0] not in posts[0] and gemini.TEXT_MODELS[1] in posts[0]
