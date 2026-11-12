@@ -100,15 +100,22 @@ async def background_allowed() -> bool:
 
 
 RENDER_JOBS = ["produce", "auto_repair", "improve", "restage"]
+RENDER_SLOTS = int(os.environ.get("RENDER_SLOTS", "2"))
 _CLAIM_LOCK = asyncio.Lock()
 
 
 async def _claim_next(idx: int):
     query = {"status": "queued"}
-    # one render at a time (owner 2026-10-23), enforced here: the autopilot's backlog alone did not cover renders
-    # queued by hand — 2026-10-26 Yayati and Savitri both started after a restart
-    if await db.jobs.count_documents({"type": {"$in": RENDER_JOBS}, "status": "running"}, limit=1):
+    # RENDER_SLOTS renders at a time (owner 2026-11-12: "do not keep gpu on hold ever" — was one, and a render's CPU
+    # phases (script checks, narration, stitching, the final gate, a voice-only repair) held the only slot while the GPU
+    # stood idle). Every GPU user — stills, clips, repairs, asset portraits, vision QC — takes studio_local's one GPU
+    # lock, so two renders never draw at the same moment; one draws while the other works on the CPU. Never two
+    # renders of the same story.
+    running = [j["ref_id"] async for j in db.jobs.find({"type": {"$in": RENDER_JOBS}, "status": "running"}, {"ref_id": 1})]
+    if len(running) >= RENDER_SLOTS:
         query["type"] = {"$nin": RENDER_JOBS}
+    elif running:
+        query["$nor"] = [{"type": {"$in": RENDER_JOBS}, "ref_id": {"$in": running}}]
     lock = await production_locked()
     if lock:
         # an owner-approved acceptance render may pass the lock (production_lock.allow = [story ids])

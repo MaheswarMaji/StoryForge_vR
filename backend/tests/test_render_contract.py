@@ -651,3 +651,10 @@ def test_low_virality_gets_automatic_improvement_rounds():
     q = inspect.getsource(autopilot._queue_improvement)
     assert 'enqueue("improve"' in q and ">= 2" in q
     assert "_queue_improvement()" in inspect.getsource(autopilot.tick)
+
+
+def test_two_render_slots_never_the_same_story():
+    import inspect
+    import job_queue
+    src = inspect.getsource(job_queue._claim_next)
+    assert job_queue.RENDER_SLOTS >= 2 and "len(running) >= RENDER_SLOTS" in src and '"$nor"' in src

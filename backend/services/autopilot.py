@@ -404,8 +404,11 @@ async def tick() -> dict:
     # when no render is queued or running, the stuck video closest to done (fewest failing scenes) gets a sweep — its
     # failing scenes are re-checked with the current checks first (checker errors clear without a redraw), then the
     # normal repair rounds (every blocking check has its repair). At most MAX_REWORK_SWEEPS per video, 6 h apart.
-    if not await db.jobs.count_documents({"type": {"$in": ["produce", "auto_repair", "restage", "improve"]},
-                                          "status": {"$in": ["queued", "running"]}}):
+    # a free render slot with nothing waiting for it (2026-11-12: two slots, the GPU never waits on one job's CPU work)
+    from job_queue import RENDER_SLOTS
+    render_types = ["produce", "auto_repair", "restage", "improve"]
+    if not await db.jobs.count_documents({"type": {"$in": render_types}, "status": "queued"}) \
+            and await db.jobs.count_documents({"type": {"$in": render_types}, "status": "running"}) < RENDER_SLOTS:
         if await _queue_improvement() or await _sweep_rework():
             rendering += 1
     # a BACKGROUND series (owner 2026-11-07: "Kapila … if nothing else is at the queue of the GPU, let that get produced
