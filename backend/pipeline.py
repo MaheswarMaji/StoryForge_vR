@@ -1871,7 +1871,7 @@ REGEN_KINDS = {"script", "voice", "visual", "all", "motion", "edit"}
 
 
 async def regenerate_segment(story_id: str, index: int, setp, kind: str = "all", notes: str = "", payload: dict = None,
-                             gate: bool = True):
+                             gate: bool = True, fresh: bool = False):
     """Re-make one scene. kinds: script | voice | visual | all, and the director's
       motion — keep the approved still, re-animate it (notes = optional motion direction; always a NEW take)
       edit   — image edit of the approved still (payload op: edit | background | relight | inpaint), then character QC and
@@ -1949,16 +1949,38 @@ async def regenerate_segment(story_id: str, index: int, setp, kind: str = "all",
             "Clear subject and readable facial expressions, natural anatomy and hands, strong foreground/midground/background separation, "
             "coherent lighting, rich material detail, cinematic composition, no text, no watermark. Do not redesign identity, clothing, palette, or medium."
         )
-        gen_ctx = generation_context.get()
-        if gen_ctx.get("job_id"):  # tells the Studio worker to make a new revision (with these comments)
-            gen_ctx["regenerate"], gen_ctx["feedback"] = index, notes
-        try:
-            res = await router.image(visual_prompt, frame, ref_image=char_path if char_path.exists() else None,
-                                     session=f"frame-{aid}-{index}-r", query_hint=chunk.get("visual"),
-                                     require_reference=True, quality_required=True, segment_index=index)
-        finally:
-            gen_ctx.pop("regenerate", None)
-            gen_ctx.pop("feedback", None)
+        res = {}
+        if fresh:
+            # a repair after a failed check draws the scene ANEW from the cast portraits (2026-11-12): the studio's
+            # stills revision always attaches the failed picture as a reference with "preserve all unmentioned
+            # requirements", so the elephant / crowd / duplicate it was meant to remove came back in the redraw
+            from services import studio_repair
+            ids = chunk.get("cast") or []
+            cast_chars = [c for c in story.get("characters") or [] if c.get("id") in ids]
+            refs = [studio_repair.portrait(aid, c.get("id"), story) for c in cast_chars]
+            if cast_chars and all(refs) and studio_repair.available():
+                try:
+                    seed = int(time.time()) % 90000 + 31 * index
+                    img = await studio_repair.scene(aid, index, refs, _repair_prompts(ctx, index, chunk, cast_chars),
+                                                    seed=seed)
+                    await _apply_repair(ctx, index, frame, img)
+                    res = {"provider": "studio_repair_fresh"}
+                    print(f"[pipeline] scene {index + 1} of {aid}: fresh redraw from the cast portraits (no old picture)",
+                          flush=True)
+                except Exception as e:
+                    print(f"[pipeline] fresh redraw of scene {index + 1} failed, studio revision instead: {str(e)[:160]}",
+                          flush=True)
+        if not res:
+            gen_ctx = generation_context.get()
+            if gen_ctx.get("job_id"):  # tells the Studio worker to make a new revision (with these comments)
+                gen_ctx["regenerate"], gen_ctx["feedback"] = index, notes
+            try:
+                res = await router.image(visual_prompt, frame, ref_image=char_path if char_path.exists() else None,
+                                         session=f"frame-{aid}-{index}-r", query_hint=chunk.get("visual"),
+                                         require_reference=True, quality_required=True, segment_index=index)
+            finally:
+                gen_ctx.pop("regenerate", None)
+                gen_ctx.pop("feedback", None)
         if res.get("provider") not in ("procedural",):
             await _save_cost(story_id, "image", media.IMAGE_PRICE)
 
@@ -2137,7 +2159,7 @@ async def auto_repair(story_id: str, setp, repair: dict):
             # 240 s limit) for an edit plan; under CPU load it timed out on every failing scene of Neelkanth, Upamanyu
             # and Indra (11-09, 11-11), the FAILED decision stays cached, and no scene was redrawn. Empty notes = the
             # studio's deterministic fresh composition, which needs no model.
-            await regenerate_segment(story_id, i, setp, kind=kind, notes="", gate=False)
+            await regenerate_segment(story_id, i, setp, kind=kind, notes="", gate=False, fresh=kind in ("visual", "all"))
             if before and frame.exists() and hashlib.sha1(frame.read_bytes()).hexdigest() == before:
                 unchanged[i + 1] = "the redraw returned the same picture"
         except Exception as e:

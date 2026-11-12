@@ -518,7 +518,7 @@ def test_repair_that_changes_no_picture_is_reported(monkeypatch, tmp_path):
     async def load(_):
         return story
 
-    async def regen(sid, i, setp, kind, notes, gate):
+    async def regen(sid, i, setp, kind, notes, gate, **kw):
         if i == 1:
             (tmp_path / "frames" / "s" / "01.png").write_bytes(b"new")
 
@@ -565,7 +565,7 @@ def test_owner_edited_scene_is_never_redrawn_by_a_repair(monkeypatch, tmp_path):
     async def load(_):
         return story
 
-    async def regen(sid, i, setp, kind, notes, gate):
+    async def regen(sid, i, setp, kind, notes, gate, **kw):
         done.append((i, kind))
 
     async def gate(*a, **k):
@@ -579,3 +579,12 @@ def test_owner_edited_scene_is_never_redrawn_by_a_repair(monkeypatch, tmp_path):
     monkeypatch.setattr(pipeline, "quality_gate", gate)
     asyncio.run(pipeline.auto_repair("s", setp, {"visual": [0, 1]}))
     assert done == [(1, "visual")]
+
+
+def test_auto_repair_redraws_fresh_without_the_failed_picture():
+    import inspect
+    import pipeline
+    a = inspect.getsource(pipeline.auto_repair)
+    assert 'fresh=kind in ("visual", "all")' in a
+    r = inspect.getsource(pipeline.regenerate_segment)
+    assert "studio_repair.scene(aid, index, refs, _repair_prompts" in r
