@@ -733,6 +733,15 @@ HEAD_REPAIRS = int(os.environ.get("FRAME_QC_HEAD_REPAIRS", "1"))  # 2026-10-21: 
 SCENE_RERENDERS = int(os.environ.get("FRAME_QC_SCENE_RERENDERS", "3"))
 
 
+def _clause_cut(text: str, limit: int) -> str:
+    """At most `limit` characters, cut at the last clause boundary — never mid-word ("lower left ha", 2026-11-12)."""
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    k = max(cut.rfind(","), cut.rfind(";"), cut.rfind("."))
+    return (cut[:k] if k > limit // 2 else cut.rsplit(" ", 1)[0]).rstrip(" ,;")
+
+
 def _fix_lines(chunk, cast_chars: list, issues: list) -> str:
     """What the previous picture got wrong, said as what the new one must be (2026-11-12: the redraws were never told
     the defect; positive wording, no animal words — naming them invites them)."""
@@ -776,7 +785,7 @@ def _repair_prompts(ctx, i, chunk, cast_chars: list, issues: list = None) -> str
                  "overlapping, each figure fully visible.")
     return (f"{style}\nCreate ONE full-frame scene. The reference images are, in order: {order}. Each reference shows ONE "
             "character: copy each character's face, costume and proportions ONLY from its own reference, never from another.\n"
-            + "\n".join(f"{c.get('name')}: {str(c.get('description', ''))[:400]} {vision_qc.identity_anchor(story, c)}."
+            + "\n".join(f"{c.get('name')}: {_clause_cut(str(c.get('description', '')), 400)} {vision_qc.identity_anchor(story, c)}."
                          for c in cast_chars)
             + f"\n{heads}\n{where} "
             # a crowd the scene asks for is drawn small and distant — "Nobody else" here fought the scene text on every
@@ -794,7 +803,7 @@ def _safe_prompt(ctx, chunk, c: dict) -> str:
     # only the emotion: the scene text brought its runners and crowds back into the safe shot (bench scene 8)
     mood = re.sub(r"[^\w ,-]", "", str(chunk.get("emotion") or "intense"))[:40]
     return (f"{ctx['style']}\nMedium close-up of {c.get('name')} alone, from the chest up, one single figure in one "
-            f"single image: {str(c.get('description', ''))[:300]} {vision_qc.identity_anchor(ctx['story'], c)}. "
+            f"single image: {_clause_cut(str(c.get('description', '')), 300)} {vision_qc.identity_anchor(ctx['story'], c)}. "
             f"Expression: {mood}. Plain softly lit background. Nobody else in the picture, no second copy, no panels.")
 
 
@@ -928,7 +937,7 @@ async def frame_gate(ctx, i, chunk, frame: Path, setp=None, repair: bool = True)
                     step = f"head repair: {where['character'].get('name')}"
                     await say(f"character QC — repairing {where['character'].get('name')}'s head ({heads}/{HEAD_REPAIRS})")
                     c = where["character"]
-                    prompt = (f"{ctx['style']}. Close-up detail of {c.get('name')}: {str(c.get('description', ''))[:400]} "
+                    prompt = (f"{ctx['style']}. Close-up detail of {c.get('name')}: {_clause_cut(str(c.get('description', '')), 400)} "
                               f"{vision_qc.identity_anchor(story, c)}. Keep the pose, hair, headwear, lighting and painting "
                               "style; blend seamlessly with the surrounding image.")
                     img = await studio_repair.head(aid, i, frame, where["box"], ref, prompt, seed=1000 * heads + i)
@@ -1047,7 +1056,7 @@ async def _stage_gate(ctx, i, chunk, frame: Path, say, actions, repair: bool = T
         w, h = x1 - x0, y1 - y0
         box = [x0 - 0.35 * w, y0 - 0.6 * h, x1 + 0.35 * w, y1 + 0.7 * h]  # the head with its hair and beard
         old = stage_check.stage(c) == "old"
-        prompt = (f"{ctx['style']}. Close-up detail of {c.get('name')}: {str(c.get('description', ''))[:400]}. "
+        prompt = (f"{ctx['style']}. Close-up detail of {c.get('name')}: {_clause_cut(str(c.get('description', '')), 400)}. "
                   + ("Completely white hair, white beard and white moustache, an old face — no black hair anywhere. "
                      if old else "Young face with dark hair, no grey or white hair. ")
                   + "Keep the pose, headwear, lighting and painting style; blend seamlessly with the surrounding image.")

@@ -622,3 +622,12 @@ def test_redraw_prompt_names_the_fix_positively():
     assert "exactly 2 figures" in line and "Lakshmi" in line and "elephant" not in line.lower()
     assert pipeline._fix_lines({}, cast, []) == ""
     assert "close-up" in pipeline._fix_lines({"image_prompt": "Close-up of the sage"}, cast[:1], ["Sage appears 7 times"])
+
+
+def test_descriptions_are_cut_at_a_clause_not_mid_word():
+    import pipeline
+    v = ("Vishnu: human face, blue skin, tall golden crown, yellow silk dhoti, exactly four arms: upper right hand a spinning "
+         "discus, upper left hand a white conch, lower right hand a golden mace, lower left hand a pink lotus; Kaustubha")
+    out = pipeline._clause_cut(v, 150)
+    assert len(out) <= 150 and v.startswith(out) and not out.endswith((",", " ")) and out.split()[-1] in v.split(", ")[-3] + " conch mace discus dhoti"
+    assert pipeline._clause_cut("short text", 150) == "short text"
