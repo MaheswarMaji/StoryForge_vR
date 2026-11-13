@@ -57,6 +57,16 @@ def analyse(story: dict) -> dict:
     # every scene clip: its picture covers its narration (the 2026-10-20 "freeze" bug)
     clips = sorted((MEDIA_ROOT / "clips" / sid).glob("[0-9][0-9].mp4"))
     short = [p.stem for p in clips if (lambda d: d.get("video", 0) < d.get("audio", 0) - 0.6)(_streams(p))]
+    # a clip whose narration is missing (Pramati scene 13, 2026-11-13: the clip's audio track silent for all 8.8 s, a
+    # 3.8 s hole in the final) — re-voiced onto the same picture by the repair
+    mute = []
+    for p in clips:
+        cd = max(_streams(p).values() or [0])
+        spans = _spans(_detect(p, af="silencedetect=n=-45dB:d=1.5"), "silence_start", "silence_end")
+        # silent from the first moment and for most of the clip — a short line ending early (Satrujit's 6 s scenes
+        # with 2 s of narration) still starts with the voice
+        if cd and spans and spans[0][0] < 0.3 and sum(b - a for a, b in spans) > 0.6 * cd:
+            mute.append(int(p.stem))
     checks.append(_check("scene_clips", len(clips) >= len(chunks) and not short,
                          f"{len(clips)}/{len(chunks)} clips" + (f", picture shorter than narration in {short}" if short else "")))
     # frozen picture: freezes longer than 3 s inside the narrated part (end card excluded)
@@ -107,9 +117,12 @@ def analyse(story: dict) -> dict:
         return bool(v.get("heard")) and i < len(chunks_) and \
             _vqc.skeleton_ratio(str(chunks_[i].get("voiceover") or ""), v["heard"]) >= _vqc.SKELETON_MIN
     vbad = sorted(int(k) + 1 for k, v in vq.items() if not v.get("ok", True) and not _spelling_only(k, v))
+    checks.append(_check("narration_in_clips", not mute, f"scenes {[i + 1 for i in mute]} have no narration in their clip"
+                         if mute else "every clip carries its narration"))
     vskip = sorted(int(k) + 1 for k, v in vq.items() if v.get("skipped"))
     checks.append(_check("narration_qc", not vbad, f"unintelligible narration in scenes {vbad}" if vbad
                          else (f"{len(vq) - len(vskip)} scenes intelligible" if vq else "not recorded")))
+    vbad = sorted(set(vbad) | {i + 1 for i in mute})  # re-voiced by the repair (after the narration_qc verdict)
     if vq:  # a skipped check is not a pass (2026-10-22)
         checks.append(_check("narration_qc_ran", not vskip, f"narration QC skipped on scenes {vskip}" if vskip else "ran on every scene"))
     # one narrator engine per video (2026-10-26: Edge was unreachable for one scene of Yayati and the router fell back to

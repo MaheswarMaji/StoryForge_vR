@@ -872,3 +872,10 @@ def test_changed_scene_is_redrawn_alone_and_a_revert_remakes_it(tmp_path, monkey
     assert "studio_repair.scene" in inspect.getsource(pipeline._ai_frame)
     src = inspect.getsource(pipeline.improve_video)
     assert src.index("_invalidate_caches(story_id, changed)", src.index("if not accepted")) > src.index("if not accepted")
+
+
+def test_clip_without_narration_is_re_voiced():
+    import inspect
+    from services import video_qc
+    src = inspect.getsource(video_qc.analyse)
+    assert '"narration_in_clips"' in src and "spans[0][0] < 0.3" in src and "| {i + 1 for i in mute}" in src
