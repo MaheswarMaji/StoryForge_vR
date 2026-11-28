@@ -377,6 +377,9 @@ function PublishPanel({ story, busy, onPublish }) {
         {story.publish?.instagram?.url && (
           <a data-testid="published-instagram-link" href={story.publish.instagram.url} target="_blank" rel="noreferrer" className="mt-1 block text-xs text-emerald-300 underline">Published on Instagram: {story.publish.instagram.url}</a>
         )}
+        {story.publish?.facebook?.url && (
+          <a data-testid="published-facebook-link" href={story.publish.facebook.url} target="_blank" rel="noreferrer" className="mt-1 block text-xs text-emerald-300 underline">Published on Facebook: {story.publish.facebook.url}</a>
+        )}
       </div>
       <div className="flex flex-wrap gap-3">
         <Button data-testid="publish-youtube-button" disabled={busy} className="bg-red-600 font-semibold text-white hover:bg-red-500" onClick={() => onPublish("youtube")}>
@@ -384,6 +387,9 @@ function PublishPanel({ story, busy, onPublish }) {
         </Button>
         <Button data-testid="publish-instagram-button" disabled={busy} className="bg-fuchsia-600 font-semibold text-white hover:bg-fuchsia-500" onClick={() => onPublish("instagram")}>
           Upload to Instagram Reels
+        </Button>
+        <Button data-testid="publish-facebook-button" disabled={busy} className="bg-blue-600 font-semibold text-white hover:bg-blue-500" onClick={() => onPublish("facebook")}>
+          Upload to Facebook
         </Button>
       </div>
     </div>
@@ -525,7 +531,7 @@ export default function StoryDetailPage() {
   });
   const improve = () => act(() => api.post(`/stories/${id}/improve`).then(() => toast.success("Improvement Coach queued — targeted edits, kept only if the score improves")));
   const stopRender = () => act(() => api.post(`/stories/${id}/stop`).then(() => toast.success("Render stopped — completed segments are kept")));
-  const publish = (platform) => act(() => api.post(`/stories/${id}/publish`, { platform }).then(() => toast.success(platform === "youtube" ? "YouTube upload queued" : "Instagram Reels upload queued")));
+  const publish = (platform) => act(() => api.post(`/stories/${id}/publish`, { platform }).then(() => toast.success({ youtube: "YouTube upload queued", instagram: "Instagram Reels upload queued", facebook: "Facebook upload queued" }[platform])));
 
   const saveScript = () => act(async () => {
     const chunkEdits = Object.entries(drafts).map(([i, d]) => ({ index: Number(i), ...d }));

@@ -1082,14 +1082,14 @@ async def batch_produce(body: BatchBody, request: Request):
 
 # ---------- publishing ----------
 class PublishBody(BaseModel):
-    platform: str  # youtube | instagram
+    platform: str  # youtube | instagram | facebook
 
 
 @router.post("/stories/{story_id}/publish")
 async def publish_story(story_id: str, body: PublishBody, request: Request):
     story = await _owned_story(request, story_id)
-    if body.platform not in ("youtube", "instagram"):
-        raise HTTPException(400, "platform must be youtube|instagram")
+    if body.platform not in ("youtube", "instagram", "facebook"):
+        raise HTTPException(400, "platform must be youtube|instagram|facebook")
     from services import social_accounts
     status = social_accounts.public(await social_accounts.load(story.get("owner_id") or ""))
     if not status[body.platform]["connected"]:
@@ -1101,7 +1101,7 @@ async def publish_story(story_id: str, body: PublishBody, request: Request):
 
 
 def platform_label(p):
-    return {"youtube": "YouTube", "instagram": "Instagram Reels"}.get(p, p)
+    return {"youtube": "YouTube", "instagram": "Instagram Reels", "facebook": "Facebook Page"}.get(p, p)
 
 
 @router.get("/social/credentials")
@@ -1301,6 +1301,52 @@ async def delete_ig_settings(request: Request):
     return {"connected": False}
 
 
+@router.get("/settings/facebook")
+async def get_fb_settings(request: Request):
+    """The signed-in account's own Facebook Page link (the Page linked to its Instagram account)."""
+    from services import social, social_accounts
+    doc = await social_accounts.load(await _require_uid(request))
+    out = social_accounts.public(doc)["facebook"]
+    if out["connected"]:
+        fb = doc["facebook"]
+        try:
+            out["page_name"] = await asyncio.to_thread(social.fb_validate, fb["page_id"], fb["page_token"])
+        except Exception as e:
+            out["error"] = f"token check failed: {str(e)[:140]}"
+    out["required_permissions"] = list(social.FB_PAGE_SCOPES)
+    return out
+
+
+class FacebookCredsBody(BaseModel):
+    access_token: str = ""   # empty → reuse the Instagram token (same Meta login)
+    page_id: str = ""        # empty → the Page linked to the connected Instagram account
+
+
+@router.put("/settings/facebook")
+async def save_fb_settings(body: FacebookCredsBody, request: Request):
+    from services import social, social_accounts
+    owner = await _require_uid(request)
+    doc = await social_accounts.load(owner)
+    ig = doc.get("instagram") or {}
+    token = body.access_token.strip() or ig.get("access_token", "")
+    if not token:
+        raise HTTPException(400, "paste a Facebook access token (or connect Instagram first to reuse its token)")
+    try:
+        page = await asyncio.to_thread(social.fb_find_page, token, ig.get("user_id", ""), body.page_id.strip())
+        name = await asyncio.to_thread(social.fb_validate, page["page_id"], page["page_token"])
+    except Exception as e:
+        raise HTTPException(400, f"Facebook: {str(e)[:300]}")
+    await social_accounts.save_facebook(owner, page["page_id"], page["page_token"], name or page["name"])
+    return {"connected": True, "page_id": page["page_id"], "page_name": name or page["name"]}
+
+
+@router.delete("/settings/facebook")
+async def delete_fb_settings(request: Request):
+    from services import social_accounts
+    await social_accounts.clear(await _require_uid(request), "facebook")
+    return {"connected": False}
+
+
 # ---------- news desk ----------
 @router.post("/news/fetch")
 async def news_fetch():
@@ -1406,8 +1452,8 @@ async def publish_shared(story_id: str, body: PublishBody, request: Request):
                                    "status": {"$in": ["approved", "published"]}}, {"_id": 1})
     if not s:
         raise HTTPException(404, "video not found or not approved")
-    if body.platform not in ("youtube", "instagram"):
-        raise HTTPException(400, "platform must be youtube|instagram")
+    if body.platform not in ("youtube", "instagram", "facebook"):
+        raise HTTPException(400, "platform must be youtube|instagram|facebook")
     if not social_accounts.public(await social_accounts.load(uid))[body.platform]["connected"]:
         raise HTTPException(400, f"Connect your {platform_label(body.platform)} account in Settings → Integrations first")
     job_id = await enqueue("publish", story_id, f"Publish (shared) to {platform_label(body.platform)}",

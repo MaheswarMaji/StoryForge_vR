@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import { Film, Instagram, Loader2, Youtube } from "lucide-react";
+import { Facebook, Film, Instagram, Loader2, Youtube } from "lucide-react";
 import { api } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { toast } from "sonner";
@@ -21,7 +21,7 @@ export default function SharedPage() {
     setBusy(`${id}:${platform}`);
     try {
       await api.post(`/shared/videos/${id}/publish`, { platform });
-      toast.success(`Queued for your ${platform === "youtube" ? "YouTube channel" : "Instagram"}`);
+      toast.success(`Queued for your ${{ youtube: "YouTube channel", instagram: "Instagram", facebook: "Facebook Page" }[platform]}`);
       load();
     } catch (e) {
       toast.error(e?.response?.data?.detail || "Publish failed");
@@ -57,14 +57,14 @@ export default function SharedPage() {
                   <div className="text-sm font-semibold text-slate-100">{v.title}</div>
                   <div className="text-xs text-slate-500">{mmss(v.duration_sec)}{v.aspect ? ` · ${v.aspect}` : ""}</div>
                   <div className="flex flex-wrap gap-2">
-                    {["youtube", "instagram"].map((p) => {
+                    {["youtube", "instagram", "facebook"].map((p) => {
                       const done = v.published?.[p];
-                      const Icon = p === "youtube" ? Youtube : Instagram;
+                      const Icon = { youtube: Youtube, instagram: Instagram, facebook: Facebook }[p];
                       return (
                         <Button key={p} size="sm" variant="outline" disabled={!!busy || !!done} onClick={() => publish(v.id, p)}
-                          className={p === "youtube" ? "border-red-500/40 text-red-300 hover:bg-red-500/10" : "border-pink-500/40 text-pink-300 hover:bg-pink-500/10"}>
+                          className={{ youtube: "border-red-500/40 text-red-300 hover:bg-red-500/10", instagram: "border-pink-500/40 text-pink-300 hover:bg-pink-500/10", facebook: "border-blue-500/40 text-blue-300 hover:bg-blue-500/10" }[p]}>
                           {busy === `${v.id}:${p}` ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Icon className="mr-1.5 h-3.5 w-3.5" />}
-                          {done ? "Published" : p === "youtube" ? "Publish to my YouTube" : "Publish to my Instagram"}
+                          {done ? "Published" : { youtube: "Publish to my YouTube", instagram: "Publish to my Instagram", facebook: "Publish to my Facebook" }[p]}
                         </Button>
                       );
                     })}

@@ -1,4 +1,4 @@
-"""Per-account YouTube channel + Instagram account links.
+"""Per-account YouTube channel + Instagram account + Facebook Page links.
 
 Each StoryForge account links its OWN channel/account; credentials live in
 db.social_accounts {_id: user_id, youtube: {...}, instagram: {...}} and are
@@ -26,7 +26,9 @@ async def load(user_id: str) -> dict:
 
 def creds_from(doc: dict) -> dict:
     yt, ig, app = doc.get("youtube") or {}, doc.get("instagram") or {}, doc.get("youtube_app") or {}
+    fb = doc.get("facebook") or {}
     return {"yt_refresh": yt.get("refresh_token", ""),
+            "fb_page": fb.get("page_id", ""), "fb_token": fb.get("page_token", ""),
             "ig_token": ig.get("access_token", ""), "ig_user": ig.get("user_id", ""),
             "yt_client_id": app.get("client_id", ""), "yt_client_secret": app.get("client_secret", "")}
 
@@ -60,11 +62,15 @@ def public(doc: dict) -> dict:
     """Connection status without any secret values."""
     yt, ig = doc.get("youtube") or {}, doc.get("instagram") or {}
     app = doc.get("youtube_app") or {}
+    fb = doc.get("facebook") or {}
     return {
         "youtube_app": {"own_client": bool(app.get("client_id")), "client_id": app.get("client_id", ""),
                         "has_secret": bool(app.get("client_secret"))},
         "youtube": {"connected": bool(yt.get("refresh_token")), "channel_id": yt.get("channel_id", ""),
                     "title": yt.get("title", ""), "connected_at": yt.get("connected_at")},
+        "facebook": {"connected": bool(fb.get("page_token") and fb.get("page_id")),
+                     "page_id": fb.get("page_id", ""), "page_name": fb.get("page_name", ""),
+                     "connected_at": fb.get("connected_at")},
         "instagram": {"connected": bool(ig.get("access_token") and ig.get("user_id")),
                       "user_id": ig.get("user_id", ""), "username": ig.get("username", ""),
                       "token_hint": (ig.get("access_token", "")[:6] + "…") if ig.get("access_token") else "",
@@ -84,6 +90,12 @@ async def save_instagram(user_id: str, token: str, ig_user_id: str, username: st
         "connected_at": _now()}, "updated_at": _now()}}, upsert=True)
 
 
+async def save_facebook(user_id: str, page_id: str, page_token: str, page_name: str):
+    await db.social_accounts.update_one({"_id": user_id}, {"$set": {"facebook": {
+        "page_id": page_id, "page_token": page_token, "page_name": page_name,
+        "connected_at": _now()}, "updated_at": _now()}}, upsert=True)
+
+
 async def clear(user_id: str, platform: str):
     await db.social_accounts.update_one({"_id": user_id},
                                         {"$unset": {platform: ""}, "$set": {"updated_at": _now()}})
@@ -92,8 +104,10 @@ async def clear(user_id: str, platform: str):
 async def connected_owners() -> list:
     """user_ids with at least one platform linked."""
     out = []
-    async for d in db.social_accounts.find({}, {"youtube.refresh_token": 1, "instagram.access_token": 1}):
-        if (d.get("youtube") or {}).get("refresh_token") or (d.get("instagram") or {}).get("access_token"):
+    async for d in db.social_accounts.find({}, {"youtube.refresh_token": 1, "instagram.access_token": 1,
+                                                "facebook.page_token": 1}):
+        if (d.get("youtube") or {}).get("refresh_token") or (d.get("instagram") or {}).get("access_token") \
+                or (d.get("facebook") or {}).get("page_token"):
             out.append(d["_id"])
     return out
 

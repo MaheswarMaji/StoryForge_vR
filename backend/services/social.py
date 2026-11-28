@@ -14,7 +14,11 @@ import httpx
 
 IG_GRAPH_HOSTS = ("https://graph.instagram.com", "https://graph.facebook.com/v21.0")
 
-_EMPTY = {"yt_refresh": "", "ig_token": "", "ig_user": "", "yt_client_id": "", "yt_client_secret": ""}
+_EMPTY = {"yt_refresh": "", "ig_token": "", "ig_user": "", "yt_client_id": "", "yt_client_secret": "",
+          "fb_page": "", "fb_token": ""}
+FB_GRAPH = "https://graph.facebook.com/v21.0"
+FB_RUPLOAD = "https://rupload.facebook.com/video-upload/v21.0"
+FB_PAGE_SCOPES = ("pages_show_list", "pages_read_engagement", "pages_manage_posts")
 
 
 def yt_app(override: dict = None) -> tuple:
@@ -59,6 +63,7 @@ def cred_status():
         "youtube": oauth_setup and bool(c["yt_refresh"]),
         "youtube_oauth_setup": oauth_setup,
         "instagram": bool(c["ig_token"] and c["ig_user"]),
+        "facebook": bool(c["fb_token"] and c["fb_page"]),
     }
 
 
@@ -252,6 +257,102 @@ def ig_reply(comment_id: str, text: str) -> str:
                         data={"message": text[:900], "access_token": tok})
         r.raise_for_status()
         return r.json().get("id", "")
+
+
+# ---------- Facebook Page (the Page linked to the Instagram account) ----------
+def _fb_error(r) -> str:
+    try:
+        e = r.json().get("error") or {}
+        return f"{r.status_code} {e.get('message') or r.text[:160]}"
+    except Exception:
+        return f"{r.status_code} {r.text[:160]}"
+
+
+def fb_find_page(token: str, ig_user_id: str = "", page_id: str = "") -> dict:
+    """Resolve the Facebook Page to publish to and its Page access token.
+
+    `token` is a Facebook user token (the same Meta login used for Instagram, generated with the Page permissions
+    pages_show_list + pages_read_engagement + pages_manage_posts) or a Page token. The Page is the one given by
+    `page_id`, else the one whose linked Instagram account is `ig_user_id`, else the only Page the token manages.
+    A Page token taken from a long-lived user token does not expire."""
+    token, ig_user_id, page_id = (token or "").strip(), (ig_user_id or "").strip(), (page_id or "").strip()
+    with httpx.Client(timeout=30) as client:
+        r = client.get(f"{FB_GRAPH}/me/accounts", params={
+            "fields": "id,name,access_token,tasks,instagram_business_account", "limit": 100, "access_token": token})
+        pages = r.json().get("data", []) if r.status_code == 200 else []
+        pick = None
+        if page_id:
+            pick = next((pg for pg in pages if pg.get("id") == page_id), None)
+        elif ig_user_id:
+            pick = next((pg for pg in pages if (pg.get("instagram_business_account") or {}).get("id") == ig_user_id), None)
+        if not pick and not page_id and len(pages) == 1:
+            pick = pages[0]
+        if pick and pick.get("access_token"):
+            return {"page_id": pick["id"], "name": pick.get("name", ""), "page_token": pick["access_token"]}
+        # The token may itself be a Page token (/me is then the Page)
+        me = client.get(f"{FB_GRAPH}/me", params={"fields": "id,name,instagram_business_account", "access_token": token})
+        if me.status_code == 200 and (me.json().get("instagram_business_account") or page_id == me.json().get("id")):
+            j = me.json()
+            if not page_id or page_id == j.get("id"):
+                return {"page_id": j["id"], "name": j.get("name", ""), "page_token": token}
+    if r.status_code != 200:
+        raise RuntimeError(f"Facebook rejected the token ({_fb_error(r)})")
+    if not pages:
+        raise RuntimeError("this token manages no Facebook Page — regenerate it with the permissions "
+                           + ", ".join(FB_PAGE_SCOPES) + " and select the Page linked to your Instagram account")
+    names = ", ".join(f"{pg.get('name')} ({pg.get('id')})" for pg in pages[:10])
+    raise RuntimeError(f"could not tell which Page to use — enter the Page ID. Pages on this token: {names}")
+
+
+def fb_validate(page_id: str, page_token: str) -> str:
+    r = httpx.get(f"{FB_GRAPH}/{page_id}", params={"fields": "name", "access_token": page_token}, timeout=30)
+    if r.status_code != 200:
+        raise RuntimeError(f"Facebook Page token rejected ({_fb_error(r)})")
+    return r.json().get("name", "connected")
+
+
+def _fb():
+    c = _active.get()
+    if not c["fb_token"] or not c["fb_page"]:
+        raise RuntimeError("Facebook Page not connected — connect it in Settings → Integrations")
+    return c["fb_page"], c["fb_token"]
+
+
+def fb_publish(video_url: str, description: str, title: str = "", reel: bool = True) -> dict:
+    """Publish a video to the connected Facebook Page from a public URL.
+
+    reel=True uses the Reels API (9:16, 3-90 s); otherwise a regular Page video post. Facebook fetches the file
+    itself, the same as Instagram (expiring signed link)."""
+    page, tok = _fb()
+    with httpx.Client(timeout=120) as client:
+        if not reel:
+            r = client.post(f"{FB_GRAPH}/{page}/videos", data={
+                "file_url": video_url, "description": description[:5000], "title": title[:250], "access_token": tok})
+            if r.status_code != 200:
+                raise RuntimeError(f"Facebook video upload failed ({_fb_error(r)})")
+            vid = r.json()["id"]
+            return {"post_id": vid, "url": f"https://www.facebook.com/{page}/videos/{vid}/", "kind": "video"}
+
+        r = client.post(f"{FB_GRAPH}/{page}/video_reels", data={"upload_phase": "start", "access_token": tok})
+        if r.status_code != 200:
+            raise RuntimeError(f"Facebook Reel start failed ({_fb_error(r)})")
+        vid = r.json()["video_id"]
+        up = client.post(f"{FB_RUPLOAD}/{vid}", headers={"Authorization": f"OAuth {tok}", "file_url": video_url})
+        if up.status_code != 200 or not up.json().get("success", True):
+            raise RuntimeError(f"Facebook Reel upload failed ({_fb_error(up)})")
+        fin = client.post(f"{FB_GRAPH}/{page}/video_reels", data={
+            "upload_phase": "finish", "video_id": vid, "video_state": "PUBLISHED",
+            "description": description[:2200], "title": title[:250], "access_token": tok})
+        if fin.status_code != 200 or not fin.json().get("success", True):
+            raise RuntimeError(f"Facebook Reel publish failed ({_fb_error(fin)})")
+        for _ in range(90):  # Facebook processes the Reel after "finish"; surface a processing error
+            st = client.get(f"{FB_GRAPH}/{vid}", params={"fields": "status", "access_token": tok}).json().get("status") or {}
+            if st.get("video_status") == "error" or (st.get("processing_phase") or {}).get("status") == "error":
+                raise RuntimeError(f"Facebook Reel processing failed: {str(st)[:300]}")
+            if (st.get("publishing_phase") or {}).get("status") == "complete" or st.get("video_status") == "ready":
+                break
+            time.sleep(5)
+    return {"post_id": vid, "url": f"https://www.facebook.com/reel/{vid}", "kind": "reel"}
 
 
 # ---------- Live YouTube analytics ----------

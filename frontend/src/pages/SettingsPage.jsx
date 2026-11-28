@@ -1,6 +1,6 @@
 import { useState, useEffect } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { CheckCircle2, Instagram, KeyRound, Loader2, Plug, RefreshCw, ShieldCheck, ShieldAlert, XCircle, Youtube } from "lucide-react";
+import { CheckCircle2, Facebook, Instagram, KeyRound, Loader2, Plug, RefreshCw, ShieldCheck, ShieldAlert, XCircle, Youtube } from "lucide-react";
 import { api, usePoll } from "@/lib/api";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -185,6 +185,85 @@ function InstagramCard({ ig, refreshIg }) {
   );
 }
 
+function FacebookCard({ fb, refreshFb, igConnected }) {
+  const [token, setToken] = useState("");
+  const [pageId, setPageId] = useState("");
+  const [saving, setSaving] = useState(false);
+  const perms = fb?.required_permissions || ["pages_show_list", "pages_read_engagement", "pages_manage_posts"];
+
+  const save = async () => {
+    if (!token.trim() && !igConnected) {
+      toast.error("Paste a Facebook access token (or connect Instagram first to reuse its token)");
+      return;
+    }
+    setSaving(true);
+    try {
+      const { data } = await api.put("/settings/facebook", { access_token: token.trim(), page_id: pageId.trim() });
+      toast.success(`Facebook Page connected · ${data.page_name || data.page_id}`);
+      setToken("");
+      setPageId("");
+      refreshFb();
+    } catch (e) {
+      toast.error(e?.response?.data?.detail || "Save failed");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const disconnect = async () => {
+    try {
+      await api.delete("/settings/facebook");
+      toast.success("Facebook Page disconnected");
+      refreshFb();
+    } catch {
+      toast.error("Disconnect failed");
+    }
+  };
+
+  return (
+    <div data-testid="facebook-settings-card" className={`card-glow rounded-2xl border p-6 ${fb?.connected && !fb?.error ? "border-blue-500/30 bg-blue-950/10" : "border-amber-500/20 bg-[#12141F]"}`}>
+      <div className="flex items-center gap-2">
+        <Facebook className="h-5 w-5 text-blue-400" />
+        <h3 className="font-display text-lg font-semibold text-slate-100">Facebook Page</h3>
+        {fb?.connected ? (
+          fb?.error ? (
+            <Badge data-testid="facebook-status-badge" className="border border-orange-500/50 bg-orange-950/50 text-[10px] text-orange-300">token check failed</Badge>
+          ) : (
+            <Badge data-testid="facebook-status-badge" className="border border-emerald-600/50 bg-emerald-950/60 text-[10px] text-emerald-300">connected{fb?.page_name ? ` · ${fb.page_name}` : ""}</Badge>
+          )
+        ) : (
+          <Badge data-testid="facebook-status-badge" variant="outline" className="border-white/15 text-[10px] text-slate-400">not connected</Badge>
+        )}
+      </div>
+
+      {fb?.connected ? (
+        <div className="mt-4 space-y-3 text-xs text-slate-400">
+          <div>Page ID: <span className="font-mono2 text-slate-200">{fb.page_id}</span></div>
+          {fb.error && <div className="text-orange-300">{fb.error}</div>}
+          <p>Your approved stories publish to this Page as Reels (9:16, up to 90 s; longer videos go up as Page videos) when you hit “Upload to Facebook”.</p>
+          <Button data-testid="facebook-disconnect-button" variant="outline" size="sm" className="border-rose-500/40 text-rose-300 hover:bg-rose-500/10" onClick={disconnect}>
+            <XCircle className="mr-1.5 h-3.5 w-3.5" /> Disconnect
+          </Button>
+        </div>
+      ) : (
+        <div className="mt-4 space-y-3">
+          <p className="text-xs leading-relaxed text-slate-400">
+            Publishes to the Facebook Page linked to your Instagram account. In the same Meta app, generate a long-lived user token that also has{" "}
+            {perms.map((x, i) => <span key={x}><span className="text-slate-200">{x}</span>{i < perms.length - 1 ? ", " : ""}</span>)}{" "}
+            and select that Page. Leave the token empty to reuse your Instagram token (if it already has those permissions). The Page is found from your Instagram account; enter its ID only if you manage several.
+          </p>
+          <Input data-testid="facebook-token-input" value={token} onChange={(e) => setToken(e.target.value)} placeholder={igConnected ? "Access token (empty = reuse Instagram token)" : "Long-lived access token"} className="border-white/10 bg-black/30 font-mono2 text-xs text-slate-200" />
+          <Input data-testid="facebook-pageid-input" value={pageId} onChange={(e) => setPageId(e.target.value)} placeholder="Page ID (optional)" className="border-white/10 bg-black/30 font-mono2 text-xs text-slate-200" />
+          <Button data-testid="facebook-save-button" onClick={save} disabled={saving} className="bg-blue-600 font-semibold text-white hover:bg-blue-500">
+            {saving ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Plug className="mr-2 h-4 w-4" />}
+            Validate &amp; Connect
+          </Button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 // An account may link its channel through its OWN Google OAuth client (its own Google Cloud project) instead of the
 // server's shared one. The redirect URI to register on that client is shown here.
 function OwnGoogleClient({ creds, refreshCreds }) {
@@ -352,6 +431,7 @@ function RouterHealthCard({ routerStatus, refresh }) {
 
 export default function SettingsPage() {
   const [ig, refreshIg] = usePoll("/settings/instagram", 20000);
+  const [fb, refreshFb] = usePoll("/settings/facebook", 30000);
   const [keys, refreshKeys] = usePoll("/settings/api-keys", 30000);
   const [creds, refreshCreds] = usePoll("/social/credentials", 30000);
   const [params, setParams] = useSearchParams();
@@ -380,6 +460,7 @@ export default function SettingsPage() {
 
       <div className="grid gap-5 lg:grid-cols-2">
         <InstagramCard ig={ig} refreshIg={refreshIg} />
+        <FacebookCard fb={fb} refreshFb={refreshFb} igConnected={!!ig?.connected} />
         <YouTubeCard creds={creds} refreshCreds={refreshCreds} />
       </div>
 

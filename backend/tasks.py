@@ -1042,6 +1042,16 @@ async def run_improve_job(job, setp):
         await _story_rejected(job, e)
 
 
+def _duration_sec(path) -> float:
+    import subprocess
+    try:
+        out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
+                             capture_output=True, text=True, timeout=30).stdout.strip()
+        return float(out)
+    except Exception:
+        return 0.0
+
+
 async def run_publish_job(job, setp):
     import asyncio as _aio
     from db import db
@@ -1099,6 +1109,18 @@ async def run_publish_job(job, setp):
         thumb_url = f"{base.rstrip('/')}{sign_media_path(f'/api/media/thumbs/{story_id}.jpg')}"
         caption = f"{title}\n\n{desc}\n\n" + " ".join(f"#{t}" for t in tags[:12])
         result = await _aio.to_thread(social.ig_publish, video_url, caption, thumb_url)
+    elif platform == "facebook":
+        if not social.cred_status()["facebook"]:
+            raise RuntimeError("The publishing account's Facebook Page is not connected — "
+                               "connect it in Settings → Integrations")
+        if not base:
+            raise RuntimeError("PUBLIC_BASE_URL not set — Facebook needs a public video URL")
+        from auth import sign_media_path
+        video_url = f"{base.rstrip('/')}{sign_media_path(final.split('?')[0])}"
+        caption = f"{title}\n\n{desc}\n\n" + " ".join(f"#{t}" for t in tags[:12])
+        # Facebook Reels take 9:16 videos of 3-90 s; anything else goes up as a regular Page video
+        reel = (story.get("media") or {}).get("aspect", "9:16") == "9:16" and 3 <= _duration_sec(video_path) <= 90
+        result = await _aio.to_thread(social.fb_publish, video_url, caption, title, reel)
     else:
         raise RuntimeError(f"unknown platform {platform}")
 
