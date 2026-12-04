@@ -11,19 +11,40 @@ HEARTBEAT = {"last_beat": None, "active": 0, "workers": 0}
 HANDLERS = {}
 # repairs before new renders (2026-11-12): at priority 2 an auto_repair waited behind every queued produce and the rework
 # sweeper never got a slot — a nearly finished video comes before a new one
-PRIORITY = {"produce": 0, "publish": 0, "improve": -1, "auto_repair": -1, "script": 1, "script_segment": 1,
+PRIORITY = {"recover": -2, "produce": 0, "publish": 0, "improve": -1, "auto_repair": -1, "script": 1, "script_segment": 1,
             "segment_fix": 1, "edit_request": 1,
-            "ocr": 2, "segment": 2, "news": 3, "engagement": 3, "translate": 1, "variants": 1}
+            "audit_recheck": 0, "ocr": 2, "segment": 2, "cut_shorts": 2, "subtitles": 2, "publish_short": 0, "news": 3, "engagement": 3, "translate": 1, "variants": 1}
 FAILURE_COLLECTION = {"ocr": "books", "segment": "books", "script": "stories",
                       "script_segment": "stories",
                       "produce": "stories", "segment_fix": "stories", "edit_request": "stories",
                       "translate": "stories"}
 CANCELLED = set()          # job ids cancelled while running (same-process workers)
+# job id -> its handler task in this process, and why another process (health.py self-heal) took it back: the status it
+# wrote ("queued" = re-run it, "cancelled" = set aside). The self-heal used to restart the whole API for one stalled
+# render, killing every other running job each time (18 restarts 2026-11-29..12-03).
+_RUNNING_TASKS = {}
+_EXTERNAL_STOP = {}
 QUEUE_PAUSED = {"paused": False}
 
 
 class JobCancelled(Exception):
     pass
+
+
+# Owner 2026-11-28: "Once a story approved for upload, no need to work on that as that is already published." No job that
+# rewrites, re-renders, repairs or re-checks a story runs once it is approved or published (the Yayati video kept being
+# worked on after approval). Publishing-side jobs (publish, Shorts cuts, subtitles, variants, translations) still run.
+STORY_WORK_JOBS = {"script", "script_segment", "produce", "prepare", "segment_fix", "recompile", "edit_request", "improve",
+                   "auto_repair", "recover", "audit_recheck", "restage"}
+FINAL_STATUSES = ("approved", "published")
+
+
+async def story_is_final(job_type: str, ref_id: str) -> bool:
+    """True when job_type would work on a story that is already approved / published."""
+    if job_type not in STORY_WORK_JOBS or not ref_id or ref_id == "system":
+        return False
+    s = await db.stories.find_one({"_id": ref_id}, {"status": 1})
+    return bool(s) and s.get("status") in FINAL_STATUSES
 
 
 def cancel_job(job_id):
@@ -51,6 +72,9 @@ async def enqueue(job_type: str, ref_id: str, label: str = "", payload=None):
             {"type": job_type, "ref_id": "system", "status": {"$in": ["queued", "running"]}})
         if active:
             return None
+    if await story_is_final(job_type, ref_id):
+        print(f"[queue] {job_type} for {ref_id} refused: the story is approved / published (no further work)", flush=True)
+        return None
     # one active job per (type, ref) — re-enqueue is a no-op while one is queued/running
     active = await db.jobs.count_documents(
         {"type": job_type, "ref_id": ref_id, "status": {"$in": ["queued", "running"]}})
@@ -69,7 +93,7 @@ async def _update(job_id, **kw):
 # owner 2026-10-23: production stopped until the pipeline is calibrated. A lock in db.settings ("production_lock")
 # keeps every generation job queued — an earlier session resumed production by re-enabling the autopilot and
 # re-queuing jobs; flags on stories and the autopilot alone could not prevent that.
-GENERATION_JOBS = ["produce", "prepare", "script", "script_segment", "segment_fix", "edit_request", "improve", "auto_repair",
+GENERATION_JOBS = ["audit_recheck", "recover", "recompile", "restage", "produce", "prepare", "script", "script_segment", "segment_fix", "edit_request", "improve", "auto_repair",
                    "variants", "translate"]
 
 
@@ -82,7 +106,7 @@ async def production_locked() -> dict:
 # production_lock.background = True: calibration (the allow-listed stories) keeps absolute priority; background work
 # (autopilot videos, asset library) renders only while NO calibration job is queued or running — one render at a time.
 # Script writing (CPU / Gemini, no GPU) may run alongside.
-BACKGROUND_PARALLEL = ["script", "script_segment"]
+BACKGROUND_PARALLEL = ["script", "script_segment", "audit_recheck"]
 
 
 async def calibration_pending(lock: dict = None) -> bool:
@@ -101,23 +125,79 @@ async def background_allowed() -> bool:
     return not lock or bool(lock.get("background"))
 
 
-RENDER_JOBS = ["produce", "auto_repair", "improve", "restage"]
+RENDER_JOBS = ["recover", "produce", "auto_repair", "improve", "restage", "segment_fix", "recompile", "edit_request"]
 RENDER_SLOTS = int(os.environ.get("RENDER_SLOTS", "2"))
+# Repairs and new renders share the Studio GPU lock but can overlap their network and CPU work.
+REPAIR_SLOTS = max(1, int(os.environ.get("REPAIR_SLOTS", "2")))
+AUDIT_SLOTS = max(1, int(os.environ.get("AUDIT_SLOTS", "2")))
+REPAIR_RENDER_JOBS = [kind for kind in RENDER_JOBS if kind != "produce"]
 _CLAIM_LOCK = asyncio.Lock()
+
+
+async def render_hours_by_channel(days: int = 7) -> dict:
+    """{channel id: hours} of render jobs (draw + animate + repair) that ran in the last `days` days."""
+    from datetime import timedelta
+    since = now() - timedelta(days=days)
+    rows = [j async for j in db.jobs.find({"type": {"$in": RENDER_JOBS}, "started_at": {"$gte": since}},
+                                          {"ref_id": 1, "started_at": 1, "finished_at": 1, "status": 1})]
+    chans = {s["_id"]: s.get("channel_id") async for s in
+             db.stories.find({"_id": {"$in": list({j["ref_id"] for j in rows})}}, {"channel_id": 1})}
+    out = {}
+    for j in rows:
+        end = j.get("finished_at") or (now() if j.get("status") == "running" else j["started_at"])
+        a, b = j["started_at"], end
+        a = a if a.tzinfo else a.replace(tzinfo=timezone.utc)
+        b = b if b.tzinfo else b.replace(tzinfo=timezone.utc)
+        c = chans.get(j["ref_id"])
+        out[c] = out.get(c, 0.0) + max(0.0, (b - a).total_seconds() / 3600)
+    return out
+
+
+async def _fair_share() -> dict | None:
+    """GPU split between channels (owner 2026-11-21: "GPU split half half almost between two channels"): when queued
+    new videos (produce) belong to several channels of db.settings gpu_share.shares {channel id: weight}, only the
+    channel furthest below its share over the last 7 days may start one. Repairs are never held back."""
+    cfg = await db.settings.find_one({"key": "gpu_share"}) or {}
+    shares = {k: float(v) for k, v in (cfg.get("shares") or {}).items() if float(v) > 0}
+    if len(shares) < 2:
+        return None
+    queued = [j["ref_id"] async for j in db.jobs.find({"status": "queued", "type": "produce"}, {"ref_id": 1})]
+    if not queued:
+        return None
+    story_ch = {s["_id"]: s.get("channel_id") async for s in
+                db.stories.find({"_id": {"$in": queued}}, {"channel_id": 1})}
+    chans = {c for c in story_ch.values() if c in shares}
+    if len(chans) < 2:
+        return None
+    used = await render_hours_by_channel()
+    best = min(chans, key=lambda c: (used.get(c, 0.0) / shares[c], c))
+    others = [sid for sid, c in story_ch.items() if c != best]
+    return {"type": "produce", "ref_id": {"$in": others}}
 
 
 async def _claim_next(idx: int):
     query = {"status": "queued"}
-    # RENDER_SLOTS renders at a time (owner 2026-11-12: "do not keep gpu on hold ever" — was one, and a render's CPU
-    # phases (script checks, narration, stitching, the final gate, a voice-only repair) held the only slot while the GPU
-    # stood idle). Every GPU user — stills, clips, repairs, asset portraits, vision QC — takes studio_local's one GPU
-    # lock, so two renders never draw at the same moment; one draws while the other works on the CPU. Never two
-    # renders of the same story.
-    running = [j["ref_id"] async for j in db.jobs.find({"type": {"$in": RENDER_JOBS}, "status": "running"}, {"ref_id": 1})]
-    if len(running) >= RENDER_SLOTS:
-        query["type"] = {"$nin": RENDER_JOBS}
-    elif running:
-        query["$nor"] = [{"type": {"$in": RENDER_JOBS}, "ref_id": {"$in": running}}]
+    if _RUNNING_TASKS:  # a job taken back by the self-heal is claimed again only once its old run here has ended
+        query["_id"] = {"$nin": list(_RUNNING_TASKS)}
+    running = [j async for j in db.jobs.find({"status": "running"}, {"_id": 0, "ref_id": 1, "type": 1})]
+    busy_stories = [j["ref_id"] for j in running if j.get("ref_id") and j["ref_id"] != "system"]
+    blocked = []
+    if sum(j["type"] == "produce" for j in running) >= RENDER_SLOTS:
+        blocked.append("produce")
+    if sum(j["type"] in REPAIR_RENDER_JOBS for j in running) >= REPAIR_SLOTS:
+        blocked.extend(REPAIR_RENDER_JOBS)
+    if sum(j["type"] == "audit_recheck" for j in running) >= AUDIT_SLOTS:
+        blocked.append("audit_recheck")
+    if blocked:
+        query["type"] = {"$nin": blocked}
+    if busy_stories:
+        query["$nor"] = [{"ref_id": {"$in": busy_stories}}]
+    try:
+        held = await _fair_share()
+        if held:
+            query.setdefault("$nor", []).append(held)
+    except Exception as e:  # the split must never stop the queue
+        log.error("gpu share check failed: %s", e)
     lock = await production_locked()
     if lock:
         # an owner-approved acceptance render may pass the lock (production_lock.allow = [story ids])
@@ -152,6 +232,19 @@ async def _settle_tokens(job, ok: bool, reason: str = ""):
 
 
 async def _execute_job(job, idx):
+    from services.story_lock import mutation_lock, StoryBusy
+    if job.get("ref_id") and job["ref_id"] != "system":
+        try:
+            with mutation_lock(job["ref_id"]):
+                return await _execute_job_locked(job, idx)
+        except StoryBusy:
+            await _update(job["_id"], status="queued", stage="Waiting for this video's current operation")
+            await asyncio.sleep(1.5)
+            return
+    return await _execute_job_locked(job, idx)
+
+
+async def _execute_job_locked(job, idx):
     """Run one claimed job to completion and record its terminal status."""
     job_id = job["_id"]
     from services.generation import generation_context, record_event, redact
@@ -185,6 +278,12 @@ async def _execute_job(job, idx):
         handler = HANDLERS.get(job["type"])
         if not handler:
             raise RuntimeError(f"no handler for job type {job['type']}")
+        if await story_is_final(job["type"], ref):  # approved after this job was queued
+            print(f"[queue] job {job_id} ({job['type']}) skipped: story {ref} is approved / published", flush=True)
+            await _update(job_id, status="cancelled", stage="skipped: the story is approved / published",
+                          finished_at=now())
+            await _settle_tokens(job, False, "story already approved")
+            return
 
         async def setp(progress, stage, jid=job_id):
             # heartbeat_at lets the health check tell a slow job from a stuck one
@@ -193,10 +292,29 @@ async def _execute_job(job, idx):
                 fields["progress"] = int(progress)
             await _update(jid, **fields)
 
-        await handler(job, setp)
+        task = asyncio.ensure_future(handler(job, setp))
+        _RUNNING_TASKS[job_id] = task
+        try:
+            await task
+        except asyncio.CancelledError:
+            if task.cancelled() and job_id in _EXTERNAL_STOP:
+                raise JobCancelled()
+            raise
+        finally:
+            _RUNNING_TASKS.pop(job_id, None)
         await _update(job_id, status="done", progress=100, stage="complete", finished_at=now())
         await _settle_tokens(job, True)
     except JobCancelled:
+        external = _EXTERNAL_STOP.pop(job_id, None)
+        if external:
+            CANCELLED.discard(str(job_id))  # the re-queued run must not see the old stop
+        if external == "queued":
+            print(f"[queue] job {job_id} stopped here: re-queued by the self-heal", flush=True)
+            return  # the job document is queued again — it runs afresh (cached stills/clips survive)
+        if external:
+            print(f"[queue] job {job_id} stopped here: {external} by the self-heal", flush=True)
+            await _settle_tokens(job, False, "set aside by the self-heal")
+            return  # the self-heal already wrote the job and story state
         print(f"[queue] job {job_id} cancelled by user", flush=True)
         await _update(job_id, status="cancelled", stage="stopped by user", finished_at=now())
         await _settle_tokens(job, False, "stopped by user")
@@ -251,6 +369,26 @@ async def _worker(idx: int):
         await _execute_job(job, idx)
 
 
+async def _watch_external_stops():
+    """Every 30 s: a job this process runs whose document another process moved off "running" (health.py self-heal)
+    is stopped here — its handler task cancelled — without restarting the API."""
+    while True:
+        await asyncio.sleep(30)
+        try:
+            if not _RUNNING_TASKS:
+                continue
+            async for j in db.jobs.find({"_id": {"$in": list(_RUNNING_TASKS)}, "status": {"$in": ["queued", "cancelled"]}},
+                                        {"status": 1}):
+                task = _RUNNING_TASKS.get(j["_id"])
+                if task and not task.done() and j["_id"] not in _EXTERNAL_STOP:
+                    _EXTERNAL_STOP[j["_id"]] = j["status"]
+                    CANCELLED.add(str(j["_id"]))
+                    log.warning("job %s was set %s from outside — stopping its run here", j["_id"], j["status"])
+                    task.cancel()
+        except Exception as e:
+            log.error("external-stop watch failed: %s", e)
+
+
 async def recover():
     async for j in db.jobs.find({"status": "running"}):
         await _update(j["_id"], status="queued", stage="recovered")
@@ -272,6 +410,7 @@ async def start_workers(n=None):
     await recover()
     for i in range(n):
         asyncio.create_task(_worker(i))
+    asyncio.create_task(_watch_external_stops())
     HEARTBEAT["workers"] = n
     HEARTBEAT["last_beat"] = now()
     print(f"[queue] started {n} workers (JOB_WORKERS={os.environ.get('JOB_WORKERS', 'unset')})", flush=True)

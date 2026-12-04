@@ -58,6 +58,29 @@ TEMPLATES = [
      "prompt": ("{topic}. A 30-second festival greeting: the legend behind the festival in three luminous scenes, then a warm "
                 "blessing to the viewer and their family. Joyful, colourful, devotional.")},
 ]
+# Ages of India episode (owner-approved plan 2026-11-21, claude.ai/artifact/AtVEXQpUTidTj3XqceaHAU, sections 2, 4, 5)
+TEMPLATES.append(
+    {"id": "history_episode", "name": "History episode (Ages of India)", "emoji": "🏛", "channel_key": "vt-history_documentary",
+     "mode": "clip", "clip_coverage": "mix", "length_seconds": 720, "render": {"captions": "karaoke", "music": "auto"},
+     "topic_hint": "e.g. Vijayanagara: the richest city on Earth and its six-month fall",
+     "blurb": "10-14 minute English history episode from a cited facts sheet: cold open, map and dates, three acts, legacy.",
+     "prompt": (
+         "{topic}. An English history documentary episode of about 12 minutes for Indian and world viewers, told like a "
+         "film and checked like a textbook.\n"
+         "STRUCTURE: (1) 0:00-0:20 cold open — the most dramatic moment or paradox, present tense, no greeting, no "
+         "channel name, no 'subscribe'; (2) 0:20-0:40 the promise — what the viewer will understand by the end; "
+         "(3) 0:40-2:00 where and when — the place, the date, the 2-4 main people with their roles; (4) 2:00-5:00 act "
+         "one, the rise, ending on an open question; (5) 5:00-8:30 act two, the conflict, a re-hook about every 90 "
+         "seconds; (6) 8:30-10:30 act three, the turning point (most vivid scenes); (7) 10:30-11:40 legacy — what it "
+         "changed, what survives today, one surprising fact; (8) 11:40-12:00 one line pointing to the next episode.\n"
+         "FACTS: use ONLY the facts in the FACTS SHEET below; every scene names the fact ids it relies on (e.g. "
+         "[F3, F7]); legends are introduced as 'According to legend…', disputed points as disputed. Never invent a date, "
+         "number, name or quotation.\n"
+         "STYLE: spoken English, sentences of at most 22 words, active voice, dates spoken naturally ('fifteen "
+         "sixty-five'), scenes of 6-10 seconds; no filler ('in this video', 'let's dive in').\n"
+         "RULES: no communal framing and no modern political commentary; battles shown as armies, smoke and aftermath, "
+         "never gore; prophets, Sikh Gurus and deities are never drawn as people (symbols, architecture or text instead)."
+     )})
 BY_ID = {t["id"]: t for t in TEMPLATES}
 
 

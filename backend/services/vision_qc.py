@@ -28,7 +28,7 @@ import httpx
 
 MODEL = os.environ.get("VISION_QC_MODEL", "qwen3-vl:8b-instruct")
 TIMEOUT = float(os.environ.get("VISION_QC_TIMEOUT_SECONDS", "900"))
-RULES_VERSION = "r3"  # r3 (2026-10-28): group characters never count as duplicated. deterministic rules only (group/animal/public-setting aware since 2026-10-21): re-judges cached descriptions
+RULES_VERSION = "r4"  # r3 (2026-10-28): group characters never count as duplicated. deterministic rules only (group/animal/public-setting aware since 2026-10-21): re-judges cached descriptions
 VERSION = "v9"  # v9 (2026-10-24): duplicate-copy check in crowd scenes (DINOv2). v8 (2026-10-22): ≤6 described figures + background group (crowded scenes overflowed the reply)  # v7 (2026-10-21): per-scene figure count + arms rule. Bump to invalidate cached verdicts when the prompts change
 
 
@@ -194,6 +194,39 @@ def _figures_text(figs: list) -> str:
     return "\n".join(f"{n + 1}. " + "; ".join(f"{k}: {f.get(k, '')}" for k in _FIELDS) for n, f in enumerate(figs)) or "(no figures)"
 
 
+async def _attribute_check(story, chunk, frame):
+    """Verify visible, character-specific anatomy where the head-type rule cannot identify the subject."""
+    from services import cast_design, gemini_text, life_stages, scene_direction
+    from tools import paid_repair
+    targets = []
+    refs = []
+    for c in scene_direction.cast_chars(story, chunk):
+        age = cast_design.age(c)
+        age = age if age is not None else life_stages.implied_age(c)
+        if age >= 13 and scene_direction.arms_of(c) <= 2:
+            continue
+        targets.append(str(c.get("name")) + ": " + str(c.get("description")))
+        ref = (story.get("library_refs") or {}).get(c.get("id"))
+        if ref and Path(ref).is_file() and len(refs) < 3:
+            refs.append(Path(ref))
+    if not targets:
+        return [], []
+    prompt = ("Inspect the FIRST image, scene still. Remaining images establish identity only. Pose, framing, objects and costume in a reference portrait are not scene requirements. The written life stage takes precedence; a child must have no adult facial hair. "
+              "Check visible facial hair on each child, life stage, extra/missing arms and prescribed objects "
+              "in each visible hand. Attribute findings to the correct figure. Cropped or occluded details are "
+              "unknown. List only clearly visible contradictions. Return JSON with issues (list of strings). "
+              + " ".join(targets))
+    try:
+        parts = [paid_repair._part(p, 768) for p in [frame, *refs]]
+        verdict = await gemini_text._json_call_once("visual_qc", "Review character anatomy.", prompt, 0, parts)
+        issues = verdict.get("issues") if isinstance(verdict, dict) else None
+        if isinstance(issues, list) and all(isinstance(item, str) for item in issues):
+            return issues[:4], []
+    except (RuntimeError, httpx.HTTPError):
+        pass
+    return [], ["Focused character check unavailable; verify age, facial hair, visible arms and held objects."]
+
+
 async def frame_check(story: dict, chunk: dict, frame: Path) -> dict:
     """{"ok", "issues", "figures", "mapping"} for a scene still. Descriptions are cached in <frame>.figs.json (by image),
     verdicts in <frame>.qc.json (by descriptions + bible + scene cast + prompt version)."""
@@ -209,7 +242,10 @@ async def frame_check(story: dict, chunk: dict, frame: Path) -> dict:
         figs = await describe(frame)
         figs_side.write_text(json.dumps({"key": img_key, "version": VERSION, "figures": figs}, ensure_ascii=False))
     cast = _cast_names(story, chunk)
-    k = _key(img_key, json.dumps(figs, sort_keys=True), bible(story), cast, RULES_VERSION,
+    refs = story.get("library_refs") or {}
+    ref_hashes = [hashlib.sha256(Path(refs[cid]).read_bytes()).hexdigest() for cid in chunk.get("cast") or []
+                  if refs.get(cid) and Path(refs[cid]).is_file()]
+    k = _key(img_key, json.dumps(figs, sort_keys=True), bible(story), cast, RULES_VERSION, str(ref_hashes),
              json.dumps(chunk.get("video_prompt") or "", ensure_ascii=False),
              # the verdict depends on whether extras are allowed: a description repair (crowd) must not hit a stale "fail"
              str(bool(chunk.get("crowd"))), str(chunk.get("image_prompt") or ""))
@@ -240,7 +276,9 @@ async def frame_check(story: dict, chunk: dict, frame: Path) -> dict:
         # crowd scenes switch the figure count off, and a second copy of a cast member hid among the extras (a second
         # Krishna in the city gate, a crownless second Indra on the battlefield — bench 2026-10-24)
         issues += await duplicate_issues(story, chunk, frame)
-    result = {"ok": not issues, "issues": issues, "advisory": advisory[:4], "figures": figs, "counts": counts,
+    extra, deferred = await _attribute_check(story, chunk, frame)
+    issues.extend(extra)
+    result = {"ok": not issues, "issues": issues, "advisory": deferred + advisory[:4], "figures": figs, "counts": counts,
               "mapping": out.get("mapping") or []}
     side.write_text(json.dumps({"key": k, "result": result}, ensure_ascii=False))
     return result

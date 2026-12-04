@@ -53,3 +53,18 @@ RLKB's layout is already deliberate and was left untouched. Only the shared Olla
 - Rollback: copy `ops/systemd/ollama.priority.conf.before_20261020` back, `systemctl --user daemon-reload`, and
   `taskset -a -cp 0-47 <ollama pids>` (or restart ollama.service when idle).
 - Verified with each app's own health check (see below).
+
+## Update 2026-11-07 (owner: "free cores from rlkb so that all apps run properly")
+
+Live 11:22 IST, persistent through systemd drop-ins (no RLKB restart; applied to running processes with `taskset -a`):
+
+| Service | Before | After |
+|---|---|---|
+| `ollama.service` (:11434, StoryForge + NyAI + studio director) | 0-29 (+48-55 live) | **0-23**, nice 10 — drop-in `ollama.service.d/priority.conf` |
+| `ollama-rlkb-cpu0` (:11435, RLKB analysis qwen2.5:14b, idle class) | numactl node 0 = 0-31 | **24-31**, node-0 memory — drop-in `ollama-rlkb-cpu0.service.d/cores.conf` |
+| RLKB query 30-31, QC2 32-47, embed 48-55, QC 56-63 | unchanged | unchanged |
+
+Why: two memory-bound LLMs on node 0 slowed each other whatever the priorities; the server sat at load 80-120 and
+StoryForge's local voice (Kokoro, 64 threads) took 70 s per sentence — four renders failed. Kokoro is now also capped at
+8 threads (router.KOKORO_THREADS). Revert: delete `cores.conf`, restore `ops/systemd/ollama.priority.conf.before_20261107`,
+`systemctl --user daemon-reload`, restart the two services when idle.

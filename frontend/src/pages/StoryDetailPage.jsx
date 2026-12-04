@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { Play, RefreshCw, Download, CheckCircle2, XCircle, AlertTriangle, Loader2, Wand2, Sparkles, TrendingUp, Clapperboard, Square } from "lucide-react";
 import { api, usePoll, useChannels, MEDIA } from "@/lib/api";
@@ -87,6 +87,88 @@ function PipelineTracker({ story, stageIdx, onStop }) {
         </button>
       )}
     </div>
+  );
+}
+
+const PRODUCTION_JOB_LABEL = {
+  audit_recheck: "Gemini video audit",
+  produce: "Video generation",
+  auto_repair: "Automatic repair",
+  segment_fix: "Scene repair",
+  recompile: "Video recompile",
+  recover: "Video recovery",
+  restage: "Scene restaging",
+  improve: "Video improvement",
+  edit_request: "Review edits",
+};
+const JOB_STATUS_LABEL = {
+  queued: "Queued",
+  running: "Running",
+  done: "Completed",
+  failed: "Failed",
+  cancelled: "Cancelled",
+  held: "On hold",
+};
+
+function ProductionProgress({ storyId, audit }) {
+  const [jobs, , error] = usePoll(`/stories/${storyId}/production-jobs`, 4000);
+  const [legacyProgress, setLegacyProgress] = useState({});
+  useEffect(() => {
+    const missing = new Set((jobs || []).filter((job) =>
+      job.status === "running" && job.type !== "audit_recheck" && !Number.isFinite(job.progress)
+    ).map((job) => job._id));
+    if (!missing.size) return;
+    let mounted = true;
+    api.get("/jobs?limit=100").then(({ data }) => {
+      if (mounted) {
+        setLegacyProgress(Object.fromEntries(data.filter((job) => missing.has(job._id)).map((job) => [job._id, job.progress])));
+      }
+    }).catch(() => {});
+    return () => { mounted = false; };
+  }, [jobs]);
+  if (!jobs?.length && !error) return null;
+
+  const active = (jobs || []).filter((job) => ["running", "queued"].includes(job.status));
+  const recent = (jobs || []).filter((job) => !["running", "queued"].includes(job.status)).slice(0, 3);
+  const auditLabel = audit?.gemini_audit_status === "reviewed"
+    ? audit.audit_issues?.length ? `Gemini flagged ${audit.audit_issues.length} major or critical findings.` : "Gemini reported no major or critical findings."
+    : audit?.gemini_audit_status === "unavailable" ? "Gemini audit unavailable for this cut."
+      : audit?.gemini_audit_status === "pending" ? "Gemini audit queued for this cut." : null;
+
+  return (
+    <section data-testid="production-progress" className="rounded-2xl border border-white/10 bg-[#12141F] px-6 py-4">
+      <h2 className="font-display text-lg font-semibold text-slate-100">Generation and repair progress</h2>
+      {auditLabel && <p className="mt-1 text-sm text-slate-400">{auditLabel}</p>}
+      {error && <p className="mt-2 text-sm text-amber-300">Live job progress is temporarily unavailable.</p>}
+      <ul className="mt-2 divide-y divide-white/10" aria-live="polite">
+        {[...active, ...recent].map((job) => {
+          const label = PRODUCTION_JOB_LABEL[job.type] || job.type;
+          const recorded = job.progress ?? legacyProgress[job._id];
+          const percent = job.status === "running" && job.type !== "audit_recheck" && Number.isFinite(recorded)
+            ? Math.max(0, Math.min(recorded, 99)) : null;
+          return (
+            <li key={job._id} className="py-2.5">
+              <div className="flex flex-wrap items-start justify-between gap-x-5 gap-y-1">
+                <div className="min-w-0">
+                  <p className="text-sm font-medium text-slate-200">{label}</p>
+                  {(job.error || (job.stage !== "complete" && job.stage)) && (
+                    <p className="break-words text-xs text-slate-400">{job.error || job.stage}</p>
+                  )}
+                </div>
+                <span className={`flex items-center gap-1 text-xs ${job.status === "failed" ? "text-rose-300" : job.status === "done" ? "text-emerald-300" : "text-amber-300"}`}>
+                  {job.status === "running" && <Loader2 aria-hidden="true" className="h-3 w-3 animate-spin" />}
+                  {JOB_STATUS_LABEL[job.status] || job.status}
+                  {percent !== null && <span className="ml-1 tabular-nums">{percent}%</span>}
+                </span>
+              </div>
+              {percent !== null && (
+                <progress aria-label={`${label} progress`} value={percent} max={100} className="mt-2 h-1.5 w-full accent-amber-400" />
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </section>
   );
 }
 
@@ -396,20 +478,41 @@ function PublishPanel({ story, busy, onPublish }) {
   );
 }
 
+function reviewEdition(media) {
+  const edition = media.review_edition || media.approved_edition;
+  return edition && (edition.version === 3 || (edition.version === 2 && edition.kind === "short") || media.approved_edition) && edition.source === media.final && !media.final_stale ? edition : null;
+}
+
 function ResultsGrid({ story, media }) {
+  const edition = reviewEdition(media);
+  const short = edition?.kind === "short" ? edition : null;
+  const versions = [{ file: media.final, label: short ? "Original video" : "Final video", aspect: media.aspect,
+    seconds: short?.source_seconds ?? media.duration_sec }];
+  if (short) versions.push({ file: short.file, label: short.omitted?.length ? "Condensed Short" : "Full-story Short", aspect: "9:16", seconds: short.duration_sec });
   return (
-    <div className="grid gap-6 lg:grid-cols-3">
-      <div className="card-glow rounded-2xl border border-amber-500/10 bg-[#12141F] p-6">
-        <h3 className="mb-4 font-display text-lg font-semibold text-amber-300">Final 9:16 Master</h3>
-        <div className="phone-frame mx-auto w-72">
-          <video data-testid="final-video-player" src={`${MEDIA}${media.final}`} controls className="h-[512px] w-full bg-black object-contain" />
+    <div className={short ? "grid gap-6 lg:grid-cols-2" : "grid gap-6 lg:grid-cols-3"}>
+      {versions.map((version, i) => (
+        <div key={version.file} className="card-glow rounded-2xl border border-amber-500/10 bg-[#12141F] p-6">
+          <h3 className="mb-4 font-display text-lg font-semibold text-amber-300">{version.label}</h3>
+          <video data-testid={i ? "full-story-short-player" : "final-video-player"} src={`${MEDIA}${version.file}`}
+            preload="metadata" controls className="h-[400px] w-full bg-black object-contain" />
+          <div className="mt-3 text-center text-xs text-slate-400">
+            {[version.aspect, version.seconds && `${Math.round(version.seconds)}s`, i ? `${short.speed.toFixed(2)}×` : "", media.approved_edition?.file === version.file && "Approved for upload"].filter(Boolean).join(" · ")}
+          </div>
+          {i === 1 && short.omitted?.length > 0 && <details className="mt-3 text-sm text-slate-300">
+            <summary className="cursor-pointer">Omitted segments ({short.omitted.length})</summary>
+            <ul className="mt-2 space-y-2">{short.omitted.map(cut => <li key={cut.scene}>
+              <strong>Segment {cut.scene}</strong> · {cut.line}
+            </li>)}</ul>
+          </details>}
+          {edition?.kind === "over_limit" && <p className="text-amber-300">This master exceeds the ten-minute ceiling.</p>}
+          <a data-testid={i ? "download-full-story-short" : "export-shorts-mp4-button"} href={`${MEDIA}${version.file}`}
+            download={`${(story.title_english || "story").replace(/\s+/g, "-")}${i ? "-short" : ""}.mp4`}
+            className="mt-3 flex items-center justify-center gap-2 rounded-xl bg-amber-500 px-4 py-2.5 text-sm font-semibold text-[#090A0F] hover:bg-amber-400">
+            <Download className="h-4 w-4" /> Download MP4
+          </a>
         </div>
-        <div className="mt-3 text-center text-xs text-slate-500">{media.duration_sec ? `${media.duration_sec}s · 1080×1920 · 30fps` : ""}</div>
-        <a data-testid="export-shorts-mp4-button" href={`${MEDIA}${media.final}`} download={`${(story.title_english || "story").replace(/\s+/g, "-")}.mp4`}
-          className="mt-3 flex items-center justify-center gap-2 rounded-xl bg-amber-500 px-4 py-2.5 text-sm font-semibold text-[#090A0F] hover:bg-amber-400">
-          <Download className="h-4 w-4" /> Download MP4 (Shorts / Reels)
-        </a>
-      </div>
+      ))}
 
       <div className="card-glow rounded-2xl border border-amber-500/10 bg-[#12141F] p-6">
         <h3 data-testid="qa-report-accordion" className="mb-4 font-display text-lg font-semibold text-amber-300">Automated QA Report</h3>
@@ -460,6 +563,9 @@ function ResultsGrid({ story, media }) {
 // Story-wide "Request Edits" was removed (owner 2026-10-27): a free-text note let a model pick the scenes and fields to
 // change, and on Yayati it rewrote 8 unrelated scenes. Fixes go through the director on the segment itself.
 function ReviewBar({ story, busy, review }) {
+  const edition = reviewEdition(story.media);
+  const short = edition?.kind === "short" ? edition : null;
+  const locked = busy || !!story.media.approved_edition || ["approved", "published"].includes(story.status);
   return (
     <div data-testid="review-bar" className="card-glow flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-purple-500/25 bg-purple-950/20 p-6">
       <div>
@@ -468,9 +574,12 @@ function ReviewBar({ story, busy, review }) {
         {story.review_notes && <p className="mt-2 max-w-xl text-xs italic text-yellow-300">“{story.review_notes}”</p>}
       </div>
       <div className="flex flex-wrap gap-3">
-        <Button data-testid="review-approve-button" disabled={busy} className="bg-emerald-500 font-semibold text-[#090A0F] hover:bg-emerald-400" onClick={() => review("approve")}>
-          <CheckCircle2 className="mr-2 h-4 w-4" /> Approve for Upload
+        <Button data-testid="review-approve-button" disabled={locked || edition?.kind === "over_limit"} className="bg-emerald-500 font-semibold text-[#090A0F] hover:bg-emerald-400" onClick={() => review("approve", "", false, story.media.final)}>
+          <CheckCircle2 className="mr-2 h-4 w-4" /> {short ? "Approve original video" : "Approve for Upload"}
         </Button>
+        {short && <Button disabled={locked} onClick={() => review("approve", "", false, short.file)}>
+          {short.omitted?.length ? "Approve condensed Short" : "Approve full-story Short"}
+        </Button>}
         <Button data-testid="review-reject-button" disabled={busy} variant="outline" className="border-rose-500/40 text-rose-300 hover:bg-rose-500/10" onClick={() => review("reject", "Rejected by reviewer")}>
           <XCircle className="mr-2 h-4 w-4" /> Reject
         </Button>
@@ -518,13 +627,13 @@ export default function StoryDetailPage() {
     }
   }));
   const regen = (i, kind = "all") => act(() => api.post(`/stories/${id}/segments/${i}/regenerate`, { kind }).then(() => toast.success(`${kind === "visual" ? "Image / clip" : kind[0].toUpperCase() + kind.slice(1)} regeneration queued for segment ${i + 1}`)));
-  const review = (action, note = "", acceptQc = false) => act(async () => {
+  const review = (action, note = "", acceptQc = false, viewedFile = media.final) => act(async () => {
     try {
-      await api.post(`/stories/${id}/review`, { action, notes: note, accept_qc: acceptQc });
+      await api.post(`/stories/${id}/review`, { action, notes: note, accept_qc: acceptQc, viewed_file: viewedFile });
     } catch (e) {
       // character QC still flags scenes: approving needs an explicit "I checked them" confirmation
       if (action === "approve" && e?.response?.status === 409 && window.confirm(`${e.response.data.detail}\n\nApprove anyway?`)) {
-        await api.post(`/stories/${id}/review`, { action, notes: "Approved despite character QC flags (checked by reviewer)", accept_qc: true });
+        await api.post(`/stories/${id}/review`, { action, notes: "Owner approved the current cut despite review findings", accept_qc: true, owner_override: true, viewed_file: viewedFile });
       } else { throw e; }
     }
     toast.success(`Review recorded: ${action.replace("_", " ")}`);
@@ -571,8 +680,20 @@ export default function StoryDetailPage() {
   return (
     <div className="mx-auto max-w-7xl space-y-8 pb-16">
       <StoryHeader story={story} channel={channel} chunks={chunks} busy={busy} genScript={genScript} produce={produce} />
+      <ProductionProgress key={id} storyId={id} audit={media.quality?.final === media.final && !media.final_stale ? media.quality : null} />
 
       {story.error && <div data-testid="story-generation-error" className="max-h-56 overflow-auto whitespace-pre-wrap break-words rounded-xl border border-red-500/30 bg-red-950/30 px-4 py-3 text-sm text-red-300">{story.error}</div>}
+      {["needs_rework", "failed", "edits_requested"].includes(story.status) && (
+        <div className="rounded-xl border border-amber-500/30 p-4 space-y-3">
+          <h2 className="font-semibold">Recover this video</h2>
+          <p className="text-sm">{story.stage}</p>
+          {(story.media?.quality?.checks || []).filter(c => c.blocking && !c.ok).map(c => (
+            <p key={c.name} className="text-sm text-amber-200">{c.name}: {c.detail}</p>
+          ))}
+          <p className="text-sm">Recheck the current result and correct the failing parts. A new final must pass verification before approval.</p>
+          <Button disabled={busy} onClick={() => act(() => api.post(`/stories/${id}/recover`).then(r => toast.success(r.data.reason)))}>Recover and verify</Button>
+        </div>
+      )}
       <CharacterQCPanel story={story} regen={regen} busy={busy || story.status === "rendering"} />
       <ClipPanel story={story} refresh={refresh} disabled={busy || story.status === "rendering"} />
       {(chunks.length > 0 || story.mode === "stitch") && (

@@ -19,6 +19,7 @@ _EMPTY = {"yt_refresh": "", "ig_token": "", "ig_user": "", "yt_client_id": "", "
 FB_GRAPH = "https://graph.facebook.com/v21.0"
 FB_RUPLOAD = "https://rupload.facebook.com/video-upload/v21.0"
 FB_PAGE_SCOPES = ("pages_show_list", "pages_read_engagement", "pages_manage_posts")
+DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file"
 
 
 def yt_app(override: dict = None) -> tuple:
@@ -89,6 +90,41 @@ def youtube_auth_url(redirect_uri: str, state: str = "", app: dict = None) -> st
             "&scope=https://www.googleapis.com/auth/youtube.force-ssl%20"
             "https://www.googleapis.com/auth/yt-analytics.readonly"
             "&access_type=offline&prompt=consent&include_granted_scopes=true")
+
+
+def drive_app(app: dict = None) -> tuple:
+    """(client_id, client_secret) for Google Drive: the dedicated Drive OAuth client (DRIVE_CLIENT_ID / SECRET, owner
+    2026-11-21 — its own Cloud project with the Drive callback registered) when set, else the YouTube client."""
+    cid, secret = os.environ.get("DRIVE_CLIENT_ID", "").strip(), os.environ.get("DRIVE_CLIENT_SECRET", "").strip()
+    return (cid, secret) if cid and secret else yt_app(app)
+
+
+def drive_auth_url(redirect_uri: str, state: str = "", app: dict = None) -> str:
+    from urllib.parse import urlencode
+    return "https://accounts.google.com/o/oauth2/v2/auth?" + urlencode({
+        "client_id": drive_app(app)[0], "redirect_uri": redirect_uri, "response_type": "code",
+        "state": state, "scope": DRIVE_SCOPE, "access_type": "offline", "prompt": "consent",
+    })
+
+
+def drive_exchange_code(code: str, redirect_uri: str, app: dict = None) -> str:
+    cid, secret = drive_app(app)
+    with httpx.Client(timeout=60) as client:
+        response = client.post("https://oauth2.googleapis.com/token", data={
+            "code": code, "client_id": cid, "client_secret": secret,
+            "redirect_uri": redirect_uri, "grant_type": "authorization_code"})
+        response.raise_for_status()
+        token = response.json().get("refresh_token")
+    if not token:
+        raise RuntimeError("Google did not return a Drive refresh token. Retry consent and approve Drive access.")
+    return token
+
+
+def drive_credentials(refresh_token: str, app: dict):
+    from google.oauth2.credentials import Credentials
+    cid, secret = drive_app(app)
+    return Credentials(token=None, refresh_token=refresh_token, client_id=cid, client_secret=secret,
+                       token_uri="https://oauth2.googleapis.com/token", scopes=[DRIVE_SCOPE])
 
 
 def youtube_exchange_code(code: str, redirect_uri: str, app: dict = None) -> str:
@@ -211,8 +247,8 @@ def ig_publish(video_url: str, caption: str, thumb_url: str = None) -> dict:
     with httpx.Client(timeout=60) as client:
         data = {"media_type": "REELS", "video_url": video_url, "caption": caption[:2200],
                 "access_token": tok}
-        if thumb_url:
-            data["thumb_url"] = thumb_url
+        if thumb_url:  # a Reel's cover image is "cover_url" (thumb_url is not a Reels field; 2026-11-28)
+            data["cover_url"] = thumb_url
         r = client.post(f"{graph}/{uid}/media", data=data)
         r.raise_for_status()
         creation_id = r.json()["id"]

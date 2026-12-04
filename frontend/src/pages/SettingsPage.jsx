@@ -1,13 +1,13 @@
 import { useState, useEffect } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { CheckCircle2, Facebook, Instagram, KeyRound, Loader2, Plug, RefreshCw, ShieldCheck, ShieldAlert, XCircle, Youtube } from "lucide-react";
+import { CheckCircle2, Facebook, HardDrive, Instagram, KeyRound, Loader2, Plug, RefreshCw, ShieldCheck, ShieldAlert, XCircle, Youtube } from "lucide-react";
 import { api, usePoll } from "@/lib/api";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { toast } from "sonner";
 import { EngineSettingsCard, GenerationDiagnostics } from '../components/MediaEngines';
-import { connectYouTube, disconnectYouTube } from "@/lib/social";
+import { connectDrive, connectYouTube, disconnectDrive, disconnectYouTube } from "@/lib/social";
 import VoiceLibrary from "@/components/VoiceLibrary";
 
 const KEY_LABELS = {
@@ -274,6 +274,7 @@ function OwnGoogleClient({ creds, refreshCreds }) {
   const [busy, setBusy] = useState(false);
   useEffect(() => { if (app.client_id) setCid(app.client_id); }, [app.client_id]);
   const redirect = `${window.location.origin}/api/oauth/callback`;
+  const driveRedirect = `${window.location.origin}/api/oauth/drive/callback`;
   const save = async () => {
     setBusy(true);
     try {
@@ -297,6 +298,8 @@ function OwnGoogleClient({ creds, refreshCreds }) {
         <div className="mt-3 space-y-2">
           <p>Use your own Google Cloud OAuth client instead of the server's. In Google Cloud Console → Credentials → your OAuth client, add this <span className="text-slate-200">Authorised redirect URI</span>:</p>
           <code className="block select-all rounded bg-black/40 px-2 py-1 text-amber-200">{redirect}</code>
+          <p>Add this second authorised redirect URI to enable Google Drive uploads for Gemini repair:</p>
+          <code className="block select-all rounded bg-black/40 px-2 py-1 text-amber-200">{driveRedirect}</code>
           <Input data-testid="own-client-id" placeholder="Client ID (…apps.googleusercontent.com)" value={cid} onChange={(e) => setCid(e.target.value)} className="bg-black/40" />
           <Input data-testid="own-client-secret" type="password" placeholder={app.has_secret ? "Client secret (saved — enter to replace)" : "Client secret"} value={secret} onChange={(e) => setSecret(e.target.value)} className="bg-black/40" />
           <div className="flex gap-2">
@@ -353,6 +356,30 @@ function YouTubeCard({ creds, refreshCreds }) {
         </div>
       )}
       <OwnGoogleClient creds={creds} refreshCreds={refreshCreds} />
+    </div>
+  );
+}
+
+function DriveCard({ creds, refreshCreds }) {
+  const drive = creds?.accounts?.drive || {};
+  const [busy, setBusy] = useState(false);
+  const act = async () => {
+    setBusy(true);
+    try { await disconnectDrive(); await refreshCreds(); }
+    catch (e) { toast.error(e?.response?.data?.detail || "Drive disconnect failed"); }
+    finally { setBusy(false); }
+  };
+  return (
+    <div data-testid="drive-settings-card" className="card-glow rounded-2xl border border-blue-500/20 bg-[#12141F] p-6">
+      <div className="flex items-center gap-2"><HardDrive className="h-5 w-5 text-blue-300" />
+        <h3 className="font-display text-lg font-semibold text-slate-100">Google Drive for Gemini Repair</h3>
+        <Badge className={`border text-[10px] ${drive.connected ? "border-emerald-600/50 bg-emerald-950/60 text-emerald-300" : "border-white/15 text-slate-400"}`}>
+          {drive.connected ? "connected" : "not connected"}
+        </Badge>
+      </div>
+      <p className="mt-3 text-xs leading-relaxed text-slate-400">Gemini repair uploads the ready video to your Google Drive and includes its link with the flagged scene details. Uploads are private to your account unless you choose to share them.</p>
+      {drive.connected ? <Button size="sm" variant="outline" disabled={busy} onClick={act} className="mt-3 border-rose-500/40 text-rose-300">Disconnect</Button> :
+        <Button size="sm" disabled={busy || !creds?.youtube_oauth_setup} onClick={connectDrive} className="mt-3 bg-blue-600 text-white hover:bg-blue-500"><HardDrive className="mr-2 h-4 w-4"/>Connect my Google Drive</Button>}
     </div>
   );
 }
@@ -441,6 +468,11 @@ export default function SettingsPage() {
       refreshCreds();
       setParams({}, { replace: true });
     }
+    if (params.get("drive") === "connected") {
+      toast.success("Google Drive connected");
+      refreshCreds();
+      setParams({}, { replace: true });
+    }
   }, [params, setParams, refreshCreds]);
   const [routerStatus] = usePoll("/router-status", 30000);
   const [sched, refreshSched] = usePoll("/settings/scheduler", 30000);
@@ -462,6 +494,7 @@ export default function SettingsPage() {
         <InstagramCard ig={ig} refreshIg={refreshIg} />
         <FacebookCard fb={fb} refreshFb={refreshFb} igConnected={!!ig?.connected} />
         <YouTubeCard creds={creds} refreshCreds={refreshCreds} />
+        <DriveCard creds={creds} refreshCreds={refreshCreds} />
       </div>
 
       <SchedulerCard sched={sched} refreshSched={refreshSched} />

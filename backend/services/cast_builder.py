@@ -199,6 +199,8 @@ async def _age_variants(story: dict, refs: dict, style_key: str, note=None) -> d
     from services import character_library, face_id, life_stages, studio_repair
     sid = story["_id"]
     chunks = (story.get("script") or {}).get("chunks") or []
+    from services.recovery import restore_stage_characters
+    restore_stage_characters(story)
     plan = life_stages.plan(story, chunks)
     # stages the owner's package declares itself (a character with age_of + stage and its scenes in story.age_states:
     # "Vishwamitra in austerity") are drawn the same way — from the base portrait, through the identity gate

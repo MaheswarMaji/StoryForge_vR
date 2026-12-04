@@ -301,6 +301,10 @@ _SCHEMAS = {
     "editor":          _EDITOR_SCHEMA,
     "improve":         _IMPROVE_SCHEMA,
     "review-edits":    _REVIEW_EDIT_SCHEMA,
+    # services/story_dedup: is a new story one already made? (owner 2026-11-28)
+    "story-dedup":     {"type": "object", "required": ["same_as", "reason"],
+                        "properties": {"same_as": {"type": "string", "maxLength": 40},
+                                       "reason": {"type": "string", "maxLength": 300}}},
 }
 
 
@@ -346,7 +350,7 @@ _MODEL_LAYERS = {"gemma3:12b": (49, 0.165, 1.4),  # measured 2026-10-24: 9.1 GB 
                  "aya-expanse:32b": (40, 0.50, 4), "gemma4:31b": (60, 0.33, 8), "gemma4:26b": (30, 0.60, 8)}
 
 
-async def _free_gpu_layers(model: str, num_ctx: int = 4096) -> int:
+async def _free_gpu_layers(model: str, num_ctx: int = 4096, background_ok: bool = False) -> int:
     """Layers of a creative model to offload when the A2 is FREE (owner 2026-10-22: "even GPU can be explored if free"):
     no studio job queued/running and enough free VRAM; 0 = stay on CPU. Videos always keep priority."""
     import subprocess
@@ -357,7 +361,7 @@ async def _free_gpu_layers(model: str, num_ctx: int = 4096) -> int:
         if studio_local._GLOBAL.locked():
             print("[llm] GPU busy with a studio job — CPU for this call", flush=True)
             return 0
-        if _call_priority() >= 2:  # new scripts / background: leave the GPU to a video being rendered
+        if _call_priority() >= 2 and not background_ok:  # new scripts / background: leave the GPU to a video being rendered
             from db import db
             if await db.jobs.count_documents({"type": {"$in": ["produce", "auto_repair", "restage"]}, "status": "running"}, limit=1):
                 print("[llm] a render is running — background call stays on the CPU", flush=True)
@@ -427,8 +431,10 @@ _OLLAMA_SEM = None
 
 # Who goes first when the Ollama slot frees up (owner 2026-10-22: a render waited 82 min for two new scripts):
 # a video being finished, then fixes, then new scripts, then background work. FIFO within a priority.
+# "segment" (book story detection) is background work since it reads the whole book: ~165 calls of ~12 min for a
+# 977-page Puran (2026-11-28) — at 1 it would have held the single slot ahead of every script for a day and more
 JOB_PRIORITY = {"produce": 0, "auto_repair": 0, "restage": 0,
-                "segment": 1, "segment_fix": 1, "edit_request": 1, "improve": 1, "background": 1, "element": 1,
+                "segment": 3, "segment_fix": 1, "edit_request": 1, "improve": 1, "background": 1, "element": 1,
                 "character_portrait": 1, "translate": 1, "variants": 1,
                 "script": 2, "script_segment": 2,
                 "news": 3, "engagement": 3, "ocr": 3, "publish": 3}
@@ -528,6 +534,26 @@ async def _job_heartbeat():
         pass
 
 
+async def _acquire_beating(sem: "_PrioritySlot", prio: int):
+    """Take the slot, beating the job's heartbeat every minute while queued. A render waiting behind another job's
+    CPU call is not stuck: 2026-11-29..12-03 renders waited up to 3.8 h for the slot without a beat, the self-heal
+    read that as "no progress for 120 min" and cancelled ~15 of them ("Stalled twice")."""
+    acq = asyncio.ensure_future(sem.acquire(prio))
+    try:
+        while True:
+            done, _ = await asyncio.wait({acq}, timeout=60)
+            if done:
+                acq.result()
+                return
+            await _job_heartbeat()
+    except BaseException:
+        if not acq.done():
+            acq.cancel()  # _PrioritySlot.acquire tombstones its entry / passes on a slot granted meanwhile
+        elif not acq.cancelled() and acq.exception() is None:
+            sem.release()  # granted, but we are being cancelled before using it
+        raise
+
+
 async def _stream_chat(client, url: str, payload: dict, kind: str) -> tuple:
     """POST /api/chat streaming; returns (status, body) where body is the final message dict (content joined) or the
     error text. Stops early with RunawayGeneration when the reply loops."""
@@ -557,6 +583,53 @@ async def _stream_chat(client, url: str, payload: dict, kind: str) -> tuple:
                     raise RunawayGeneration(f"generation loop stopped after {len(text)} chars: {why} (saved {path})")
     final.setdefault("message", {})["content"] = "".join(parts)
     return 200, final
+
+
+def _gpu_text_model() -> str:
+    """owner 2026-12-04 ("As proposed"): a render's text checks run on this model on the idle A2 instead of gemma3:27b on
+    the shared CPU (one 680-token check took 6.5 h there under load). "" turns it off."""
+    return os.environ.get("OLLAMA_GPU_TEXT_MODEL", "gemma3:12b").strip()
+
+
+async def _gpu_text_allowed() -> bool:
+    """Only while db.settings gpu_text.until is in the future. Owner 2026-12-04: "only for this time, keep GPU exclusively
+    for its main purpose" — a one-off to clear the stalled backlog; afterwards the A2 draws stills/clips only."""
+    try:
+        from datetime import datetime, timezone
+        from db import db
+        doc = await db.settings.find_one({"key": "gpu_text"}) or {}
+        until = doc.get("until")
+        if not until:
+            return False
+        if until.tzinfo is None:
+            until = until.replace(tzinfo=timezone.utc)
+        return datetime.now(timezone.utc) < until
+    except Exception:
+        return False
+
+
+async def _gpu_route(model: str, num_ctx: int) -> tuple:
+    """(model, layers) for a video's own call (priority 0-1) that would otherwise run on the CPU: the GPU text model,
+    once the A2 is free. A library batch or a still/clip job holds it a few minutes — wait up to GPU_TEXT_WAIT_S for it
+    rather than queue behind the CPU (hours); still busy then → (model, 0), the CPU as before."""
+    import time
+    gm = _gpu_text_model()
+    prio = _call_priority()
+    if not gm or prio > 2 or model == gm or not await _gpu_text_allowed():
+        return model, 0
+    # owner 2026-12-04 "Get bhagwat stories in production at earliest even with use of GPU": a new script's local checks
+    # (priority 2) use the card too, when it is free at that moment — never waiting, so a video keeps first claim
+    deadline = time.monotonic() + (int(os.environ.get("GPU_TEXT_WAIT_S", "900")) if prio <= 1 else 0)
+    while True:
+        n = await _free_gpu_layers(gm, num_ctx, background_ok=prio == 2)
+        if n:
+            print(f"[llm] {model} → {gm} on the GPU for this {'video' if prio <= 1 else 'script'} call", flush=True)
+            return gm, n
+        if time.monotonic() > deadline:
+            print(f"[llm] GPU still busy after {os.environ.get('GPU_TEXT_WAIT_S', '900')} s — {model} on the CPU", flush=True)
+            return model, 0
+        await _job_heartbeat()
+        await asyncio.sleep(20)
 
 
 async def _ollama_json(system: str, prompt: str, model: str = "",
@@ -598,6 +671,13 @@ async def _ollama_json(system: str, prompt: str, model: str = "",
 
     format_value = _schema_for(session, kind)
     gpu_layers = await _free_gpu_layers(_model, bounds["num_ctx"]) if creative else 0
+    if not gpu_layers:
+        _model, gpu_layers = await _gpu_route(_model, bounds["num_ctx"])
+        if gpu_layers:
+            cached = await _cache_get(_model, system, prompt, ckind)
+            if cached is not None:
+                print(f"[llm] <- ollama {_model} cache hit kind={kind}", flush=True)
+                return cached
     if gpu_layers:
         # the shared :11434 server runs with CUDA_VISIBLE_DEVICES="" (other apps stay off the GPU), so num_gpu sent
         # there was silently ignored and every "GPU" creative call ran on the contended CPU at 3-5 tok/s (found
@@ -633,12 +713,14 @@ async def _ollama_json(system: str, prompt: str, model: str = "",
     }
     prompt_len = len(system) + len(prompt)
     t0 = time.monotonic()
-    sem = _ollama_semaphore()
+    # a GPU call does not take the CPU slot: the studio lock below serialises the card (2026-12-04: video checks bound
+    # for the idle A2 waited hours behind CPU calls)
+    sem = _PrioritySlot(1) if gpu_layers else _ollama_semaphore()
     prio = _call_priority()
     if sem.locked():
         print(f"[llm] .. ollama {_model} kind={kind} waiting on CPU slot "
               f"(concurrency={_ollama_concurrency()}, priority {prio})", flush=True)
-    await sem.acquire(prio)
+    await _acquire_beating(sem, prio)
     try:
         wait_elapsed = time.monotonic() - t0
         schema_note = " schema" if format_value != "json" else ""

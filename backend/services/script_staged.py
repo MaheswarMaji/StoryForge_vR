@@ -108,15 +108,28 @@ def section_issues(chunks: list, want: int, earlier: list) -> list:
 
 
 async def write(story: dict, channel: dict, target_seconds: int, roster: list, lang_name: str, nudge: str = "") -> dict:
-    n = max(3, round(target_seconds / 10))
+    from services.agents import source_identity_block as agents_source_identity  # book source + verbatim lines
+    # ~10 s of narration per scene at normal speed; a faster channel voice (owner 2026-12-04: 1.2x) speaks a scene in
+    # less, so more scenes fill the same length — never past the render limit (render_chunks drops scenes beyond it)
+    from services.limits import MAX_SCENES
+    speed = max(0.8, min(1.5, float((channel or {}).get("voice_speed") or 1.0)))
+    n = max(3, min(MAX_SCENES, round(target_seconds * speed / 10)))
     roster_ids = [c.get("id") for c in roster or [] if isinstance(c, dict) and c.get("id")]
     cast_lines = "\n".join(f"- {c.get('id')}: {c.get('name')} — {str(c.get('description') or '')[:160]}" for c in roster or [])
     source = (story.get("source_text") or "").strip()
     about = {k: story.get(k) for k in ("title_english", "title_hindi", "characters", "setting", "conflict", "twist",
                                         "climax", "resolution", "moral", "emotional_tone") if story.get(k)}
+    # a book story's own pages go in WHOLE (owner 2026-12-04: "send whole story … it should reveal the whole of the
+    # selected stories"): at 8,000 chars a 4-9 page Bhagwat episode lost its later events and ending
+    cap = 24000 if story.get("book_id") else 8000
+    plan = story.get("bhagwat_plan") or {}
+    events = "; ".join(plan.get("key_events") or [])
     base = (f"STORY: {json.dumps(about, ensure_ascii=False, default=str)[:3000]}\n"
-            + (f"SOURCE (follow its facts faithfully):\n{source[:8000]}\n" if source else "")
-            + f"CHARACTERS (cast ids):\n{cast_lines or '- (none)'}\n")
+            + (f"SOURCE (follow its facts faithfully; tell the WHOLE episode through its ending):\n{source[:cap]}\n"
+               if source else "")
+            + (f"KEY EVENTS that must all be told, in order: {events}\n" if events else "")
+            + f"CHARACTERS (cast ids):\n{cast_lines or '- (none)'}\n"
+            + agents_source_identity(story))
 
     # 1. outline
     from services import channel_learning
@@ -164,12 +177,21 @@ Now write scenes {start + 1}-{start + len(part)} — exactly {len(part)} scenes,
   pose, action, setting, light; name characters, do not describe their faces.
 - "beat" and "cast" exactly as in the outline; {shots.prompt_menu()}; {sfx.prompt_menu()}; "emotion"; "music_mood".
 Visual style: {render_opts.art_style(story, channel)}. Return JSON only: {{"chunks": [...]}}"""
+        # owner 2026-12-04 "mention skandha and adhyay to keep it authentic": the opening names its place in the book
+        from services import book_source
+        ref = story.get("source_ref") if isinstance(story.get("source_ref"), dict) else {}
+        spoken = book_source.spoken_source(ref) if start == 0 else ""
+        if spoken:
+            sprompt += (f"\n\nSOURCE MENTION (required): in scene 1 or 2 the narrator names where this katha is told — "
+                        f"\"{spoken}\" — naturally, in one phrase, with both the skandha and the adhyay.")
         got, best = [], None
         for attempt in range(2):
             data = await ask_json("You write vivid, faithful Hindi narration for mythology videos. JSON only.", sprompt,
                                   session="script-section", retries=1)
             got = [c for c in (data or {}).get("chunks") or [] if isinstance(c, dict)]
             issues = section_issues(got, len(part), earlier)
+            if spoken and not any(book_source.mentions_source(c.get("voiceover"), ref) for c in got[:2]):
+                issues.append(f"scene 1 or 2 must name the source with skandha and adhyay: \"{spoken}\"")
             print(f"[script] section {start + 1}-{start + len(part)} attempt {attempt + 1}: {len(got)} scenes, "
                   f"{issues or 'ok'}", flush=True)
             # keep the best attempt with the right count: a retry that returned 15 scenes restarted the story and its
@@ -180,6 +202,8 @@ Visual style: {render_opts.art_style(story, channel)}. Return JSON only: {{"chun
                 break
             sprompt += "\n\nYour previous answer broke these rules: " + "; ".join(issues) + ". Write it again."
         got = best[1] if best else got
+        if spoken and got and not any(book_source.mentions_source(c.get("voiceover"), ref) for c in got[:2]):
+            got[0]["voiceover"] = f"{spoken} की कथा है। " + str(got[0].get("voiceover") or "")  # never left out
         for k, c in enumerate(got[:len(part)]):  # the outline decides beat and cast
             c["beat"], c["cast"] = part[k].get("beat"), [x for x in part[k].get("cast") or [] if x in roster_ids or not roster_ids]
         chunks.extend(got[:len(part)])

@@ -27,7 +27,7 @@ FFMPEG = str(Path.home() / "studio/bin/ffmpeg")
 UA = "StoryForge-SFX-Collector/1.0 (https://storyforge.driftquant.com; sound-effects library builder)"
 COMMONS = "https://commons.wikimedia.org/w/api.php"
 TAGS = {t: (v[2], v[3]) for t, v in CATALOG.items()}   # tag -> (search queries, CLAP description)
-NOT_SFX = re.compile(r"song|music|symphon|orchestra|concerto|sonata|anthem|band\b|choir|podcast|interview|lecture|speech|"
+NOT_SFX = re.compile(r"song|music|symphon|orchestra|concerto|sonata|anthem|band\b|choir|podcast|interview|lecture|speech|remarks|press briefing|press conference|weekly address|LL-Q\d+|pronunciation|"
                      r"read by|reading|poem|librivox|chapter|episode|radio|news|pronunciation|lyrics|album|track \d|- \d\d -|"
                      r"^LL-Q|\brag\b|\(\d{4}\)|waltz|march no|opera|sermon", re.I)
 

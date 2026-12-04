@@ -90,9 +90,39 @@ def _cues(c: dict, text: str, cast: list = None) -> str:
         return "old"
     if re.search(rf"\b(?:middle-aged|greying|graying|grey-haired|gray-haired|mature|older)\s+{who}", t):
         return "middle"
-    if re.search(rf"\b(?:young|youthful|teenage|adolescent)\s+{who}", t):
+    if re.search(rf"\b(?:grown[- ]up|full[- ]grown|fully[- ]grown|grown|adult)\s+{who}", t) or \
+            re.search(rf"\b(?:{n})\b[^.;]{{0,30}}\b(?:now grown|all grown|grown up|grows up|grew up|now an adult|"
+                      rf"now a man|now a woman|as an adult)\b", t):
+        return "adult"
+    if re.search(rf"\b(?:teenage|adolescent)\s+{who}", t):
+        return "teen"
+    if re.search(rf"\b(?:young|youthful)\s+{who}", t):
         return "youth"
     return ""
+
+
+# what nobody does in swaddling clothes: wage war, be crowned, sit on a throne by themselves
+DEED = re.compile(r"battlefield|\bleads? (?:his|her|the|an?) army|drawn bow|ready for war|going to war|\bbeing crowned|"
+                  r"\bis crowned|\bcrowned as|crown (?:up)?on (?:his|her) head|"
+                  r"\b(?:seated|sitting|sits) (?:up)?on (?:a|an|the|his|her) (?:\w+ )?throne")
+INFANT = re.compile(r"\b(?:baby|infant|newborn|cradle|lap|carried|held in|in (?:his|her) arms)\b")
+
+
+def _reigns(c: dict, text: str) -> bool:
+    from services.cast_design import _names
+    n = _names(c)
+    return bool(n and re.search(rf"\b(?:{n})\b[^.;]{{0,20}}\b(?:ruling|rules|reigns|reigning)\b", text.lower()))
+
+
+def _outgrown(c: dict, text: str, cast: list = None) -> bool:
+    """An infant whom the scene gives an adult's deed has grown up, also when the script doesn't say so (2026-11-22:
+    Mandhata was crowned and went to war as a swaddled baby)."""
+    from services.cast_design import _names
+    n, t = _names(c), _mask_others(c, text, cast)
+    if not n or INFANT.search(t):
+        return False
+    m = re.search(rf"\b(?:{n})\b[^.;]{{0,90}}", t)
+    return bool(m and DEED.search(m.group(0)))
 
 
 def _jump(text: str) -> int:
@@ -127,6 +157,16 @@ def plan(story: dict, chunks: list) -> dict:
             vis = f"{ch.get('visual') or ''} {ch.get('video_prompt') or ''}"
             cur += _jump(f"{vis} {ch.get('voiceover') or ''}")
             cue = _cues(c, vis, story.get("characters"))
+            if not cue and base_age <= 2 and _outgrown(c, vis, story.get("characters")):
+                cue = "adult"
+            if cue == "adult" and base_stage != "child":
+                cue = ""          # "grown-up" only matters for someone drawn as a child
+            if base_stage == "child" and cue in ("", "youth") and _reigns(c, vis):
+                cue = "adult"     # "King Dhruva ruling justly": the child hero has grown up
+            if cue == "youth" and base_stage == "child" and base_age > 2:
+                cue = "base"      # "Young Dhruva" is the five-year-old himself, not a youth of 19
+            if cue == "teen":
+                cue = "youth"
             if cue == "youth" and base_stage in ("youth", "adult"):
                 cue = "base"  # "young Yayati" in a myth means not-yet-old: his own portrait, not a teenager
             if cue == "base":

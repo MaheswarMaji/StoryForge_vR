@@ -1,0 +1,9 @@
+[Unit]
+Description=StoryForge daily upload (07:00 IST)
+
+[Timer]
+OnCalendar=*-*-* 07:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

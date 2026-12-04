@@ -1,0 +1,525 @@
+{
+  "retrieved_at": "2026-11-15T09:26:29.250347+00:00",
+  "learning_settings": [
+    {
+      "key": "channel_learning",
+      "analytics_enabled": false,
+      "analytics_error": "<HttpError 403 when requesting https://youtubeanalytics.googleapis.com/v2/reports?ids=channel%3D%3DMINE&startDate=2026-10-26&endDate=2026-11-12&filters=video%3D%3DGFkjBBMZiVY&metrics=views%2CestimatedMinutesWatched%2CaverageViewDuration%2CaverageViewPercentage%2CsubscribersGained%2Cshares&alt=json r",
+      "last_collect": "2026-11-12 12:26:26.163000",
+      "videos": 7,
+      "last_learn_try": "2026-11-13 06:55:41.872000",
+      "last_report": "2026-11-12 13:24:23.077000"
+    },
+    {
+      "key": "channel_playbook",
+      "at": "2026-11-12 12:38:37.873000",
+      "based_on": {
+        "videos": 5,
+        "views": 354
+      },
+      "experiment": {
+        "area": "topic",
+        "try": "Create a video on a well-known Mahabharata/Ramayana conflict or mystery featuring major deities (e.g., Shiva or Hanuman) with a Hindi mystery title and visual mystery hook.",
+        "why": "Testing if popular character affinity consistently drives higher initial CTR and view velocity compared to niche stories.",
+        "measure": "Views per day in the first 7 days exceeding 10.0 and likes per 100 views > 8.0."
+      },
+      "last_experiment_result": "not tested yet",
+      "rules": [
+        {
+          "area": "topic",
+          "rule": "Prioritize high-awareness mythological characters (Krishna, Arjuna, Shiva, Hanuman) over obscure Puranic lore to build an initial core audience.",
+          "evidence": "Krishna video generated 194 views (10.8/day) and Arjuna generated 90 views (6.0/day), compared to Yayati (23 views) and Manivati (12 views).",
+          "confidence": "medium"
+        },
+        {
+          "area": "title",
+          "rule": "Use Hindi script with strong paradox or mystery angles in the title rather than pure English titles.",
+          "evidence": "The purely English title 'Arjuna vs Babruvahana' had the lowest like ratio (1.11%), whereas Hindi titles achieved up to 11.43% likes per 100 views.",
+          "confidence": "low"
+        },
+        {
+          "area": "hook",
+          "rule": "Begin hooks with visual imagery or intriguing storytelling suspense rather than direct rhetorical questions.",
+          "evidence": "The top performing Krishna video opened with visual mystery ('हज़ारों वर्षों से... एक योद्धा इस अंधेरी गुफा में सो रहा था'), beating standard question hooks.",
+          "confidence": "low"
+        },
+        {
+          "area": "upload_time",
+          "rule": "Publish long-form video content on weekend evenings around 18:00–19:00 IST.",
+          "evidence": "Sunday 18:23 upload resulted in the channel's highest performance (10.8 views/day), while Sunday 01:58 IST yielded only 2.6 views/day.",
+          "confidence": "low"
+        }
+      ],
+      "summary": "With a total of 354 views across 5 videos, sample size is quite small and most variance can be attributed to topic popularity and YouTube recommendation RNG. However, major deities and well-known figures like Krishna (194 views, 10.8 views/day) and Arjuna (90 views, 6.0 views/day) significantly outperform lesser-known obscure Puranic tales like King Yayati (23 views) or Princess Manivati (12 views). Titles focusing on mystery/curiosity with high-stakes central figures combined with Sunday evening uploads (18:23 IST) yielded the highest reach.",
+      "version": 1,
+      "owner_rules": [
+        {
+          "area": "topic",
+          "rule": "Choose lesser-known but authentic episodes of famous, widely worshipped figures (Krishna, Hanuman, Shiva, Rama, Arjuna, Ganesha, Durga …) — the rare story keeps the channel distinctive, the famous name is what people search for. Not obscure characters on their own.",
+          "set_at": "2026-11-12 12:41:46.871000"
+        },
+        {
+          "area": "upload_time",
+          "rule": "Daily upload at 18:30 IST from 2026-11-12 to 2026-11-26 (evening test); compare with the earlier 07:00 uploads, then keep the better time.",
+          "set_at": "2026-11-12 12:41:46.871000"
+        }
+      ]
+    }
+  ],
+  "history": [
+    {
+      "version": 1,
+      "rules": [
+        {
+          "area": "topic",
+          "rule": "Prioritize high-awareness mythological characters (Krishna, Arjuna, Shiva, Hanuman) over obscure Puranic lore to build an initial core audience.",
+          "evidence": "Krishna video generated 194 views (10.8/day) and Arjuna generated 90 views (6.0/day), compared to Yayati (23 views) and Manivati (12 views).",
+          "confidence": "medium"
+        },
+        {
+          "area": "title",
+          "rule": "Use Hindi script with strong paradox or mystery angles in the title rather than pure English titles.",
+          "evidence": "The purely English title 'Arjuna vs Babruvahana' had the lowest like ratio (1.11%), whereas Hindi titles achieved up to 11.43% likes per 100 views.",
+          "confidence": "low"
+        },
+        {
+          "area": "hook",
+          "rule": "Begin hooks with visual imagery or intriguing storytelling suspense rather than direct rhetorical questions.",
+          "evidence": "The top performing Krishna video opened with visual mystery ('हज़ारों वर्षों से... एक योद्धा इस अंधेरी गुफा में सो रहा था'), beating standard question hooks.",
+          "confidence": "low"
+        },
+        {
+          "area": "upload_time",
+          "rule": "Publish long-form video content on weekend evenings around 18:00–19:00 IST.",
+          "evidence": "Sunday 18:23 upload resulted in the channel's highest performance (10.8 views/day), while Sunday 01:58 IST yielded only 2.6 views/day.",
+          "confidence": "low"
+        }
+      ],
+      "experiment": {
+        "area": "topic",
+        "try": "Create a video on a well-known Mahabharata/Ramayana conflict or mystery featuring major deities (e.g., Shiva or Hanuman) with a Hindi mystery title and visual mystery hook.",
+        "why": "Testing if popular character affinity consistently drives higher initial CTR and view velocity compared to niche stories.",
+        "measure": "Views per day in the first 7 days exceeding 10.0 and likes per 100 views > 8.0."
+      },
+      "summary": "With a total of 354 views across 5 videos, sample size is quite small and most variance can be attributed to topic popularity and YouTube recommendation RNG. However, major deities and well-known figures like Krishna (194 views, 10.8 views/day) and Arjuna (90 views, 6.0 views/day) significantly outperform lesser-known obscure Puranic tales like King Yayati (23 views) or Princess Manivati (12 views). Titles focusing on mystery/curiosity with high-stakes central figures combined with Sunday evening uploads (18:23 IST) yielded the highest reach.",
+      "last_experiment_result": "not tested yet",
+      "based_on": {
+        "videos": 5,
+        "views": 354
+      },
+      "at": "2026-11-12 12:38:37.873000"
+    }
+  ],
+  "snapshots": [
+    {
+      "age_days": 4.67,
+      "at": "2026-11-12 12:26:26.162000",
+      "comment_texts": [],
+      "comments": 0,
+      "day": "2026-11-12",
+      "duration_s": 302,
+      "likes": 1,
+      "owner": "user_ada220112fe5",
+      "story_id": "6ae2415958536ecbb11243de",
+      "title": "जब राजकुमारी की आवाज़ बन गई नाग का भयानक शाप! 🐍 The Serpent's Curse",
+      "video_id": "vx8ZW3m9KbM",
+      "views": 12
+    },
+    {
+      "age_days": 1.03,
+      "at": "2026-11-12 12:26:26.161000",
+      "comment_texts": [],
+      "comments": 0,
+      "day": "2026-11-12",
+      "duration_s": 451,
+      "likes": 0,
+      "owner": "user_ada220112fe5",
+      "story_id": "6ae0fe61e865331b34da7900",
+      "title": "आखिरी रोटी का दान और यक्ष का रहस्य! 😱 The Brahmin's Ultimate Test | GD_Shrimad_Katha",
+      "video_id": "vz1-7Q8Ykeo",
+      "views": 112
+    },
+    {
+      "age_days": 1.14,
+      "at": "2026-11-12 12:26:26.160000",
+      "comment_texts": [],
+      "comments": 0,
+      "day": "2026-11-12",
+      "duration_s": 368,
+      "likes": 0,
+      "owner": "user_ada220112fe5",
+      "story_id": "6ae0f029e865331b34da78fb",
+      "title": "राजकुमार का दिव्य श्राप!",
+      "video_id": "Xd0gtvnBedU",
+      "views": 19
+    },
+    {
+      "age_days": 14.98,
+      "at": "2026-11-12 12:26:26.159000",
+      "comment_texts": [],
+      "comments": 0,
+      "day": "2026-11-12",
+      "duration_s": 396,
+      "likes": 1,
+      "owner": "user_ada220112fe5",
+      "story_id": "6adfbfaea2340439eb62dabc",
+      "title": "Arjuna vs Babruvahana: The Epic Father-Son Showdown!",
+      "video_id": "tcdLMnakRLQ",
+      "views": 90
+    },
+    {
+      "age_days": 15.95,
+      "at": "2026-11-12 12:26:26.158000",
+      "comment_texts": [],
+      "comments": 0,
+      "day": "2026-11-12",
+      "duration_s": 337,
+      "likes": 1,
+      "owner": "user_ada220112fe5",
+      "story_id": "6addfc52855d6dd9dff6496d",
+      "title": "राजा ययाति का श्राप: क्या एक पिता अपने बेटे का भविष्य नष्ट कर सकता ह?",
+      "video_id": "QqvrbPEPWOE",
+      "views": 23
+    },
+    {
+      "age_days": 17.98,
+      "at": "2026-11-12 12:26:26.156000",
+      "comment_texts": [
+        "Jai Shri Krishna ❤❤"
+      ],
+      "comments": 1,
+      "day": "2026-11-12",
+      "duration_s": 313,
+      "likes": 11,
+      "owner": "user_ada220112fe5",
+      "story_id": "6adaf7ab464bead55f3a145d",
+      "title": "कृष्ण का युद्ध से भागने का रहस्य!",
+      "video_id": "jQ9Z-H92P8E",
+      "views": 194
+    },
+    {
+      "age_days": 17.19,
+      "at": "2026-11-12 12:26:22.656000",
+      "comment_texts": [],
+      "comments": 0,
+      "day": "2026-11-12",
+      "duration_s": 357,
+      "likes": 4,
+      "owner": "user_ada220112fe5",
+      "story_id": "6ad9c0de0c8c7995e152c40c",
+      "title": "सावित्री ने मृत्यु को कैसे हराया?",
+      "video_id": "GFkjBBMZiVY",
+      "views": 35
+    }
+  ],
+  "channels": [
+    {
+      "saved_channel": {
+        "channel_id": "UCXTBgbYNiRlmg6ZRFHUGcwA",
+        "title": "GD_Shrimad_Bhagwat_Katha"
+      },
+      "channel": {
+        "channel_id": "UCXTBgbYNiRlmg6ZRFHUGcwA",
+        "title": "GD_Shrimad_Bhagwat_Katha",
+        "subscribers": 15,
+        "total_views": 552,
+        "videos": 11
+      },
+      "videos": [
+        {
+          "video_id": "c9F4UdmNVk8",
+          "title": "क्या आप जानते हैं राजा का शापित शहर?",
+          "published_at": "2026-11-14",
+          "thumbnail": "https://i.ytimg.com/vi/c9F4UdmNVk8/mqdefault.jpg",
+          "views": 26,
+          "likes": 0,
+          "comments": 0
+        },
+        {
+          "video_id": "MTtvnsu2u0Q",
+          "title": "आधा सोने का नेवला और युधिष्ठिर का महायज्ञ",
+          "published_at": "2026-11-13",
+          "thumbnail": "https://i.ytimg.com/vi/MTtvnsu2u0Q/mqdefault.jpg",
+          "views": 0,
+          "likes": 0,
+          "comments": 0
+        },
+        {
+          "video_id": "qY2OwQiIMtk",
+          "title": "राजा वीरसेन के दरबार में आया दिव्य वस्त्र, फिर खुला वो रहस्य! 😱",
+          "published_at": "2026-11-13",
+          "thumbnail": "https://i.ytimg.com/vi/qY2OwQiIMtk/mqdefault.jpg",
+          "views": 7,
+          "likes": 0,
+          "comments": 0
+        },
+        {
+          "video_id": "vz1-7Q8Ykeo",
+          "title": "आखिरी रोटी का दान और यक्ष का रहस्य! 😱 The Brahmin's Ultimate Test | GD_Shrimad_Katha",
+          "published_at": "2026-11-11",
+          "thumbnail": "https://i.ytimg.com/vi/vz1-7Q8Ykeo/mqdefault.jpg",
+          "views": 116,
+          "likes": 0,
+          "comments": 0
+        },
+        {
+          "video_id": "Xd0gtvnBedU",
+          "title": "राजकुमार का दिव्य श्राप!",
+          "published_at": "2026-11-11",
+          "thumbnail": "https://i.ytimg.com/vi/Xd0gtvnBedU/mqdefault.jpg",
+          "views": 20,
+          "likes": 0,
+          "comments": 0
+        },
+        {
+          "video_id": "vx8ZW3m9KbM",
+          "title": "जब राजकुमारी की आवाज़ बन गई नाग का भयानक शाप! 🐍 The Serpent's Curse",
+          "published_at": "2026-11-07",
+          "thumbnail": "https://i.ytimg.com/vi/vx8ZW3m9KbM/mqdefault.jpg",
+          "views": 12,
+          "likes": 1,
+          "comments": 0
+        },
+        {
+          "video_id": "tcdLMnakRLQ",
+          "title": "Arjuna vs Babruvahana: The Epic Father-Son Showdown!",
+          "published_at": "2026-10-28",
+          "thumbnail": "https://i.ytimg.com/vi/tcdLMnakRLQ/mqdefault.jpg",
+          "views": 90,
+          "likes": 1,
+          "comments": 0
+        },
+        {
+          "video_id": "QqvrbPEPWOE",
+          "title": "राजा ययाति का श्राप: क्या एक पिता अपने बेटे का भविष्य नष्ट कर सकता ह?",
+          "published_at": "2026-10-27",
+          "thumbnail": "https://i.ytimg.com/vi/QqvrbPEPWOE/mqdefault.jpg",
+          "views": 23,
+          "likes": 1,
+          "comments": 0
+        },
+        {
+          "video_id": "GFkjBBMZiVY",
+          "title": "सावित्री ने मृत्यु को कैसे हराया?",
+          "published_at": "2026-10-26",
+          "thumbnail": "https://i.ytimg.com/vi/GFkjBBMZiVY/mqdefault.jpg",
+          "views": 35,
+          "likes": 4,
+          "comments": 0
+        },
+        {
+          "video_id": "PMdQl1T0upk",
+          "title": "Garuda vs Hanuman: Who's the REAL Hero?",
+          "published_at": "2026-10-25",
+          "thumbnail": "https://i.ytimg.com/vi/PMdQl1T0upk/mqdefault.jpg",
+          "views": 59,
+          "likes": 4,
+          "comments": 0
+        },
+        {
+          "video_id": "jQ9Z-H92P8E",
+          "title": "कृष्ण का युद्ध से भागने का रहस्य!",
+          "published_at": "2026-10-25",
+          "thumbnail": "https://i.ytimg.com/vi/jQ9Z-H92P8E/mqdefault.jpg",
+          "views": 194,
+          "likes": 11,
+          "comments": 1
+        }
+      ],
+      "video_details": {
+        "c9F4UdmNVk8": {
+          "views": 26,
+          "likes": 0,
+          "comments": 0,
+          "title": "क्या आप जानते हैं राजा का शापित शहर?",
+          "duration_s": 329
+        },
+        "MTtvnsu2u0Q": {
+          "views": 0,
+          "likes": 0,
+          "comments": 0,
+          "title": "आधा सोने का नेवला और युधिष्ठिर का महायज्ञ",
+          "duration_s": 214
+        },
+        "qY2OwQiIMtk": {
+          "views": 7,
+          "likes": 0,
+          "comments": 0,
+          "title": "राजा वीरसेन के दरबार में आया दिव्य वस्त्र, फिर खुला वो रहस्य! 😱",
+          "duration_s": 304
+        },
+        "vz1-7Q8Ykeo": {
+          "views": 116,
+          "likes": 0,
+          "comments": 0,
+          "title": "आखिरी रोटी का दान और यक्ष का रहस्य! 😱 The Brahmin's Ultimate Test | GD_Shrimad_Katha",
+          "duration_s": 451
+        },
+        "Xd0gtvnBedU": {
+          "views": 20,
+          "likes": 0,
+          "comments": 0,
+          "title": "राजकुमार का दिव्य श्राप!",
+          "duration_s": 368
+        },
+        "vx8ZW3m9KbM": {
+          "views": 12,
+          "likes": 1,
+          "comments": 0,
+          "title": "जब राजकुमारी की आवाज़ बन गई नाग का भयानक शाप! 🐍 The Serpent's Curse",
+          "duration_s": 302
+        },
+        "tcdLMnakRLQ": {
+          "views": 90,
+          "likes": 1,
+          "comments": 0,
+          "title": "Arjuna vs Babruvahana: The Epic Father-Son Showdown!",
+          "duration_s": 396
+        },
+        "QqvrbPEPWOE": {
+          "views": 23,
+          "likes": 1,
+          "comments": 0,
+          "title": "राजा ययाति का श्राप: क्या एक पिता अपने बेटे का भविष्य नष्ट कर सकता ह?",
+          "duration_s": 337
+        },
+        "GFkjBBMZiVY": {
+          "views": 35,
+          "likes": 4,
+          "comments": 0,
+          "title": "सावित्री ने मृत्यु को कैसे हराया?",
+          "duration_s": 357
+        },
+        "PMdQl1T0upk": {
+          "views": 59,
+          "likes": 4,
+          "comments": 0,
+          "title": "Garuda vs Hanuman: Who's the REAL Hero?",
+          "duration_s": 359
+        },
+        "jQ9Z-H92P8E": {
+          "views": 194,
+          "likes": 11,
+          "comments": 1,
+          "title": "कृष्ण का युद्ध से भागने का रहस्य!",
+          "duration_s": 313
+        }
+      },
+      "analytics_error": "<HttpError 403 when requesting https://youtubeanalytics.googleapis.com/v2/reports?ids=channel%3D%3DMINE&startDate=2026-10-19&endDate=2026-11-15&metrics=views%2CestimatedMinutesWatched%2CaverageViewDuration%2CsubscribersGained%2CsubscribersLost&alt=json returned \"YouTube Analytics API has not been used in project 293371564900 before or it is disabled. Enable it by visiting https://console.developers.google.com/apis/api/youtubeanalytics.googleapis.com/overview?project=293371564900 then retry. If you enabled this API recently, wait a few minutes for the action to propagate to our systems and retr"
+    }
+  ],
+  "publication_details": [
+    {
+      "video_id": "c9F4UdmNVk8",
+      "published_at": "2026-11-14T14:32:29Z",
+      "privacy": "public",
+      "duration": "PT5M29S"
+    },
+    {
+      "video_id": "MTtvnsu2u0Q",
+      "published_at": "2026-11-13T15:31:57Z",
+      "privacy": "public",
+      "duration": "PT3M34S"
+    },
+    {
+      "video_id": "qY2OwQiIMtk",
+      "published_at": "2026-11-13T13:39:12Z",
+      "privacy": "public",
+      "duration": "PT5M4S"
+    },
+    {
+      "video_id": "vz1-7Q8Ykeo",
+      "published_at": "2026-11-11T06:13:37Z",
+      "privacy": "public",
+      "duration": "PT7M31S"
+    },
+    {
+      "video_id": "Xd0gtvnBedU",
+      "published_at": "2026-11-11T03:41:41Z",
+      "privacy": "public",
+      "duration": "PT6M8S"
+    },
+    {
+      "video_id": "vx8ZW3m9KbM",
+      "published_at": "2026-11-07T15:04:09Z",
+      "privacy": "public",
+      "duration": "PT5M2S"
+    },
+    {
+      "video_id": "tcdLMnakRLQ",
+      "published_at": "2026-10-28T07:29:45Z",
+      "privacy": "public",
+      "duration": "PT6M36S"
+    },
+    {
+      "video_id": "QqvrbPEPWOE",
+      "published_at": "2026-10-27T08:07:33Z",
+      "privacy": "public",
+      "duration": "PT5M37S"
+    },
+    {
+      "video_id": "GFkjBBMZiVY",
+      "published_at": "2026-10-26T02:33:03Z",
+      "privacy": "public",
+      "duration": "PT5M57S"
+    },
+    {
+      "video_id": "PMdQl1T0upk",
+      "published_at": "2026-10-25T09:30:05Z",
+      "privacy": "public",
+      "duration": "PT5M59S"
+    },
+    {
+      "video_id": "jQ9Z-H92P8E",
+      "published_at": "2026-10-25T07:28:43Z",
+      "privacy": "public",
+      "duration": "PT5M13S"
+    }
+  ],
+  "tracked_uploads": [
+    {
+      "video_id": "5qwNI9zrw64",
+      "story_id": "6ad872e4d910f78e0088c8f7"
+    },
+    {
+      "video_id": "QhIWpKdX0tg",
+      "story_id": "6ad9b9b1a9ae410fe40e0c96"
+    },
+    {
+      "video_id": "GFkjBBMZiVY",
+      "story_id": "6ad9c0de0c8c7995e152c40c"
+    },
+    {
+      "video_id": "jQ9Z-H92P8E",
+      "story_id": "6adaf7ab464bead55f3a145d"
+    },
+    {
+      "video_id": "QqvrbPEPWOE",
+      "story_id": "6addfc52855d6dd9dff6496d"
+    },
+    {
+      "video_id": "c9F4UdmNVk8",
+      "story_id": "6ade8960527b4a955ff7bdf8"
+    },
+    {
+      "video_id": "tcdLMnakRLQ",
+      "story_id": "6adfbfaea2340439eb62dabc"
+    },
+    {
+      "video_id": "Xd0gtvnBedU",
+      "story_id": "6ae0f029e865331b34da78fb"
+    },
+    {
+      "video_id": "vz1-7Q8Ykeo",
+      "story_id": "6ae0fe61e865331b34da7900"
+    },
+    {
+      "video_id": "vx8ZW3m9KbM",
+      "story_id": "6ae2415958536ecbb11243de"
+    },
+    {
+      "video_id": "qY2OwQiIMtk",
+      "story_id": "6ae40f6f58536ecbb1124475"
+    }
+  ]
+}

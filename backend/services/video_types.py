@@ -57,6 +57,15 @@ VIDEO_TYPES = {
         "style_prefix": "Earthy realistic documentary style, golden fields, natural sunlight, honest textures",
         "cta_text": "Follow for more farming guides",
     },
+    "history_documentary": {
+        "name": "Ages of India — history storytelling", "audience": "English-speaking Indians and world history fans",
+        "language": "en", "tone": "Documentary: calm authority, vivid and exact, never sensational",
+        "voice": "gemini:Charon@indian", "music_mood": "suspense", "music_volume": 0.14,
+        "safety_level": "general", "is_kids": False,
+        "style_prefix": ("cinematic digital oil painting, muted earth tones, one warm light source, historically accurate "
+                         "costume, armour and architecture of the period, 16:9 composition"),
+        "cta_text": "",
+    },
     "tech": {
         "name": "Technology, Innovations & Discoveries", "audience": "Researchers", "language": "en",
         "tone": "Modern, precise, curious narrator",

@@ -4,6 +4,7 @@ import contextvars
 import math
 import os
 import subprocess
+import re
 import uuid
 import wave
 from pathlib import Path
@@ -777,7 +778,7 @@ def render_endcard(channel_name: str, cta: str, out_png: Path):
 EMOJI_FONT = "/usr/share/fonts/google-noto-emoji/NotoEmoji-Regular.ttf"
 
 
-def render_tagline_card(text: str, out_png: Path):
+def render_tagline_card(text: str, out_png: Path, source: str = ""):
     """The closing tagline card every video ends with (owner 2026-10-25): devotional saffron-to-maroon gradient, the
     Devanagari line wrapped in the centre, emojis drawn from Noto Emoji in gold underneath."""
     import re as _re
@@ -812,6 +813,21 @@ def render_tagline_card(text: str, out_png: Path):
     if emo and Path(EMOJI_FONT).exists():
         ef = ImageFont.truetype(EMOJI_FONT, int(size * 1.2))
         d.text((W // 2, top + len(lines) * lh + lh // 2), " ".join(emo), font=ef, fill=(250, 200, 70), anchor="mm")
+    if source:  # "📖 श्रीमद्भागवत महापुराण · प्रथम स्कन्ध · अध्याय 10–11" under the box, smaller, gold (wrapped on narrow 9:16)
+        sf = font_for_text(source, max(24, int(size * 0.55)))
+        bits, cur, rows = source.split(" · "), "", []
+        for b in bits:
+            t = f"{cur} · {b}" if cur else b
+            if d.textlength(t, font=sf) > W * 0.88 and cur:
+                rows.append(cur)
+                cur = b
+            else:
+                cur = t
+        rows.append(cur)
+        y0 = top + len(lines) * lh + (lh if emo else 0) + pad // 2 + int(size * 1.0)
+        for k, row in enumerate(rows):
+            d.text((W // 2, y0 + k * int(size * 0.8)), row, font=sf, fill=(250, 205, 90), anchor="mm",
+                   stroke_width=2, stroke_fill=(60, 20, 5))
     out_png.parent.mkdir(parents=True, exist_ok=True)
     img.save(out_png)
     return out_png
@@ -838,7 +854,39 @@ async def make_endcard_clip(img_png: Path, out: Path, seconds: float = 3.2):
         "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2", "-r", str(FPS), str(out))
 
 
+THUMB_FONT = Path(__file__).resolve().parent.parent / "assets" / "fonts" / "Mukta-ExtraBold.ttf"
+THUMB_MAX_WORDS = 5
+
+
+def thumb_words(text: str) -> str:
+    """2-5 words for a thumbnail: what a phone viewer reads in a glance (owner 2026-11-21 review: the old thumbnails
+    carried whole titles, the channel name and a dark stripe)."""
+    words = re.sub(r"[|#\"“”]", " ", str(text or "")).split()
+    return " ".join(words[:THUMB_MAX_WORDS])
+
+
+def _thumb_font(text: str, size: int):
+    if THUMB_FONT.exists() and script_of(text) in ("dev", "lat"):
+        return ImageFont.truetype(str(THUMB_FONT), size, layout_engine=_LAYOUT)
+    return font_for_text(text, size)
+
+
+def _thumb_lines(text: str, size: int, max_w: int):
+    font = _thumb_font(text, size)
+    words = text.split()
+    if len(words) >= 3 and font.getlength(text) > max_w * 0.8:  # two balanced lines read faster than one long one
+        best = min(range(1, len(words)), key=lambda k: abs(font.getlength(" ".join(words[:k]))
+                                                          - font.getlength(" ".join(words[k:]))))
+        return font, [" ".join(words[:best]), " ".join(words[best:])]
+    return font, [text]
+
+
 def overlay_title_on_image(base_img: Path, title: str, subtitle: str, out_path: Path):
+    """YouTube thumbnail: the picture graded for a small screen, 2-5 big words in a heavy outlined face, placed in the
+    calmer half (top or bottom) over a soft gradient. `subtitle` (the channel name) is no longer drawn — it took the
+    best space and YouTube shows the channel under every thumbnail anyway."""
+    from PIL import ImageEnhance, ImageFilter, ImageStat
+
     W, H = canvas()
     img = Image.open(plate_for(base_img)).convert("RGB")
     if img.size != (W, H):  # close enough in shape: centre-crop to the canvas
@@ -846,30 +894,49 @@ def overlay_title_on_image(base_img: Path, title: str, subtitle: str, out_path: 
         img = img.resize((round(img.width * k), round(img.height * k)), Image.LANCZOS)
         x, y = (img.width - W) // 2, (img.height - H) // 2
         img = img.crop((x, y, x + W, y + H))
-    d = ImageDraw.Draw(img, "RGBA")
-    d.rectangle([0, 0, W, 420], fill=(0, 0, 0, 130))
-    f_sub = font_for_text(subtitle, 40)
-    f_title = font_for_text(title, 88)
-    d.text((W // 2, 90), subtitle[:40], font=f_sub, fill=(251, 191, 36), anchor="ma",
-           stroke_width=5, stroke_fill=(0, 0, 0))
-    max_w = W - 160
-    lines, cur = [], ""
-    for word in title.split():
-        trial = (cur + " " + word).strip()
-        if f_title.getlength(trial) <= max_w or not cur:
-            cur = trial
-        else:
-            lines.append(cur)
-            cur = word
-    if cur:
-        lines.append(cur)
-    y = 160
-    for ln in lines[:3]:
-        d.text((W // 2, y), ln, font=f_title, fill=(255, 255, 255), anchor="ma",
-               stroke_width=9, stroke_fill=(0, 0, 0))
-        y += int(88 * 1.25)
+    img = ImageEnhance.Contrast(img).enhance(1.12)
+    img = ImageEnhance.Color(img).enhance(1.15)
+    img = ImageEnhance.Sharpness(img).enhance(1.2)
+    # vignette: the eye goes to the lit centre (the face)
+    mask = Image.new("L", (W, H), 0)
+    ImageDraw.Draw(mask).ellipse([-W * 0.15, -H * 0.2, W * 1.15, H * 1.2], fill=255)
+    mask = mask.filter(ImageFilter.GaussianBlur(min(W, H) // 6))
+    img = Image.composite(img, ImageEnhance.Brightness(img).enhance(0.55), mask)
+
+    text = thumb_words(title)
+    if text:
+        band = int(H * 0.36)
+        edges = img.convert("L").filter(ImageFilter.FIND_EDGES)
+        busy = lambda box: ImageStat.Stat(edges.crop(box)).mean[0]
+        top = busy((0, 0, W, band)) <= busy((0, H - band, W, H))  # text where the picture has the least detail
+        size = int(min(W, H) * (0.16 if W >= H else 0.11))
+        max_w = int(W * 0.9)
+        font, lines = _thumb_lines(text, size, max_w)
+        while size > 40 and max(font.getlength(ln) for ln in lines) > max_w:
+            size = int(size * 0.92)
+            font, lines = _thumb_lines(text, size, max_w)
+        lh = int(size * 1.08)
+        block = lh * len(lines)
+        grad = Image.new("L", (1, 256))
+        for v in range(256):
+            grad.putpixel((0, v), int(185 * (1 - v / 255) ** 1.6))
+        shade = grad.resize((W, block + int(H * 0.12)))
+        if not top:
+            shade = shade.transpose(Image.FLIP_TOP_BOTTOM)
+        sy = 0 if top else H - shade.height
+        img.paste(Image.new("RGB", (W, shade.height), (0, 0, 0)), (0, sy), shade)
+        d = ImageDraw.Draw(img)
+        y = int(H * 0.04) if top else H - int(H * 0.05) - block
+        stroke = max(6, size // 11)
+        colours = [(255, 214, 10), (255, 255, 255)]  # first line saffron-yellow, second white
+        for k, ln in enumerate(lines):
+            d.text((W // 2 + stroke // 2, y + stroke // 2), ln, font=font, fill=(0, 0, 0), anchor="ma",
+                   stroke_width=stroke, stroke_fill=(0, 0, 0))  # drop shadow
+            d.text((W // 2, y), ln, font=font, fill=colours[k % 2], anchor="ma",
+                   stroke_width=stroke, stroke_fill=(0, 0, 0))
+            y += lh
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    img.convert("RGB").save(out_path, quality=90)
+    img.convert("RGB").save(out_path, quality=92)
     return out_path
 
 

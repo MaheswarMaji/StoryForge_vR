@@ -105,7 +105,7 @@ def test_armies_are_not_contrasted_as_people():
 
 def test_paused_jobs_count_as_live_for_health():
     import health
-    assert {"paused_owner", "held_series"} <= set(health.LIVE_JOB_STATUSES)
+    assert {"paused_owner", "held_series", "held"} <= set(health.LIVE_JOB_STATUSES)
 
 
 def test_queued_stills_run_sees_another_runs_progress(tmp_path, monkeypatch):
@@ -341,6 +341,7 @@ def test_rescript_replans_the_cast():
     src = inspect.getsource(autopilot)
     i = src.index('"autopilot_rescripts": done + 1')
     assert '"characters": []' in src[i:i + 300] and '"library_refs"' in src[i:i + 400]
+    assert '"age_states": ""' in src[i:i + 600]      # 2026-11-22: the old script's age plan held three stories
 
 
 def test_news_and_comment_triage_do_not_spend_gemini():
@@ -532,6 +533,11 @@ def test_repair_that_changes_no_picture_is_reported(monkeypatch, tmp_path):
     monkeypatch.setattr(pipeline, "regenerate_segment", regen)
     monkeypatch.setattr(pipeline, "quality_gate", gate)
     monkeypatch.setattr(health, "telegram", lambda t: sent.append(t))
+    from unittest.mock import AsyncMock
+    monkeypatch.setattr(pipeline, "_load_channel", AsyncMock(return_value={}))
+    monkeypatch.setattr(pipeline, "_restitch", AsyncMock(return_value=tmp_path / "final.mp4"))
+    monkeypatch.setattr(pipeline, "set_story_async", AsyncMock())
+    monkeypatch.setattr(pipeline.media, "ffprobe_duration", lambda _: 10)
     asyncio.run(pipeline.auto_repair("s", setp, {"visual": [0, 1]}))
     assert {"media.repair_unchanged": {"1": "the redraw returned the same picture"}} in sets
     assert sent and "scenes [1]" in sent[0]
@@ -542,7 +548,7 @@ def test_rework_sweeper_and_owner_notice_are_wired():
     import pipeline
     from services import autopilot
     sw = inspect.getsource(autopilot._sweep_rework)
-    assert '"recheck": recheck' in sw and '"media.auto_repairs": 0' in sw and "REWORK_SKIP" in sw
+    assert 'enqueue("recover"' in sw and '"media.auto_repairs": 0' in sw and "REWORK_SKIP" in sw
     assert "_sweep_rework()" in inspect.getsource(autopilot.tick)
     g = inspect.getsource(pipeline.quality_gate)
     assert "owner_told" in g and "sweep_left" in g
@@ -577,6 +583,11 @@ def test_owner_edited_scene_is_never_redrawn_by_a_repair(monkeypatch, tmp_path):
     monkeypatch.setattr(pipeline, "_load_story", load)
     monkeypatch.setattr(pipeline, "regenerate_segment", regen)
     monkeypatch.setattr(pipeline, "quality_gate", gate)
+    from unittest.mock import AsyncMock
+    monkeypatch.setattr(pipeline, "_load_channel", AsyncMock(return_value={}))
+    monkeypatch.setattr(pipeline, "_restitch", AsyncMock(return_value=tmp_path / "final.mp4"))
+    monkeypatch.setattr(pipeline, "set_story_async", AsyncMock())
+    monkeypatch.setattr(pipeline.media, "ffprobe_duration", lambda _: 10)
     asyncio.run(pipeline.auto_repair("s", setp, {"visual": [0, 1]}))
     assert done == [(1, "visual")]
 
@@ -657,7 +668,7 @@ def test_two_render_slots_never_the_same_story():
     import inspect
     import job_queue
     src = inspect.getsource(job_queue._claim_next)
-    assert job_queue.RENDER_SLOTS >= 2 and "len(running) >= RENDER_SLOTS" in src and '"$nor"' in src
+    assert job_queue.RENDER_SLOTS >= 2 and "busy_stories" in src and '"$nor"' in src
 
 
 def test_a_fixed_line_is_never_rewritten_again(monkeypatch):
@@ -726,6 +737,34 @@ def test_retention_drops_map_to_scenes():
     assert d[0]["scene"] == 3 and d[0]["at_s"] == 20.0 and d[0]["narration"] == "c"
 
 
+def test_retention_drops_never_blame_a_scene_without_timing():
+    """2026-11-26: ffprobe was not on the stats service's PATH, every scene started at 0 s and each drop at 9-20 s was
+    reported on the closing line — the playbook then learned a rule from it."""
+    from services import channel_learning as cl
+    curve = [[0.0, 1.0], [0.02, 0.9], [0.25, 0.85], [0.5, 0.4], [0.75, 0.35], [1.0, 0.1]]
+    chunks = [{"voiceover": "a"}, {"voiceover": "b"}]
+    unknown = cl.drops(curve, 40.0, [], chunks, top=1)
+    assert unknown[0]["scene"] is None and unknown[0]["narration"] == ""
+    ending = cl.drops(curve, 40.0, [(0, 0.0), (1, 10.0)], chunks, top=2, end=30.0)
+    assert [d["scene"] for d in ending] == [2, None]  # biggest fall at 20 s, then one at 40 s
+    assert [d.get("part") for d in ending if d["scene"] is None] == ["ending"]
+
+
+def test_retention_scene_starts_follow_the_dissolve_and_fail_closed(monkeypatch):
+    from services import channel_learning as cl
+    story = {"_id": "x", "script": {"chunks": [{"voiceover": "a"}, {"voiceover": "b"}, {"voiceover": "c"}]},
+             "media": {"outro_sec": 5.0}}
+    monkeypatch.setattr(cl, "_probe_s", lambda p: 10.0)
+    starts, end = cl._scene_starts(story, 0.25, 34.5)
+    assert starts == [(0, 0.0), (1, 9.75), (2, 19.5)] and end == 29.5
+    assert cl._scene_starts(story, 0.25, 90.0) == ([], 0.0)  # the upload is a different cut
+
+    def broken(p):
+        raise FileNotFoundError("ffprobe")
+    monkeypatch.setattr(cl, "_probe_s", broken)
+    assert cl._scene_starts(story, 0.25, 34.5) == ([], 0.0)
+
+
 def test_playbook_reaches_topic_script_and_title_prompts():
     import inspect
     from services import agents, autopilot, script_staged
@@ -774,6 +813,7 @@ def test_gemini_counts_requests_and_never_resends_a_timeout(monkeypatch):
 def test_a_used_up_model_is_skipped(monkeypatch):
     import asyncio
     from services import director, gemini
+    monkeypatch.setattr(gemini, "TEXT_MODELS", [gemini.TEXT_MODELS[0], "second-model"])
     kid = director._key_id("k1")
     m0 = gemini.TEXT_MODELS[0].replace(".", "_")
 
@@ -814,6 +854,7 @@ def test_a_used_up_model_is_skipped(monkeypatch):
 def test_gemini_empty_answer_tries_the_next_model(monkeypatch):
     import asyncio
     from services import director, gemini
+    monkeypatch.setattr(gemini, "TEXT_MODELS", [gemini.TEXT_MODELS[0], "second-model"])
     answers = [{"candidates": [{"finishReason": "SAFETY"}]},
                {"candidates": [{"content": {"parts": [{"text": "{\"ok\": 2}"}]}}]}]
     posts = []

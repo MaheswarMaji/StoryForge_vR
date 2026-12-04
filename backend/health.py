@@ -369,16 +369,19 @@ async def _pipeline_events(db, last_ts):
 
 HEAL_MINUTES = int(os.environ.get("HEALTH_SELF_HEAL_MINUTES", "120"))
 ORPHAN_MINUTES = int(os.environ.get("HEALTH_ORPHAN_MINUTES", "45"))
-# a job the owner paused (paused_owner) or the series gate holds (held_series) still belongs to its story — the orphan
-# sweep marked the paused Arjuna render "failed" (2026-10-27)
-LIVE_JOB_STATUSES = ["queued", "running", "paused_owner", "held_series"]
+# Paused jobs and jobs held by a series gate or release schedule still have an owner in the queue.
+LIVE_JOB_STATUSES = ["queued", "running", "paused_owner", "held_series", "held"]
 
 
 async def self_heal(db):
     """Unattended recovery for a stalled render (owner 2026-10-23: the pipeline must run daily without help). A render
-    with no progress for HEAL_MINUTES gets ONE API restart (the job re-queues with the same id; cached stills/clips
-    survive). If the same job stalls again, its story is set aside (needs_rework, reason recorded) and the job
-    cancelled, so the one-at-a-time autopilot moves on to the next story. Every action goes to Telegram."""
+    with no progress for HEAL_MINUTES is re-queued ONCE (same job id; cached stills/clips survive). If the same job
+    stalls again, its story is set aside (needs_rework, reason recorded) and the job cancelled, so the one-at-a-time
+    autopilot moves on to the next story. Every action goes to Telegram.
+    2026-12-04: no API restart any more — the API stops the job's run itself (job_queue._watch_external_stops). Each
+    restart killed every other running job and sent renders back through the CPU fact check (18 restarts
+    2026-11-29..12-03). An API that stops answering is still restarted by the narrow check in main(). The stall count
+    is per job (was per story and never reset: a story re-queued days later was set aside at its first stall)."""
     # a story left "rendering" with no job behind it (a cancelled/killed job) is closed — 8 such stories from September
     # were still "rendering" on 2026-10-23. Was 6 h; 2026-10-25 such a story held the calibration lock for all of it.
     from datetime import timedelta
@@ -396,20 +399,22 @@ async def self_heal(db):
         sid = j.get("ref_id")
         st = (await db.stories.find_one({"_id": sid}, {"title_english": 1, "stage": 1})) or {}
         name, stage = st.get("title_english") or sid, str(st.get("stage") or "")[:80]
-        heals = int(((await db.ops_self_heal.find_one({"_id": f"{j['type']}:{sid}"})) or {}).get("count") or 0)
-        await db.ops_self_heal.update_one({"_id": f"{j['type']}:{sid}"}, {"$inc": {"count": 1}, "$set": {"at": _now()}}, upsert=True)
+        heal_id = f"job:{j['_id']}"
+        heals = int(((await db.ops_self_heal.find_one({"_id": heal_id})) or {}).get("count") or 0)
+        await db.ops_self_heal.update_one({"_id": heal_id}, {"$inc": {"count": 1}, "$set": {"at": _now(), "story": sid}}, upsert=True)
         if heals == 0:
-            await _event(db, "SELF_HEAL", f"API restarted: render of {name} had no progress for {idle:.0f} min")
+            await db.jobs.update_one({"_id": j["_id"], "status": "running"}, {"$set": {
+                "status": "queued", "stage": f"Re-queued by the self-heal (no progress for {idle:.0f} min)",
+                "heartbeat_at": _now()}})
+            await _event(db, "SELF_HEAL", f"re-queued: render of {name} had no progress for {idle:.0f} min")
             telegram(f"🔧 StoryForge self-heal: the render of “{name}” made no progress for {idle:.0f} min (stage: {stage}). "
-                     "Restarting the API once; the render resumes from its cached work.")
+                     "Re-queued once; it resumes from its cached work. Other jobs keep running.")
         else:
             await db.jobs.update_one({"_id": j["_id"]}, {"$set": {"status": "cancelled", "error": "stalled twice (self-heal)"}})
             await db.stories.update_one({"_id": sid}, {"$set": {"status": "needs_rework", "stage": f"Stalled twice at: {stage}"}})
             await _event(db, "SELF_HEAL", f"set aside {name}: stalled twice")
-            telegram(f"⚠️ StoryForge self-heal: the render of “{name}” stalled again after a restart (stage: {stage}). "
+            telegram(f"⚠️ StoryForge self-heal: the render of “{name}” stalled again after its re-queue (stage: {stage}). "
                      "Set aside as needs-rework; the autopilot continues with the next story.")
-        subprocess.run(["systemctl", "--user", "restart", "storyforge-api.service"], timeout=120)
-        return
 
 
 async def check():

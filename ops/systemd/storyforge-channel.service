@@ -1,0 +1,13 @@
+[Unit]
+Description=StoryForge channel learning (YouTube stats, analytics, playbook)
+[Service]
+Type=oneshot
+WorkingDirectory=/home/siddhesh/apps/storyforge/backend
+Environment=PYTHONPATH=/home/siddhesh/apps/storyforge/backend
+Environment=PATH=/home/siddhesh/studio/runtime/miniforge/envs/storyforge/bin:/home/siddhesh/studio/bin:/usr/local/bin:/usr/bin
+Environment=PYTHONWARNINGS=ignore::FutureWarning
+ExecStart=/home/siddhesh/studio/runtime/miniforge/envs/storyforge/bin/python -m services.channel_learning
+TimeoutStartSec=1800
+Nice=19
+StandardOutput=append:/home/siddhesh/logs/storyforge-channel.log
+StandardError=append:/home/siddhesh/logs/storyforge-channel.log

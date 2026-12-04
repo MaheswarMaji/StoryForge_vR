@@ -10,11 +10,103 @@ from services.limits import MAX_SCENES, MAX_SECONDS
 
 async def run_ocr_job(job, setp):
     book_id = job["ref_id"]
-    await db.books.update_one({"_id": book_id}, {"$set": {"status": "ocr_running", "progress": 2, "error": ""}})
+    # new OCR text → story detection starts again from the first page (stories already saved are still not duplicated)
+    await db.books.update_one({"_id": book_id}, {"$set": {"status": "ocr_running", "progress": 2, "error": "",
+                                                          "segment": {}}})
     total, langs = await ocr.run_ocr(book_id, setp)
     await db.books.update_one({"_id": book_id}, {"$set": {"status": "segmenting", "progress": 100}})
     from job_queue import enqueue
     await enqueue("segment", book_id, f"Segment stories: {book_id}")
+
+
+# Story detection reads the whole book in page windows (was: only the first 22,000 characters ≈ 6 pages, so a
+# 977-page Bhagwat Puran was searched on its opening pages alone). Each window is one identify_stories call
+# (its prompt still holds at most 22,000 characters); one page of overlap lets a story that crosses a window
+# edge be seen whole in one of them, and the duplicate is dropped.
+SEGMENT_WINDOW_CHARS = int(os.environ.get("SEGMENT_WINDOW_CHARS", "20000"))
+SEGMENT_MAX_STORIES = int(os.environ.get("SEGMENT_MAX_STORIES", "500"))
+# scripts are queued automatically for the first N stories of a book, as before (it kept ≤12); the rest stay
+# drafts for the owner to pick — a whole Puran can hold hundreds, and each script is a long LLM job
+SEGMENT_AUTO_SCRIPT = int(os.environ.get("SEGMENT_AUTO_SCRIPT", "12"))
+
+
+def _segment_windows(pages, limit=SEGMENT_WINDOW_CHARS):
+    """[(text, first_page, last_page)] — consecutive pages up to `limit` characters, each window starting
+    with the previous window's last page. A single page longer than the limit is cut to it."""
+    blocks = [(p["page"], f"[Page {p['page']}]\n{p['text']}"[:limit]) for p in pages if (p.get("text") or "").strip()]
+    windows, i = [], 0
+    while i < len(blocks):
+        j, size = i, 0
+        while j < len(blocks) and (j == i or size + len(blocks[j][1]) + 2 <= limit):
+            size += len(blocks[j][1]) + 2
+            j += 1
+        windows.append(("\n\n".join(b for _, b in blocks[i:j]), blocks[i][0], blocks[j - 1][0]))
+        if j >= len(blocks):
+            break
+        i = j - 1 if j - 1 > i else j  # overlap one page, but always move forward
+    return windows
+
+
+def _norm_title(s) -> str:
+    import re
+    return re.sub(r"[\W_]+", "", str(s or "").lower())
+
+
+def _same_story(a: dict, b: dict) -> bool:
+    """Same title (Hindi or English), or the same span of pages (≥60% of the shorter one overlaps)."""
+    for k in ("title_hindi", "title_english"):
+        ta, tb = _norm_title(a.get(k)), _norm_title(b.get(k))
+        if ta and ta == tb:
+            return True
+    try:
+        a0, a1, b0, b1 = (int(a.get("page_start") or 0), int(a.get("page_end") or 0),
+                          int(b.get("page_start") or 0), int(b.get("page_end") or 0))
+    except (TypeError, ValueError):
+        return False
+    if not (a0 and b0):
+        return False
+    a1, b1 = max(a0, a1), max(b0, b1)
+    overlap = min(a1, b1) - max(a0, b0) + 1
+    return overlap > 0 and overlap >= 0.6 * min(a1 - a0 + 1, b1 - b0 + 1)
+
+
+def _story_pages(s: dict, p0: int, p1: int) -> tuple:
+    """The story's pages as the model gave them, kept inside the part it read (it sees only pages p0..p1)."""
+    def _int(v):
+        try:
+            return int(v or 0)
+        except (TypeError, ValueError):
+            return 0
+    first, last = _int(s.get("page_start")), _int(s.get("page_end"))
+    if not p0 <= first <= p1:
+        first = p0
+    if not first <= last <= p1:
+        last = max(first, min(p1, last)) if last else first
+    return first, last
+
+
+def _story_quotes(book_source, pages, key_lines, first: int, last: int, src_text: str) -> list:
+    """Up to 3 authentic lines, copied verbatim from the OCR text: the verses the model pointed at (page + ॥ n ॥),
+    else the story's first spoken lines. The first one is the hook."""
+    out, seen = [], set()
+    for k in (key_lines if isinstance(key_lines, list) else [])[:5]:
+        if not isinstance(k, dict):
+            continue
+        try:
+            pg, vs = int(k.get("page") or 0), int(k.get("verse") or 0)
+        except (TypeError, ValueError):
+            continue
+        if not (first - 1 <= pg <= last + 1) or vs <= 0:
+            continue
+        line = book_source.verse_line(pages, pg, vs)
+        if line and line not in seen:
+            seen.add(line)
+            out.append({"text": line, "page": pg, "verse": vs, "from": "model"})
+    if len(out) < 2:  # a verse whose ॥ n ॥ OCR lost cannot be located: top up with the story's own spoken lines
+        out += [{"text": t, "from": "dialogue"} for t in book_source.dialogue_lines(src_text) if t not in seen]
+    for i, q in enumerate(out[:3]):
+        q["kind"] = "hook" if i == 0 and q["from"] == "model" else "line"
+    return out[:3]
 
 
 async def run_segment_job(job, setp):
@@ -23,43 +115,122 @@ async def run_segment_job(job, setp):
     if not book or not book.get("pages"):
         raise RuntimeError("book has no OCR text")
 
-    await setp(5, "Analyzing text")
-    full_text = "\n\n".join(
-        f"[Page {p['page']}]\n{p['text']}" for p in book.get("pages", []) if p.get("text"))
+    windows = _segment_windows(book["pages"])
+    if not windows:
+        raise RuntimeError("book has no OCR text")
+    # resumable: an API restart re-queues a running job from the start; windows already read are skipped and
+    # stories already saved for this book are never inserted twice
+    seg = book.get("segment") or {}
+    if seg.get("windows") != len(windows):
+        seg = {"windows": len(windows), "done": 0, "failed": []}
+    done = int(seg.get("done") or 0)
     channel = await db.channels.find_one({"_id": book["channel_id"]})
-    stories, cost = await agents.identify_stories(
-        book.get("filename", ""), full_text, (channel or {}).get("name", "Story channel"))
+    known = [s async for s in db.stories.find({"book_id": book_id},
+                                               {"title_hindi": 1, "title_english": 1, "page_start": 1, "page_end": 1})]
+    print(f"[segment] {book_id}: {len(windows)} windows, resuming at {done}, {len(known)} stories already saved", flush=True)
+    # where every page sits in the book (स्कन्ध / अध्याय / verses), read from the OCR headings — deterministic
+    from services import book_source
+    pages = book["pages"]
+    structure = book_source.book_structure(pages)
+    granth_votes = dict(seg.get("granth_votes") or {})
 
-    await setp(70, f"Saving {len(stories)} stories")
+    def _granth(own: str) -> str:
+        if own:
+            granth_votes[own] = granth_votes.get(own, 0) + 1
+        return max(granth_votes, key=granth_votes.get) if granth_votes else ""
+
+    def _plan():  # every part not yet read, then one more try at each part that failed (this run or before)
+        for w in range(done, len(windows)):
+            yield w, False
+        for w in list(seg.get("failed") or []):
+            yield w, True
+
     n = 0
-    for i, s in enumerate(stories[:12]):
-        if not isinstance(s, dict) or not (s.get("title_hindi") or s.get("title_english")):
-            continue
-        story = Story(
-            book_id=book_id, channel_id=book["channel_id"],
-            title_hindi=str(s.get("title_hindi", "")).strip(),
-            title_english=str(s.get("title_english", "")).strip(),
-            source=str(s.get("source", "")),
-            page_start=int(s.get("page_start") or 0), page_end=int(s.get("page_end") or 0),
-            category=str(s.get("category", "Folk")),
-            characters=s.get("characters") if isinstance(s.get("characters"), list) else [],
-            setting=str(s.get("setting", "")), conflict=str(s.get("conflict", "")),
-            twist=str(s.get("twist", "")), climax=str(s.get("climax", "")),
-            resolution=str(s.get("resolution", "")), moral=str(s.get("moral", "")),
-            emotional_tone=str(s.get("emotional_tone", "")),
-            target_audience=str(s.get("target_audience", "General")),
-            visual_style=str(s.get("visual_style", "")),
-            estimated_length=str(s.get("estimated_length", "90s")),
-            cost={"llm": round(cost / max(len(stories), 1), 5), "tts": 0.0, "image": 0.0,
-                  "total": round(cost / max(len(stories), 1), 5)},
-        )
-        await db.stories.insert_one(story.to_mongo())
-        n += 1
-    await db.books.update_one({"_id": book_id}, {"$set": {"status": "segmented", "progress": 100}})
+    for w, retry in _plan():
+        if len(known) >= SEGMENT_MAX_STORIES:
+            print(f"[segment] {book_id}: stopped at the {SEGMENT_MAX_STORIES}-story limit (window {w + 1})", flush=True)
+            break
+        text, p0, p1 = windows[w]
+        stage = f"Reading pages {p0}–{p1} (part {w + 1}/{len(windows)}, {len(known)} stories so far)"
+        await setp(5 + int(w / len(windows) * 90), stage)
 
-    from job_queue import enqueue
-    async for s in db.stories.find({"book_id": book_id, "status": "draft"}, {"_id": 1, "title_english": 1}):
-        await enqueue("script", s["_id"], f"Script: {s.get('title_english', '')[:40]}")
+        async def _beat():  # one call can wait a long time on the shared CPU Ollama; keep the job visibly alive
+            while True:
+                await asyncio.sleep(300)
+                await setp(None, stage)
+        beat = asyncio.create_task(_beat())
+        try:
+            stories, cost = await agents.identify_stories(
+                book.get("filename", ""), text, (channel or {}).get("name", "Story channel"),
+                context=book_source.window_context(structure, p0, p1))
+        except Exception as e:
+            # one unreadable part must not lose the rest of the book
+            print(f"[segment] {book_id} pages {p0}–{p1}: {str(e)[:300]}", flush=True)
+            seg["failed"] = sorted(set(seg.get("failed") or []) | {w})
+            stories, cost = [], 0.0
+        else:
+            seg["failed"] = [f for f in (seg.get("failed") or []) if f != w]
+        finally:
+            beat.cancel()
+        for s in stories:
+            if len(known) >= SEGMENT_MAX_STORIES:
+                break
+            if not isinstance(s, dict) or not (s.get("title_hindi") or s.get("title_english")):
+                continue
+            if any(_same_story(s, k) for k in known):
+                continue
+            first, last = _story_pages(s, p0, p1)
+            ref = book_source.source_ref(structure, _granth(str(s.get("granth") or "").strip()[:80]), first, last)
+            src_text = book_source.story_text(pages, first, last + 1)
+            story = Story(
+                book_id=book_id, channel_id=book["channel_id"], owner_id=book.get("owner_id") or "",
+                title_hindi=str(s.get("title_hindi", "")).strip(),
+                title_english=str(s.get("title_english", "")).strip(),
+                source=book_source.source_label(ref) or str(s.get("source", "")),
+                source_ref={**ref, "model_source": str(s.get("source", ""))[:200]},
+                source_quotes=_story_quotes(book_source, pages, s.get("key_lines"), first, last, src_text),
+                source_text=src_text,
+                page_start=first, page_end=last,
+                category=str(s.get("category", "Folk")),
+                characters=s.get("characters") if isinstance(s.get("characters"), list) else [],
+                setting=str(s.get("setting", "")), conflict=str(s.get("conflict", "")),
+                twist=str(s.get("twist", "")), climax=str(s.get("climax", "")),
+                resolution=str(s.get("resolution", "")), moral=str(s.get("moral", "")),
+                emotional_tone=str(s.get("emotional_tone", "")),
+                target_audience=str(s.get("target_audience", "General")),
+                visual_style=str(s.get("visual_style", "")),
+                estimated_length=str(s.get("estimated_length", "90s")),
+                cost={"llm": round(cost / max(len(stories), 1), 5), "tts": 0.0, "image": 0.0,
+                      "total": round(cost / max(len(stories), 1), 5)},
+            )
+            await db.stories.insert_one(story.to_mongo())
+            known.append(story.to_mongo())
+            n += 1
+            # queue the first stories' scripts as they are found — a whole book takes many hours to read
+            if int(seg.get("auto_scripted") or 0) < SEGMENT_AUTO_SCRIPT:
+                from job_queue import enqueue
+                await enqueue("script", story.id, f"Script: {story.title_english[:40]}")
+                seg["auto_scripted"] = int(seg.get("auto_scripted") or 0) + 1
+        if not retry:
+            seg["done"] = w + 1
+        seg["granth_votes"] = granth_votes
+        await db.books.update_one({"_id": book_id}, {"$set": {"segment": seg}})
+
+    failed = seg.get("failed") or []
+    if failed and len(failed) == len(windows):
+        await db.books.update_one({"_id": book_id}, {"$set": {"segment": {}}})  # a retry reads the book again
+        raise RuntimeError(f"story detection failed on every part of the book ({len(windows)} parts) — see api.log")
+    print(f"[segment] {book_id}: {n} new stories, {len(known)} in all; parts failed: {failed}", flush=True)
+    # one name for the whole book: stories found before the name was clear get the book's majority granth
+    if granth_votes:
+        top = max(granth_votes, key=granth_votes.get)
+        async for st in db.stories.find({"book_id": book_id}, {"source_ref": 1}):
+            ref = dict(st.get("source_ref") or {})
+            if ref and ref.get("granth") != top:
+                ref["granth"] = top
+                await db.stories.update_one({"_id": st["_id"]}, {"$set": {
+                    "source_ref": ref, "source": book_source.source_label(ref)}})
+    await db.books.update_one({"_id": book_id}, {"$set": {"status": "segmented", "progress": 100}})
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -557,8 +728,12 @@ async def run_script_job(job, setp):
     """Wrapper: a deferred script waits (the story returns to draft; autopilot retries), a rejected one is never
     rendered — both are reported, neither falls back to a weaker script."""
     story_id = job["ref_id"]
+    from services import story_dedup
+    if await story_dedup.block_if_duplicate(story_id, "before scripting"):
+        return  # the same story was already made (owner 2026-11-28) — archived, never scripted again
     try:
         await _run_script_job(job, setp)
+        await db.stories.update_one({"_id": story_id}, {"$unset": {"planned_cast": ""}})
     except ScriptDeferred as e:
         n = int(((await db.stories.find_one({"_id": story_id}, {"script_deferrals": 1})) or {}).get("script_deferrals") or 0) + 1
         await db.stories.update_one({"_id": story_id}, {"$set": {
@@ -567,7 +742,8 @@ async def run_script_job(job, setp):
         print(f"[script] deferred {story_id} (#{n}): {e}", flush=True)
     except ScriptRejected as e:
         await db.stories.update_one({"_id": story_id}, {"$set": {
-            "status": "script_failed", "stage": f"Script rejected by the quality gates: {str(e)[:300]}"}})
+            "status": "script_failed", "stage": f"Script rejected by the quality gates: {str(e)[:300]}"},
+            "$unset": {"planned_cast": ""}})  # a re-script plans its cast afresh (the gate may have named a missing one)
         print(f"[script] REJECTED {story_id}: {e}", flush=True)
         try:
             import health
@@ -595,7 +771,15 @@ async def _run_script_job(job, setp):
     # ── Phase 1: plan the character roster ───────────────────────────────────
     await setp(10, "Planning character roster")
     try:
-        roster, plan_cost = await agents.plan_cast(story, channel or {})
+        # a deferred script keeps its planned cast (story.planned_cast): plan-cast was 60-90 of the ~105 daily Gemini
+        # requests 2026-11-28..12-02, re-planned by every retry of the same deferred topics
+        kept = story.get("planned_cast") or []
+        if kept and int(story.get("script_deferrals") or 0) > 0:
+            roster, plan_cost = kept, 0.0
+            print(f"[script] reusing the planned cast of {story_id} ({len(roster)} characters)", flush=True)
+        else:
+            roster, plan_cost = await agents.plan_cast(story, channel or {})
+            await db.stories.update_one({"_id": story_id}, {"$set": {"planned_cast": roster}})
         cost += plan_cost
     except Exception as e:
         if _must_not_degrade(story, e):
@@ -950,6 +1134,9 @@ async def run_script_segment_job(job, setp):
 
 async def run_produce_job(job, setp):
     from pipeline import StoryHeld, StoryRejected, produce_video
+    from services import story_dedup
+    if await story_dedup.block_if_duplicate(job["ref_id"], "before rendering", judge=False):
+        return  # the same story was already made (owner 2026-11-28) — archived, never rendered again
     try:
         await produce_video(job["ref_id"], setp, job_id=job["_id"])
     except StoryRejected as e:
@@ -962,8 +1149,19 @@ async def run_prepare_job(job, setp):
     """Fact check / storyline / virality for a script_ready story while another video renders (pipeline.prepare_script).
     The story stays script_ready; the render that picks it up later starts drawing at once."""
     from pipeline import StoryRejected, prepare_script
+    from services import story_dedup
+    if await story_dedup.block_if_duplicate(job["ref_id"], "before the script checks", judge=False):
+        return
     try:
         done = await prepare_script(job["ref_id"], setp)
+        try:  # voices decided ahead too: marking who speaks waits on the shared CPU model, never on the render's GPU
+            from pipeline import _load_channel, _load_story, _voice_cast
+            s = await _load_story(job["ref_id"])
+            if s and (s.get("script") or {}).get("chunks"):
+                await setp(95, "Casting the narrator and character voices")
+                await _voice_cast(s, await _load_channel(s))
+        except Exception as e:
+            print(f"[prepare] voice cast deferred to the render: {str(e)[:160]}", flush=True)
         await setp(100, "Script prepared — ready to render" if done else "Nothing to prepare")
     except StoryRejected as e:
         await _story_rejected(job, e)
@@ -1006,18 +1204,16 @@ async def _story_rejected(job, e):
 
 
 async def run_segment_fix_job(job, setp):
-    import asyncio as _aio
-    from pipeline import regenerate_segment
+    from pipeline import apply_stills, regenerate_segment
     payload = job.get("payload") or {}
-    # a render of this same video started after the director change was queued: wait for it — changing a scene under a
-    # running render deletes media the render is assembling (2026-10-27, Yayati lost 7 scenes)
-    for _ in range(720):  # ≤ 6 h
-        if not await db.jobs.count_documents({"ref_id": job["ref_id"], "_id": {"$ne": job["_id"]},
-                                              "type": {"$in": ["produce", "auto_repair", "restage", "improve", "recompile"]},
-                                              "status": "running"}, limit=1):
-            break
-        await setp(None, "Waiting for this video's render to finish")
-        await _aio.sleep(30)
+    if "targeted_recovery" in payload:
+        from services.targeted_recovery import run
+        await run(job, setp)
+        return
+    if "stills" in payload:
+        options = {"auto_followup": True} if payload.get("auto_followup") else {}
+        await apply_stills(job["ref_id"], payload["stills"], setp, **options)
+        return
     await regenerate_segment(job["ref_id"], int(payload.get("index", 0)), setp,
                              kind=str(payload.get("kind") or "all"),
                              notes=str(payload.get("notes") or ""), payload=payload.get("edit") or {})
@@ -1069,7 +1265,8 @@ async def run_publish_job(job, setp):
     if not final:
         raise RuntimeError("no final video rendered")
     from services.ocr import MEDIA_ROOT
-    video_path = MEDIA_ROOT / "final" / f"{story_id}.mp4"
+    from services.full_story_short import publish_asset
+    video_path, final, aspect = publish_asset(story, MEDIA_ROOT)
     if not video_path.exists():
         raise RuntimeError("final video file missing on disk")
     from services.daily_publish import published
@@ -1096,7 +1293,7 @@ async def run_publish_job(job, setp):
         result = await _aio.to_thread(
             social.yt_upload, video_path, title, desc, tags,
             bool((channel or {}).get("is_kids")), thumb,
-            shorts=(story.get("media") or {}).get("aspect", "9:16") == "9:16")
+            shorts=aspect == "9:16")
     elif platform == "instagram":
         if not social.cred_status()["instagram"]:
             raise RuntimeError("The story owner's Instagram account is not connected — add a "
@@ -1119,7 +1316,7 @@ async def run_publish_job(job, setp):
         video_url = f"{base.rstrip('/')}{sign_media_path(final.split('?')[0])}"
         caption = f"{title}\n\n{desc}\n\n" + " ".join(f"#{t}" for t in tags[:12])
         # Facebook Reels take 9:16 videos of 3-90 s; anything else goes up as a regular Page video
-        reel = (story.get("media") or {}).get("aspect", "9:16") == "9:16" and 3 <= _duration_sec(video_path) <= 90
+        reel = aspect == "9:16" and 3 <= _duration_sec(video_path) <= 90
         result = await _aio.to_thread(social.fb_publish, video_url, caption, title, reel)
     else:
         raise RuntimeError(f"unknown platform {platform}")
@@ -1380,9 +1577,93 @@ async def _restage(job, setp):
     await auto_repair(sid, setp, {"visual": scenes})
 
 
+async def run_audit_recheck_job(job, setp):
+    from pipeline import quality_gate
+
+    sid = job["ref_id"]
+    story = await db.stories.find_one({"_id": sid, "status": {"$in": ["in_review", "needs_rework"]},
+                                     "hold": {"$ne": True}})
+    if not story:
+        return
+    media = story.get("media") or {}
+    retry = media.get("audit_retry") or {}
+    payload = job.get("payload") or {}
+    if (media.get("final_stale") or not retry or retry.get("final") != media.get("final")
+            or retry.get("final") != payload.get("final") or retry.get("attempt") != payload.get("attempt")):
+        return
+    await setp(5, "Auditing the current cut with Gemini")
+    await quality_gate(sid, allow_repair=bool(retry.get("allow_repair")), audit_attempt=retry["attempt"],
+                       run_gemini=True, audit_progress=setp)
+
+
+async def run_recover_job(job, setp):
+    from pipeline import quality_gate, auto_repair, recompile
+    sid = job["ref_id"]
+    await setp(5, "Rechecking current video")
+    report = await quality_gate(sid, allow_repair=False, run_gemini=True)
+    if report.get("ok"):
+        return
+    repair = report.get("repair") or {}
+    if repair.get("rebuild"):
+        await recompile(sid, setp)
+        return
+    story = await db.stories.find_one({"_id": sid})
+    from services.recovery import plan
+    decision = plan(story)
+    if decision["action"] == "improve":
+        from pipeline import improve_video
+        await improve_video(sid, setp)
+        return
+    if any(repair.get(k) for k in ("visual", "voice", "recheck", "text", "motion")):
+        await auto_repair(sid, setp, repair)
+    else:
+        await db.stories.update_one({"_id": sid}, {"$set": {"media.recovery": decision,
+            "stage": "Needs correction: " + "; ".join(report.get("blocking") or ["verification failed"])}})
+
+
 async def run_auto_repair_job(job, setp):
     from pipeline import auto_repair
     await auto_repair(job["ref_id"], setp, (job.get("payload") or {}).get("repair") or {})
+
+
+async def run_cut_shorts_job(job, setp):
+    """Shorts cut from an uploaded video on the CPU (services/shorts_cut)."""
+    from services import shorts_cut
+    rows = await shorts_cut.make(job["ref_id"], setp)
+    await setp(95, f"{sum(1 for r in rows if r['status'] == 'ready')} Short(s) ready"
+                   + (f", {sum(1 for r in rows if r['status'] != 'ready')} failed their check" if rows else ""))
+
+
+async def run_publish_short_job(job, setp):
+    from services import shorts_cut
+    p = job.get("payload") or {}
+    await setp(30, f"Uploading Short {p.get('n')}")
+    res = await shorts_cut.upload(job["ref_id"], int(p.get("n") or 0), p.get("publisher_id") or "")
+    try:
+        import health
+        health.telegram(f"🎬 Short uploaded: {res.get('url')}")
+    except Exception:
+        pass
+    await setp(95, f"Short up: {res.get('url')}")
+
+
+async def run_subtitles_job(job, setp):
+    """Hindi + English caption tracks for an uploaded video (services/subtitles)."""
+    from services import subtitles
+    await setp(20, "Timing and translating subtitles")
+    try:
+        ids = await subtitles.make_and_upload(job["ref_id"], (job.get("payload") or {}).get("publisher_id") or "")
+    except Exception as e:
+        # never retried forever (2026-11-21: a 404 video was queued again on every autopilot tick): a video YouTube
+        # does not find, or three failed attempts, is marked so the tick moves on to the next video
+        s = await db.stories.find_one({"_id": job["ref_id"]}, {"media.subtitles_attempts": 1}) or {}
+        n = int((s.get("media") or {}).get("subtitles_attempts") or 0) + 1
+        upd = {"media.subtitles_attempts": n}
+        if "404" in str(e) or n >= 3:
+            upd["media.subtitles"] = {"error": str(e)[:300], "gave_up_after": n}
+        await db.stories.update_one({"_id": job["ref_id"]}, {"$set": upd})
+        raise
+    await setp(95, f"Subtitles uploaded: {', '.join(ids)}")
 
 
 def register_all():
@@ -1397,6 +1678,11 @@ def register_all():
     register("recompile", run_recompile_job)
     register("edit_request", run_edit_request_job)
     register("publish", run_publish_job)
+    from services.full_story_short import prepare as prepare_full_story_edition
+    register("full_story_edition", prepare_full_story_edition)
+    register("cut_shorts", run_cut_shorts_job)
+    register("publish_short", run_publish_short_job)
+    register("subtitles", run_subtitles_job)
     register("improve", run_improve_job)
     register("engagement", run_engagement_job)
     register("translate", run_translate_job)
@@ -1404,5 +1690,7 @@ def register_all():
     register("news", run_news_job)
     register("character_portrait", run_character_portrait_job)
     register("auto_repair", run_auto_repair_job)
+    register("recover", run_recover_job)
+    register("audit_recheck", run_audit_recheck_job)
     register("face_refs", run_face_refs_job)
     register("restage", run_restage_job)

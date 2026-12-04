@@ -45,9 +45,32 @@ def _embed(path: str, mtime: float):
     return torch.nn.functional.normalize(v, dim=0)
 
 
+# on disk, by path + mtime (like face_id): the asset tick is a new process every minute, so the in-memory cache was always
+# empty and each 4-portrait batch re-embedded the whole library on the shared CPU — 25-90 min per batch while the GPU sat
+# idle (2026-12-04). One small .npy per portrait, so the API and the tick never write the same file.
+CACHE_DIR = Path(os.environ.get("LIKENESS_CACHE", "/home/siddhesh/apps/storyforge/storage/characters/.likeness_cache"))
+
+
 def embed(path) -> "torch.Tensor":
+    import hashlib
+    import numpy as np
+    import torch
     p = Path(path)
-    return _embed(str(p), p.stat().st_mtime)
+    mtime = p.stat().st_mtime
+    f = CACHE_DIR / (hashlib.sha1(f"{p.resolve()}|{mtime}".encode()).hexdigest() + ".npy")
+    try:
+        return torch.from_numpy(np.load(f))
+    except Exception:
+        pass
+    v = _embed(str(p), mtime)
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = f.with_suffix(f".{os.getpid()}.tmp.npy")
+        np.save(tmp, v.numpy())
+        os.replace(tmp, f)
+    except Exception:
+        pass
+    return v
 
 
 def confusable(portraits: dict, threshold: float = None) -> list:

@@ -204,11 +204,7 @@ async def apply(story: dict, chunks: list, only=None, feedback: str = "", model:
         cast = ", ".join(cast_names) or "(none)"
         if i in batch:
             visual, crowd = batch[i]
-            ok = (len(visual.split()) >= 6 and not [n for n in cast_names if not _named(n, visual)]
-                  and not [x for x in scene_direction.mentioned(story, visual) if x not in (ch.get("cast") or [])]
-                  and not violations(framing(ch), visual, len(cast_names))
-                  and (crowd or not extras_named(visual, cast_names)))
-            if ok:
+            if acceptable(story, ch, visual, crowd):
                 _set(ch, visual, crowd or bool(extras_named(visual, cast_names)))
                 changed.append(i)
                 continue
@@ -251,6 +247,23 @@ async def apply(story: dict, chunks: list, only=None, feedback: str = "", model:
         _set(ch, visual, bool((out or {}).get("crowd")) or bool(extras_named(visual, cast_names)))
         changed.append(i)
     return changed
+
+
+def acceptable(story: dict, ch: dict, visual: str, crowd: bool) -> bool:
+    """The code checks a cloud-written still text must pass (Gemini batch here, Gemini repair in pipeline): every cast
+    member named, no other story character, framing rules, one moment, unnamed people only as a declared crowd."""
+    from services import scene_direction
+    names = {c.get("id"): c.get("name") for c in story.get("characters") or []}
+    cast_names = [names.get(x) or x for x in ch.get("cast") or []]
+    # outsiders are looked for AFTER the cast's own names are taken out: "Child Manasa Devi" (cast) read as the adult
+    # "Manasa Devi" (not in the scene) and every Gemini text for that scene was refused (2026-11-21)
+    rest = visual
+    for n in sorted(cast_names, key=len, reverse=True):
+        rest = re.sub(re.escape(str(n)), " ", rest, flags=re.I)
+    return (len(visual.split()) >= 6 and not [n for n in cast_names if not _named(n, visual)]
+            and not [x for x in scene_direction.mentioned(story, rest) if x not in (ch.get("cast") or [])]
+            and not violations(framing(ch), visual, len(cast_names))
+            and (crowd or not extras_named(visual, cast_names)))
 
 
 def _set(ch: dict, visual: str, crowd: bool):

@@ -120,6 +120,15 @@ def normalize_metadata(meta, story, channel):
         "stories", "india", "mythology", "shorts"
     ]
     thumb = _clean(meta.get("thumbnail_text")) or title[:40]
+    # a book story names its place in the scripture (owner 2026-12-04: "mention skandha and adhyay to keep it
+    # authentic"): the full source as the description's first line, the short form at the end of the title
+    from services import book_source
+    ref = story.get("source_ref") if isinstance(story.get("source_ref"), dict) else {}
+    full, tag = book_source.viewer_label(ref), book_source.title_tag(ref)
+    if full and full not in desc:
+        desc = f"📖 {full}\n\n{desc}"
+    if tag and tag not in title:
+        title = f"{title[:95 - len(tag) - 3].rstrip(' |-–:')} | {tag}"
     return {"title": title[:95], "description": desc, "hashtags": tags,
             "thumbnail_text": thumb[:60]}
 

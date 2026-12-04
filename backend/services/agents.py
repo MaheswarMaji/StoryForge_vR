@@ -175,7 +175,9 @@ CAST_PLAN_SYSTEM = (
 
 # ── Story identification ──────────────────────────────────────────────────────
 
-async def identify_stories(book_title: str, text: str, channel_name: str):
+async def identify_stories(book_title: str, text: str, channel_name: str, context: str = ""):
+    # context: where this part sits in the book (services/book_source.window_context) — e.g. "नवम स्कन्ध · अध्याय 4–5"
+    where = f"\nWHERE THIS PART IS IN THE BOOK: {context}\n" if context else ""
     prompt = f"""Read the following OCR text from the scanned book "{book_title}" and identify ALL self-contained stories suitable for 60-120 second vertical videos for the channel "{channel_name}".
 
 CRITERIA: each story must have a beginning, conflict, resolution and a moral or emotional payoff; must be self-contained; must have visual potential; emotional arc.
@@ -187,9 +189,11 @@ Extract for each story:
 - setting, conflict, twist, climax, resolution, moral (one line each)
 - emotional_tone (e.g. Devotional, Suspense, Horror, Hope), target_audience: Kids | General
 - visual_style (e.g. "Indian miniature painting", "whimsical storybook illustration"), estimated_length: "60s"|"90s"|"120s"
+- granth: the scripture/book's own name as the text names it (e.g. "श्रीमद्भागवत महापुराण"), "" if not named
+- key_lines: up to 3 {{"page": int, "verse": int}} — the [Page n] and the verse number printed as ॥ n ॥ at the end of this story's most striking lines: words a character speaks (a vow, curse, boon, prayer, famous reply) or a line that would make a gripping opening hook. Best hook first. Give only numbers you can see in the text; [] if none.
 
 Return JSON: {{"stories": [ ... ]}}. If no suitable story is found return {{"stories": []}}.
-
+{where}
 OCR TEXT:
 {text[:22000]}"""
     data = await ask_json(STORY_SYSTEM, prompt, session="story-id")
@@ -316,6 +320,26 @@ def cast_issues(roster: list) -> list:
 
 # ── Script writing (Phase 2 of script generation) ────────────────────────────
 
+def source_identity_block(story: dict) -> str:
+    """Book stories: where the story comes from and its own words (services/book_source) — the owner wants each video
+    to carry its scriptural identity and authentic lines (2026-11-28). '' for stories not found in a book."""
+    if not story.get("source_ref"):
+        return ""
+    quotes = [q for q in (story.get("source_quotes") or []) if isinstance(q, dict) and q.get("text")]
+    lines = ["\n\nSOURCE IDENTITY AND AUTHENTIC LINES:",
+             f"- This story is from: {story.get('source')}. Name the source once, naturally, in the opening or "
+             "second scene WITH its skandha and adhyay (e.g. \"श्रीमद्भागवत महापुराण के नवम स्कन्ध के अध्याय 4 में…\"); never invent a chapter or verse "
+             "number that is not given here, and do not read out the PDF page numbers."]
+    if quotes:
+        lines.append("- Lines copied word for word from the book (verse numbers in ॥ ॥). Use them as the "
+                     "characters' own words or the narrator's, keeping their wording (you may modernise spelling "
+                     "and drop the ॥ n ॥ marks). "
+                     + ("The first is the HOOK: open the video with it or build the first scene around it."
+                        if quotes[0].get("kind") == "hook" else "Use at least one of them in a key scene."))
+        lines += [f"  {n + 1}. {q['text']}" for n, q in enumerate(quotes)]
+    return "\n".join(lines)
+
+
 async def write_script(story: dict, channel: dict, target_seconds: int = 90,
                        roster: list = None, reject_ids: list = None,
                        quality_nudge: dict = None, preserve_scenes: int = 0):
@@ -336,10 +360,15 @@ async def write_script(story: dict, channel: dict, target_seconds: int = 90,
     story_view = {k: v for k, v in story.items()
                   if k not in ("source_text", "script", "media")}
     source = (story.get("source_text") or "").strip()
+    ref = story.get("source_ref") or {}
     source_block = (
-        f"\n\nSOURCE SCRIPT/PROMPT (user-provided — follow this content faithfully):\n{source[:12000]}"
+        (f"\n\nSOURCE TEXT — the story's own pages from the book ({story.get('source') or 'scanned book'}; OCR, ignore "
+         f"stray garbled characters). Tell THIS account faithfully — its events, names and order:\n{source[:24000]}"
+         if ref else
+         f"\n\nSOURCE SCRIPT/PROMPT (user-provided — follow this content faithfully):\n{source[:12000]}")
         if source else ""
     )
+    source_block += source_identity_block(story)
 
     roster = roster or []
     roster_ids = [c.get("id") for c in roster
@@ -672,7 +701,7 @@ Script hook: {story.get('script', {}).get('chunks', [{}])[0].get('voiceover', ''
 Channel: {channel.get('name')}
 
 {learn_block}
-Return JSON: {{"title": str (<=95 chars, curiosity gap, Hinglish welcome), "description": str (2-3 lines + moral + call to action), "hashtags": [str] (12-18 relevant, mix broad + niche, no # symbol), "thumbnail_text": str (<=5 punchy words for the thumbnail, matching narration language or English)}}"""
+Return JSON: {{"title": str (<=95 chars, curiosity gap, Hinglish welcome), "description": str (2-3 lines + moral + call to action), "hashtags": [str] (12-18 relevant, mix broad + niche, no # symbol), "thumbnail_text": str (2-4 punchy words for the thumbnail in the narration language: the conflict, shock or secret of the story — e.g. "कृष्ण क्यों भागे?", "मौत को हराया!"; never the channel name, never the full title)}}"""
     from services import director  # Gemini while the day's budget allows (CHECK_SESSIONS), else the local fast model
     data = await director.ask(prompt, system=METADATA_SYSTEM, local_session="meta", fast=True)
     data = normalize_metadata(data, story, channel)
@@ -694,7 +723,7 @@ async def editor_pass(story: dict, channel: dict, source_text: str):
     prompt = f"""Review this short-video script against the SOURCE TEXT below.
 
 SOURCE TEXT (trust this over the script when they conflict):
-{source_text[:14000]}
+{source_text[:24000]}
 
 SCRIPT SCENES (in order; "index" is the scene number to use in corrections):
 {_indexed_scenes(story)}
@@ -730,6 +759,12 @@ Return ONLY valid JSON:
 
 async def improvement_pass(story: dict, channel: dict, history: list):
     prompt = f"""A short video was produced and assessed by the editor. Pinpoint the EXACT scope of improvement and propose minimal targeted edits that raise the overall viral score.
+
+BLOCKING QUALITY FAILURES TO CORRECT FIRST:
+{json.dumps((story.get('media') or {}).get('quality') or {}, ensure_ascii=False, default=str)}
+Use the source text to correct factual failures. Replace sermon padding and repeated narration with the specific scene event; do not add invented events.
+SOURCE:
+{str(story.get('source_text') or '')[:12000]}
 
 CURRENT SCORE BREAKDOWN:
 {json.dumps(story.get('script', {}).get('viral_score', {}), ensure_ascii=False, default=str)}

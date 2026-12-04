@@ -21,13 +21,13 @@ FF = "ffmpeg"
 
 def _streams(path: Path) -> dict:
     out = subprocess.run([FP, "-v", "error", "-show_entries", "stream=codec_type,duration", "-of", "json", str(path)],
-                         capture_output=True, text=True).stdout
+                         capture_output=True, text=True, timeout=60, check=True).stdout
     return {s["codec_type"]: float(s.get("duration") or 0) for s in json.loads(out or "{}").get("streams", [])}
 
 
 def _detect(path: Path, vf: str = "", af: str = "") -> str:
     args = [FF, "-hide_banner", "-nostats", "-i", str(path)] + (["-vf", vf] if vf else ["-vn"]) + (["-af", af] if af else ["-an"]) + ["-f", "null", "-"]
-    return subprocess.run(args, capture_output=True, text=True, timeout=900).stderr
+    return subprocess.run(args, capture_output=True, text=True, timeout=900, check=True).stderr
 
 
 def _spans(log: str, start_key: str, end_key: str) -> list:
@@ -47,15 +47,18 @@ def analyse(story: dict) -> dict:
     final = MEDIA_ROOT / "final" / f"{sid}.mp4"
     chunks = (story.get("script") or {}).get("chunks") or []
     mode = story.get("mode") or "slide"
+    included = {i for i, c in enumerate(chunks) if not c.get("excluded")}
     checks = []
     if not final.exists():
-        return {"ok": False, "checks": [_check("final_video", False, "no final video file")], "score": 0}
+        return {"ok": False, "checks": [_check("final_video", False, "no final video file")], "score": 0, "blocking": ["final_video"], "repair": {"rebuild": True}, "failed_scenes": []}
+    checks.append(_check("included_scenes", bool(included), "at least one scene must be included"))
     st = _streams(final)
     dur = max(st.get("video", 0), st.get("audio", 0))
-    checks.append(_check("streams_aligned", abs(st.get("video", 0) - st.get("audio", 0)) < 0.6,
+    checks.append(_check("streams_aligned", st.get("video", 0) > 0 and st.get("audio", 0) > 0 and abs(st.get("video", 0) - st.get("audio", 0)) < 0.6,
                          f"video {st.get('video', 0):.1f}s / audio {st.get('audio', 0):.1f}s"))
     # every scene clip: its picture covers its narration (the 2026-10-20 "freeze" bug)
     clips = sorted((MEDIA_ROOT / "clips" / sid).glob("[0-9][0-9].mp4"))
+    clips = [p for p in clips if int(p.stem) in included]
     short = [p.stem for p in clips if (lambda d: d.get("video", 0) < d.get("audio", 0) - 0.6)(_streams(p))]
     # a clip whose narration is missing (Pramati scene 13, 2026-11-13: the clip's audio track silent for all 8.8 s, a
     # 3.8 s hole in the final) — re-voiced onto the same picture by the repair
@@ -67,8 +70,8 @@ def analyse(story: dict) -> dict:
         # with 2 s of narration) still starts with the voice
         if cd and spans and spans[0][0] < 0.3 and sum(b - a for a, b in spans) > 0.6 * cd:
             mute.append(int(p.stem))
-    checks.append(_check("scene_clips", len(clips) >= len(chunks) and not short,
-                         f"{len(clips)}/{len(chunks)} clips" + (f", picture shorter than narration in {short}" if short else "")))
+    checks.append(_check("scene_clips", len(clips) == len(included) and not short,
+                         f"{len(clips)}/{len(included)} included clips" + (f", picture shorter than narration in {short}" if short else "")))
     # frozen picture: freezes longer than 3 s inside the narrated part (end card excluded)
     # the designed ending (spoken tagline card + end card) is a still picture with little sound — not a defect
     body = max(0.0, dur - float(m.get("outro_sec") or 4.0) - 0.3)
@@ -90,7 +93,7 @@ def analyse(story: dict) -> dict:
     checks.append(_check("duration", not target or 0.6 * target <= dur <= 1.5 * target, f"{dur:.0f}s for a {target:.0f}s target"))
     # blocking since 2026-10-22: Nahusha passed at 92 s for a 420 s target
     # per-scene QC the pipeline recorded
-    fq = m.get("frame_qc") or {}
+    fq = {k: v for k, v in (m.get("frame_qc") or {}).items() if k.isdigit() and int(k) in included}
     crep = m.get("clip_report") or {}
 
     def _fell_back_clean(k, v):
@@ -102,13 +105,13 @@ def analyse(story: dict) -> dict:
                 and (crep.get(k) or {}).get("status") not in (None, "animated"))
     fallback_ok = sorted(int(k) + 1 for k, v in fq.items() if not v.get("ok", True) and _fell_back_clean(k, v))
     bad = sorted(int(k) + 1 for k, v in fq.items() if not v.get("ok", True) and not _fell_back_clean(k, v))
-    skipped = sorted(int(k) + 1 for k, v in fq.items() if v.get("skipped"))
+    skipped = sorted({int(k) + 1 for k, v in fq.items() if v.get("skipped")} | {i + 1 for i in included if str(i) not in fq})
     if mode != "stock":
         checks.append(_check("character_qc", not bad, f"failed scenes {bad}" if bad else f"{len(fq)} scenes passed"
                              + (f" (scenes {fallback_ok} use their approved still: the clip changed a character)"
                                 if fallback_ok else "")))
         checks.append(_check("character_qc_ran", not skipped, f"QC skipped on scenes {skipped}" if skipped else "ran on every scene"))
-    vq = m.get("voice_qc") or {}
+    vq = {k: v for k, v in (m.get("voice_qc") or {}).items() if k.isdigit() and int(k) in included}
     from services import voice_qc as _vqc
     chunks_ = (story.get("script") or {}).get("chunks") or []
 
@@ -123,15 +126,27 @@ def analyse(story: dict) -> dict:
     checks.append(_check("narration_qc", not vbad, f"unintelligible narration in scenes {vbad}" if vbad
                          else (f"{len(vq) - len(vskip)} scenes intelligible" if vq else "not recorded")))
     vbad = sorted(set(vbad) | {i + 1 for i in mute})  # re-voiced by the repair (after the narration_qc verdict)
-    if vq:  # a skipped check is not a pass (2026-10-22)
+    vskip = sorted(set(vskip) | {i + 1 for i in included if chunks[i].get("voiceover") and str(i) not in vq})
+    vbad = sorted(set(vbad) | set(vskip))
+    if vq or vskip:  # missing and skipped checks require verification
         checks.append(_check("narration_qc_ran", not vskip, f"narration QC skipped on scenes {vskip}" if vskip else "ran on every scene"))
     # one narrator engine per video (2026-10-26: Edge was unreachable for one scene of Yayati and the router fell back to
     # Kokoro — a different voice mid-video). Edge alone writes a <scene>.mp3.words.json; when the video used Edge, a scene
     # without it was voiced by a fallback and is re-voiced by the automatic repair
     aud = MEDIA_ROOT / "audio" / sid
-    voiced = [i for i in range(len(chunks_)) if (aud / f"{i:02d}.mp3").exists()]
+    voiced = [i for i in included if (aud / f"{i:02d}.mp3").exists()]
     asked = any(str(c.get("voice") or "").startswith("edge:") for c in chunks_)  # the script names Edge voices
-    if m.get("narrator") == "local":
+    if (m.get("voice_cast") or {}).get("narrator"):
+        # cast voices (services/voice_cast): every scene must carry the voices the cast gave it — the narrator never
+        # changes inside a video
+        cast = m["voice_cast"]
+        used = m.get("voice_used") or {}
+        wrong = [i + 1 for i in voiced if str(i) in used and cast["narrator"] not in used[str(i)]
+                 and not set(used[str(i)]) <= set((cast.get("characters") or {}).values())]
+        checks.append(_check("voice_engine", not wrong, f"scenes {wrong} not voiced by the video's narrator "
+                             f"{cast['narrator']}" if wrong else f"one narrator throughout ({cast['narrator']})"))
+        vbad = sorted(set(vbad) | set(wrong))
+    elif m.get("narrator") == "local":
         # the video was narrated locally as a whole (Edge unreachable when it started, 2026-11-07): one engine means no
         # scene carries Edge narration; such a scene is re-voiced locally by the repair (Kokoro clears words.json)
         edge_scenes = [i + 1 for i in voiced if (aud / f"{i:02d}.mp3.words.json").exists()]
@@ -146,7 +161,7 @@ def analyse(story: dict) -> dict:
         vbad = sorted(set(vbad) | set(mixed))
     fb = []
     if mode == "clip":
-        rep = m.get("clip_report") or {}
+        rep = {k: v for k, v in (m.get("clip_report") or {}).items() if k.isdigit() and int(k) in included}
         fb = [int(k) + 1 for k, v in rep.items() if v.get("status") != "animated"]
         # a scene whose clip failed QC shows its approved still with a camera move — acceptable for a few scenes;
         # blocking only when most clips failed (the clip engine itself is broken). Was ≤25 % (Garuda 4/15 blocked).
@@ -154,9 +169,17 @@ def analyse(story: dict) -> dict:
                              + (f", approved stills with camera motion in scenes {sorted(fb)}" if fb else "")))
     try:
         import tasks
-        q = tasks._script_quality_issues(story.get("script") or {}, int(target or 90))
-    except Exception:
+        active = sorted(included)
+        script = {**(story.get("script") or {}), "chunks": [chunks[i] for i in active]}
+        q = tasks._script_quality_issues(script, int(target or 90))
+        for key in ("fragments", "offensive_terms", "sermon_padding"):
+            if key in q:
+                q[key] = [active[i] for i in q[key] if isinstance(i, int) and 0 <= i < len(active)]
+        if "duplicate_voiceovers" in q:
+            q["duplicate_voiceovers"] = [(active[a], active[b], *rest) for a, b, *rest in q["duplicate_voiceovers"]]
+    except Exception as exc:
         q = {}
+        checks.append(_check("script_check_error", False, str(exc)))
     if "offensive_terms" in q:
         checks.append(_check("respectful_language", False, f"slur/derogatory term in scenes {[i + 1 for i in q['offensive_terms']]}"))
     if "sermon_padding" in q:
@@ -196,6 +219,10 @@ def analyse(story: dict) -> dict:
                                      f"for review", blocking=False))
             else:
                 checks.append(_check("viral_score", False, f"{vs}/100 — below the {floor} floor (target {vmin})"))
+    if (story.get("script") or {}).get("history"):  # Ages of India: the script was checked against its facts sheet
+        sp = story.get("script_problems") or {}
+        checks.append(_check("fact_check", not sp, "every scene matches its cited facts" if not sp
+                             else f"script problems in {len(sp)} scene(s): {str(next(iter(sp.values())))[:160]}"))
     ed = (story.get("script") or {}).get("editor") or {}
     if "factual_ok" in ed:
         checks.append(_check("fact_check", ed.get("factual_ok") is not False,

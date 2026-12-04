@@ -21,6 +21,7 @@ import fcntl
 import json
 import os
 import re
+import shutil
 import subprocess
 
 from db import db
@@ -115,25 +116,42 @@ def _analytics(video_id: str, published: datetime.date) -> dict:
     return out
 
 
-def _scene_starts(story: dict) -> list:
-    """Start second of each scene in the final video (scene clip durations, in order)."""
-    starts, t = [], 0.0
-    for i in range(len((story.get("script") or {}).get("chunks") or [])):
-        p = MEDIA_ROOT / "clips" / story["_id"] / f"{i:02d}.mp4"
-        if not p.exists():
-            continue
-        try:
-            d = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of",
-                                      "default=nw=1:nk=1", str(p)], capture_output=True, text=True, timeout=30).stdout or 0)
-        except Exception:
-            d = 0.0
-        starts.append((i, t))
-        t += d
-    return starts
+def _probe_s(path) -> float:
+    """Clip length in seconds. Raises when it cannot be read: a failed probe once counted as 0 s, which put every scene
+    at second 0 and blamed every drop on the last scene (media.ffprobe_duration guesses 10 s — not usable here)."""
+    exe = shutil.which("ffprobe") or os.path.expanduser("~/studio/bin/ffprobe")
+    r = subprocess.run([exe, "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", str(path)],
+                       capture_output=True, text=True, timeout=30, check=True)
+    d = float(r.stdout.strip())
+    if d <= 0:
+        raise ValueError(f"no length: {path}")
+    return d
 
 
-def drops(curve: list, duration_s: float, starts: list, chunks: list, top: int = 3) -> list:
-    """The biggest falls of the retention curve, mapped to the scene (and its narration) where they happen."""
+def _scene_starts(story: dict, transition: float, video_s: float) -> tuple:
+    """([(scene index, start second)], second where the last scene ends) in the uploaded video — scenes overlap by the
+    dissolve; the ending (tagline, end card) follows. ([], 0.0) when the clips on disk cannot give the upload's timing."""
+    from services.limits import render_chunks
+    from services.shorts_cut import timeline
+    durations = {}
+    try:
+        for i, c in enumerate(render_chunks(story)):
+            if not c.get("excluded"):
+                durations[i] = _probe_s(MEDIA_ROOT / "clips" / story["_id"] / f"{i:02d}.mp4")
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        print(f"[channel] scene timing unavailable for {story['_id']}: {str(e)[:160]}", flush=True)
+        return [], 0.0
+    tl = timeline(story, durations, transition)
+    ending = float((story.get("media") or {}).get("outro_sec") or 3.2)
+    if not tl or not -1.5 <= video_s - tl[-1]["end"] <= ending + 3:  # re-made since the upload: not this video
+        print(f"[channel] scene timing for {story['_id']} does not match the uploaded video", flush=True)
+        return [], 0.0
+    return [(x["i"], x["start"]) for x in tl], tl[-1]["end"]
+
+
+def drops(curve: list, duration_s: float, starts: list, chunks: list, top: int = 3, end: float = 0.0) -> list:
+    """The biggest falls of the retention curve, mapped to the scene (and its narration) where they happen. scene is
+    None when the timing is unknown or the fall is in the ending after the last scene (end)."""
     if len(curve) < 3 or not duration_s:
         return []
     falls = []
@@ -143,10 +161,24 @@ def drops(curve: list, duration_s: float, starts: list, chunks: list, top: int =
     out = []
     for fall, ratio in sorted(falls, reverse=True)[:top]:
         sec = ratio * duration_s
-        scene = max((i for i, s in starts if s <= sec), default=0) if starts else 0
-        line = str((chunks[scene] if scene < len(chunks) else {}).get("voiceover") or "")[:90]
-        out.append({"at_s": round(sec, 1), "scene": scene + 1, "fall": round(fall, 3), "narration": line})
+        row = {"at_s": round(sec, 1), "scene": None, "fall": round(fall, 3), "narration": ""}
+        if end and sec >= end:
+            row["part"] = "ending"
+        elif starts:
+            scene = max((i for i, s in starts if s <= sec), default=starts[0][0])
+            row["scene"] = scene + 1
+            row["narration"] = str((chunks[scene] if scene < len(chunks) else {}).get("voiceover") or "")[:90]
+        out.append(row)
     return out
+
+
+async def video_drops(story: dict, curve: list, duration_s: float) -> list:
+    import pipeline
+    from services import render_opts
+    channel = await db.channels.find_one({"_id": story.get("channel_id")}) or {}
+    transition = pipeline._transition(render_opts.resolve(story, channel))
+    starts, end = await asyncio.to_thread(_scene_starts, story, transition, duration_s)
+    return drops(curve, duration_s, starts, (story.get("script") or {}).get("chunks") or [], end=end)
 
 
 async def collect() -> dict:
@@ -173,9 +205,7 @@ async def collect() -> dict:
                     except Exception as e:
                         analytics_on, analytics_err = False, str(e)[:300]
                 if st.get("retention"):
-                    starts = await asyncio.to_thread(_scene_starts, s)
-                    st["drops"] = drops(st["retention"], st.get("duration_s") or 0, starts,
-                                        (s.get("script") or {}).get("chunks") or [])
+                    st["drops"] = await video_drops(s, st["retention"], st.get("duration_s") or 0)
                 age = (utcnow().replace(tzinfo=None) - at).total_seconds() / 86400 if at else None
                 snap = {"video_id": vid, "story_id": s["_id"], "owner": owner, "day": datetime.date.today().isoformat(),
                         "age_days": round(age, 2) if age is not None else None, "at": utcnow(), **st}
@@ -235,9 +265,9 @@ async def learn(force: bool = False) -> dict:
         "not deliver, never through misinformation about the scriptures.\n\n"
         f"PER-VIDEO RESULTS ({len(rows)} videos, {total} views in total):\n{json.dumps(rows, ensure_ascii=False, default=str)}\n\n"
         f"OWNER'S FIXED RULES (never contradict, never repeat them as your own rules): "
-        f"{json.dumps(old.get('owner_rules') or [], ensure_ascii=False)[:1500]}\n"
-        f"CURRENT PLAYBOOK (v{old.get('version', 0)}): {json.dumps(old.get('rules') or [], ensure_ascii=False)[:3000]}\n"
-        f"LAST EXPERIMENT: {json.dumps(old.get('experiment') or {}, ensure_ascii=False)}\n\n"
+        f"{json.dumps(old.get('owner_rules') or [], ensure_ascii=False, default=str)[:1500]}\n"
+        f"CURRENT PLAYBOOK (v{old.get('version', 0)}): {json.dumps(old.get('rules') or [], ensure_ascii=False, default=str)[:3000]}\n"
+        f"LAST EXPERIMENT: {json.dumps(old.get('experiment') or {}, ensure_ascii=False, default=str)}\n\n"
         "Compare the videos: which topics, title styles (language mix, question, emoji, length), hooks, lengths, upload "
         "times and storytelling choices go with more views per day, more likes per 100 views, better retention (% viewed, "
         "the scenes where viewers left) and subscribers. Judge honestly: with few videos and few views most differences "

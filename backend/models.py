@@ -79,6 +79,10 @@ class Story(BaseDocument):
     title_hindi: str = ""
     title_english: str = ""
     source: str = ""
+    # book stories (services/book_source): where the story is in its book — granth, division (स्कन्ध), chapter
+    # (अध्याय), verses, pages — and its authentic lines copied verbatim from the OCR text, the first being the hook
+    source_ref: Dict[str, Any] = {}
+    source_quotes: List[Dict[str, Any]] = []
     page_start: int = 0
     page_end: int = 0
     category: str = ""

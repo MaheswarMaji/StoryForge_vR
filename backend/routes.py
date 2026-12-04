@@ -14,9 +14,22 @@ from job_queue import HEARTBEAT, QUEUE_PAUSED, enqueue
 from models import Book, Story, Channel, utcnow
 from services import catalog
 from services.ocr import MEDIA_ROOT
-from services.limits import MAX_SCENES, MAX_SECONDS
+from services.limits import MAX_SECONDS, story_limits
 
-router = APIRouter(prefix="/api")
+async def story_mutation_guard(request: Request):
+    from services.story_lock import mutation_lock, StoryBusy
+    parts = request.url.path.strip("/").split("/")
+    if request.method in {"POST", "PUT", "PATCH", "DELETE"} and len(parts) >= 3 and parts[:2] == ["api", "stories"] and parts[-1] != "stop":
+        try:
+            with mutation_lock(parts[2]):
+                yield
+        except StoryBusy as exc:
+            raise HTTPException(409, str(exc))
+    else:
+        yield
+
+
+router = APIRouter(prefix="/api", dependencies=[Depends(story_mutation_guard)])
 
 
 def fix(doc):
@@ -57,6 +70,12 @@ async def _owned_story(request: Request, story_id: str) -> dict:
     if not story:
         raise HTTPException(404, "story not found")
     return story
+
+
+def _refuse_final(s: dict):
+    """Owner 2026-11-28: an approved / published story is finished — no re-script, re-render, repair or scene edit."""
+    if s.get("status") in ("approved", "published"):
+        raise HTTPException(409, "this story is approved for upload — it is final and is not worked on again")
 
 
 async def _owned_book(request: Request, book_id: str) -> dict:
@@ -153,6 +172,7 @@ async def list_books(request: Request):
     async for b in db.books.find(await _owner_filter(request)).sort("created_at", -1):
         story_count = await db.stories.count_documents({"book_id": b["_id"]})
         d = Book.from_mongo(b).model_dump()
+        d["pages"] = []  # the Upload page polls this every 3 s and never shows page text; a 977-page book is MBs
         d["story_count"] = story_count
         out.append(d)
     return out
@@ -223,6 +243,7 @@ async def get_story(story_id: str, request: Request):
 @router.post("/stories/{story_id}/script")
 async def gen_script(story_id: str, request: Request):
     s = await _owned_story(request, story_id)
+    _refuse_final(s)
     if s["status"] in ("scripting",):
         raise HTTPException(409, "script already being generated")
     await db.stories.update_one({"_id": story_id}, {"$set": {"status": "scripting", "error": ""}})
@@ -233,6 +254,7 @@ async def gen_script(story_id: str, request: Request):
 @router.post("/stories/{story_id}/produce")
 async def produce(story_id: str, request: Request):
     s = await _owned_story(request, story_id)
+    _refuse_final(s)
     if not s.get("script", {}).get("chunks"):
         raise HTTPException(409, "generate the script first")
     if await _active_render(story_id):
@@ -346,6 +368,7 @@ class SegmentRegenerateBody(BaseModel):
 @router.post("/stories/{story_id}/segments/{index}/regenerate")
 async def regen_segment(story_id: str, index: int, request: Request, body: Optional[SegmentRegenerateBody] = None):
     s = await _owned_story(request, story_id)
+    _refuse_final(s)
     if await _render_active(story_id):
         raise HTTPException(409, "this video is rendering — use the director after the render finishes")
     chunks = (s.get("script") or {}).get("chunks") or []
@@ -379,6 +402,24 @@ async def regen_segment(story_id: str, index: int, request: Request, body: Optio
     return {"job_id": job_id}
 
 
+@router.post("/stories/{story_id}/recover")
+async def recover_story(story_id: str, request: Request):
+    from services.recovery import plan
+    s = await _owned_story(request, story_id)
+    if s.get("status") not in ("needs_rework", "failed", "edits_requested"):
+        raise HTTPException(409, "Recovery is available for videos needing correction")
+    if await db.jobs.count_documents({"ref_id": story_id, "status": {"$in": ["queued", "running"]}}):
+        raise HTTPException(409, "A job for this video is already queued or running")
+    decision = plan(s)
+    if not decision["action"]:
+        raise HTTPException(409, decision["reason"])
+    jid = await enqueue(decision["action"], story_id, "Recovery: " + decision["reason"])
+    if not jid:
+        raise HTTPException(409, "Recovery already queued")
+    await db.stories.update_one({"_id": story_id}, {"$set": {"stage": decision["reason"] + " — queued", "media.recovery": decision}})
+    return {"job_id": jid, **decision}
+
+
 @router.post("/stories/{story_id}/shorts")
 async def make_short(story_id: str, request: Request):
     """A 60-90 s 9:16 teaser of this video, frames redrawn natively in 9:16 (services/shorts)."""
@@ -410,9 +451,11 @@ async def include_segment(story_id: str, index: int, body: IncludeBody, request:
     """Tick / untick a segment for the next re-compile (no media is touched)."""
     s = await _owned_story(request, story_id)
     chunks = (s.get("script") or {}).get("chunks") or []
+    if await _render_active(story_id):
+        raise HTTPException(409, "Wait for the active job to finish")
     if index < 0 or index >= len(chunks):
         raise HTTPException(400, "invalid segment index")
-    await db.stories.update_one({"_id": story_id}, {"$set": {f"script.chunks.{index}.excluded": not body.included}})
+    await db.stories.update_one({"_id": story_id}, {"$set": {f"script.chunks.{index}.excluded": not body.included, "media.final_stale": True, "status": "edits_requested"}})
     n_ex = sum(1 for i, c in enumerate(chunks) if (c.get("excluded") if i != index else not body.included))
     return {"index": index, "included": body.included, "excluded_count": n_ex}
 
@@ -421,6 +464,7 @@ async def include_segment(story_id: str, index: int, body: IncludeBody, request:
 async def recompile_story(story_id: str, request: Request):
     """Rebuild the final video from the existing segment clips, without the excluded segments."""
     s = await _owned_story(request, story_id)
+    _refuse_final(s)
     if not (MEDIA_ROOT / "clips" / story_id).exists():
         raise HTTPException(400, "this story has no rendered segments yet")
     if await db.jobs.count_documents({"ref_id": story_id, "status": {"$in": ["queued", "running"]}}):
@@ -440,7 +484,7 @@ class SceneEditBody(BaseModel):
     lipsync: Optional[bool] = None     # talking character: the clip's mouth follows the narration (clip mode)
 
 
-RENDER_TYPES = ["produce", "auto_repair", "restage", "improve", "edit_request", "recompile"]
+RENDER_TYPES = ["recover", "segment_fix", "script", "script_segment", "produce", "auto_repair", "restage", "improve", "edit_request", "recompile"]
 
 
 async def _render_active(story_id: str) -> bool:
@@ -457,6 +501,7 @@ async def edit_scene(story_id: str, index: int, body: SceneEditBody, request: Re
     from pipeline import _invalidate_caches
     from services import sfx, shots
     s = await _owned_story(request, story_id)
+    _refuse_final(s)
     if s.get("status") in ("rendering", "scripting") or await _render_active(story_id):
         raise HTTPException(409, "wait for the active job to finish")
     chunks = (s.get("script") or {}).get("chunks") or []
@@ -492,7 +537,7 @@ async def edit_scene(story_id: str, index: int, body: SceneEditBody, request: Re
     elif changed & {"voiceover", "camera", "lipsync"}:
         (media_dir / "clips" / story_id / f"{index:02d}.mp4").unlink(missing_ok=True)
     await db.stories.update_one({"_id": story_id}, {"$set": {
-        f"script.chunks.{index}": ch, "updated_at": utcnow(),
+        f"script.chunks.{index}": ch, "updated_at": utcnow(), "media.final_stale": True,
         **({"status": "edits_requested", "stage": f"Scene {index + 1} edited — re-render to apply"}
            if s.get("status") in ("in_review", "approved", "needs_rework") else {})},
         "$push": {"edit_requests": {"notes": f"director edit scene {index + 1}: {', '.join(sorted(changed))}",
@@ -555,6 +600,7 @@ async def split_scene(story_id: str, index: int, request: Request):
     """Director: Smart Shot one scene — 2 framed shots (wide, then close/low angle) cut on a sentence boundary."""
     from services import multishot
     s = await _owned_story(request, story_id)
+    _refuse_final(s)
     if s.get("status") in ("rendering", "scripting"):
         raise HTTPException(409, "wait for the active job to finish")
     chunks = (s.get("script") or {}).get("chunks") or []
@@ -563,8 +609,9 @@ async def split_scene(story_id: str, index: int, request: Request):
     new, mapping = multishot.expand(chunks, s.get("characters") or [], only={index})
     if len(new) == len(chunks):
         raise HTTPException(400, "this scene's narration is too short to cut into shots (needs two sentences of 5+ words)")
-    if len(new) > MAX_SCENES:
-        raise HTTPException(400, f"a story can have at most {MAX_SCENES} scenes")
+    max_scenes, _ = story_limits(s)
+    if len(new) > max_scenes:
+        raise HTTPException(400, f"a story can have at most {max_scenes} scenes")
     multishot.renumber_media(story_id, mapping)
     remap = lambda xs: sorted({n for i in xs if i in mapping for n in mapping[i]})
     upd = {"script.chunks": new, "updated_at": utcnow(), "media.frame_qc": {}, "media.clip_report": {}}
@@ -579,6 +626,7 @@ async def split_scene(story_id: str, index: int, request: Request):
 @router.post("/stories/{story_id}/improve")
 async def improve_story(story_id: str, request: Request):
     s = await _owned_story(request, story_id)
+    _refuse_final(s)
     if not s.get("script", {}).get("chunks"):
         raise HTTPException(409, "generate the script first")
     if len(s.get("improvements") or []) >= 2:
@@ -854,11 +902,12 @@ async def story_config(story_id: str, body: ConfigBody, request: Request):
             patch[field] = val
             if field in ("clip_engine", "clip_cloud_model"):  # clips from another engine/model must not be reused
                 shutil.rmtree(MEDIA_ROOT / "clips" / story_id, ignore_errors=True)
+    max_scenes, max_seconds = story_limits(s)
     if body.clip_scenes is not None:
         n = len((s.get("script") or {}).get("chunks") or [])
-        patch["clip_scenes"] = sorted({int(i) for i in body.clip_scenes if 0 <= int(i) < n})[:MAX_SCENES]
+        patch["clip_scenes"] = sorted({int(i) for i in body.clip_scenes if 0 <= int(i) < n})[:max_scenes]
     if body.target_seconds is not None:
-        patch["target_seconds"] = max(30, min(MAX_SECONDS, int(body.target_seconds)))
+        patch["target_seconds"] = max(30, min(max_seconds, int(body.target_seconds)))
     if patch:
         patch["updated_at"] = utcnow()
         await db.stories.update_one({"_id": story_id}, {"$set": patch})
@@ -898,12 +947,37 @@ async def update_character_sheet(story_id: str, body: CharacterSheetBody, reques
 class ReviewBody(BaseModel):
     action: str  # approve | reject | request_edits
     notes: str = ""
+    owner_override: bool = False
+    viewed_file: str = ""
     accept_qc: bool = False  # approve although character QC flagged scenes (the reviewer checked them by eye)
 
 
 @router.post("/stories/{story_id}/review")
 async def review(story_id: str, body: ReviewBody, request: Request):
     s = await _owned_story(request, story_id)
+    override = body.action == "approve" and body.owner_override
+    if override:
+        uid = (await _current_user(request)).get("user_id")
+        if not uid or uid != s.get("owner_id"):
+            raise HTTPException(403, "Only the story owner can override review findings")
+    edition = None
+    if body.action == "approve":
+        from services.full_story_short import approval_edition
+        try:
+            edition = await approval_edition(s, body.viewed_file)
+        except ValueError as exc:
+            raise HTTPException(412, str(exc)) from exc
+        m = s.get("media") or {}
+        q = m.get("quality") or {}
+        if edition and (not s.get("owner_id") or (await _current_user(request)).get("user_id") != s["owner_id"]):
+            raise HTTPException(403, "Only the story owner can choose its release")
+        if not m.get("final"):
+            raise HTTPException(409, "Render a video before approving it")
+        if not override:
+            if await db.jobs.count_documents({"ref_id": story_id, "status": {"$in": ["queued", "running"]}}):
+                raise HTTPException(409, "This video has unfinished jobs. A later render will require review again.")
+            if s.get("status") != "in_review" or m.get("final_stale") or not q.get("ok") or q.get("final") != m["final"]:
+                raise HTTPException(409, "The current cut has outstanding verification or review findings.")
     if body.action == "request_edits":
         # removed 2026-10-27 (owner): a free-text note let a model choose which scenes and fields to rewrite — on Yayati
         # it rewrote 8 unrelated scenes and deleted their media mid-render. Scene fixes go through the segment director.
@@ -915,18 +989,28 @@ async def review(story_id: str, body: ReviewBody, request: Request):
         raise HTTPException(400, "edit notes are required")
     failed = sorted(int(k) + 1 for k, v in ((s.get("media") or {}).get("frame_qc") or {}).items()
                     if isinstance(v, dict) and not v.get("ok", True))
-    if body.action == "approve" and failed and not body.accept_qc:
+    if body.action == "approve" and failed and not (body.accept_qc or override):
         raise HTTPException(409, f"Character QC still flags scene {', '.join(map(str, failed))}. Regenerate those scene "
                                  "images, or confirm you checked them and approve anyway.")
     stage = {"approve": "Ready for upload", "reject": "Rejected",
              "request_edits": "Edit request queued"}[body.action]
-    await db.stories.update_one(
-        {"_id": story_id},
+    criteria = {"_id": story_id}
+    if edition:
+        criteria.update({"status": "in_review", "media.review_edition": m["review_edition"], "media.final": edition["source"],
+                         "media.final_stale": {"$ne": True}, "media.quality.ok": True,
+                         "media.quality.final": edition["source"], "media.approved_edition": {"$exists": False}})
+    updated = await db.stories.update_one(
+        criteria,
         {"$set": {"status": mapping[body.action], "review_notes": body.notes,
                   "stage": stage, "updated_at": utcnow(),
+                  **({"media.approved_edition": edition} if edition else {}),
                   # the daily upload goes oldest approval first (services/daily_publish.py)
                   **({"approved_at": utcnow()} if body.action == "approve" else {}),
+                  **({"owner_approval": {"by": uid, "at": utcnow(), "final": m["final"],
+                                       "blocking": q.get("blocking", []), "scenes": failed}} if override else {}),
                   **({"qc_override": {"scenes": failed, "at": utcnow()}} if body.action == "approve" and failed else {})}})
+    if edition and not updated.matched_count:
+        raise HTTPException(412, "The release changed during approval. Refresh and review it again.")
     job_id = None
     if body.action == "request_edits":
         job_id = await enqueue("edit_request", story_id, "Apply requested story edits",
@@ -965,6 +1049,20 @@ async def list_jobs(request: Request, limit: int = 30):
                 d[f] = d[f].isoformat()
         out.append(d)
     return out
+
+
+@router.get("/stories/{story_id}/production-jobs")
+async def story_production_jobs(story_id: str, request: Request):
+    from job_queue import RENDER_JOBS
+
+    await _owned_story(request, story_id)
+    query = {"ref_id": story_id, "type": {"$in": [*RENDER_JOBS, "audit_recheck"]}}
+    projection = {"type": 1, "status": 1, "stage": 1, "error": 1, "progress": 1}
+    jobs = []
+    for statuses in ({"$in": ["running", "queued"]}, {"$nin": ["running", "queued"]}):
+        cursor = db.jobs.find({**query, "status": statuses}, projection).sort("created_at", -1).limit(6)
+        jobs.extend([fix(dict(j)) async for j in cursor])
+    return jobs
 
 
 @router.get("/dashboard")
@@ -1382,6 +1480,28 @@ async def yt_auth_url(request: Request):
             "note": "Add this redirect URI in Google Cloud Console > Credentials > your OAuth client, then open auth_url, approve, and the refresh token is saved automatically"}
 
 
+@router.get("/social/drive/auth-url")
+async def drive_auth_url(request: Request):
+    from services import social, social_accounts
+    uid = await _require_uid(request)
+    app = social_accounts.app_of(await social_accounts.load(uid))
+    dedicated = bool(os.environ.get("DRIVE_CLIENT_ID", "").strip() and os.environ.get("DRIVE_CLIENT_SECRET", "").strip())
+    if not dedicated and app["yt_client_id"] and not app["yt_client_secret"]:
+        raise HTTPException(400, "Add the OAuth client secret in Settings → Integrations before connecting Drive")
+    if not all(social.drive_app(app)):
+        raise HTTPException(400, "Configure a Google OAuth client in Settings → Integrations first")
+    base = (os.environ.get("PUBLIC_BASE_URL") or os.environ.get("REACT_APP_BACKEND_URL") or "").rstrip("/")
+    state = await social_accounts.new_oauth_state(uid)
+    return {"auth_url": social.drive_auth_url(f"{base}/api/oauth/drive/callback", state, app)}
+
+
+@router.delete("/social/drive")
+async def disconnect_drive(request: Request):
+    uid = await _require_uid(request)
+    await db.social_accounts.update_one({"_id": uid}, {"$unset": {"drive": ""}})
+    return {"connected": False}
+
+
 class YouTubeAppBody(BaseModel):
     client_id: str
     client_secret: Optional[str] = None
@@ -1432,11 +1552,13 @@ async def shared_videos(request: Request):
     async for s in db.stories.find({"owner_id": {"$in": await _admin_owner_ids()}, "status": {"$in": ["approved", "published"]},
                                     "media.final": {"$exists": True}},
                                    {"title_english": 1, "title_hindi": 1, "metadata": 1, "media.final": 1, "media.thumbnail": 1,
-                                    "media.duration_sec": 1, "media.aspect": 1, "publish_by": 1, "updated_at": 1}
+                                    "media.duration_sec": 1, "media.aspect": 1, "media.approved_edition": 1, "publish_by": 1, "updated_at": 1}
                                    ).sort("updated_at", -1).limit(200):
+        edition = (s.get("media") or {}).get("approved_edition") or {}
         out.append({"id": s["_id"], "title": (s.get("metadata") or {}).get("title") or s.get("title_english") or s.get("title_hindi"),
-                    "final": (s.get("media") or {}).get("final"), "thumbnail": (s.get("media") or {}).get("thumbnail"),
-                    "duration_sec": (s.get("media") or {}).get("duration_sec"), "aspect": (s.get("media") or {}).get("aspect"),
+                    "final": edition.get("file") or (s.get("media") or {}).get("final"), "thumbnail": (s.get("media") or {}).get("thumbnail"),
+                    "duration_sec": edition.get("duration_sec") or (s.get("media") or {}).get("duration_sec"),
+                    "aspect": "9:16" if edition.get("kind") == "short" else (s.get("media") or {}).get("aspect"),
                     "published": ((s.get("publish_by") or {}).get(uid) or {})})
     return {"granted": True, "videos": out}
 
@@ -1488,6 +1610,28 @@ async def oauth_callback(code: str = None, error: str = None, state: str = ""):
         return RedirectResponse("/settings?youtube=connected", status_code=303)
     except Exception as e:
         return HTMLResponse(f"<h3 style='font-family:sans-serif'>YouTube connect failed: {escape(str(e)[:300])}</h3>", status_code=400)
+
+
+@router.get("/oauth/drive/callback")
+async def drive_oauth_callback(code: str = None, error: str = None, state: str = ""):
+    from html import escape
+    from fastapi.responses import HTMLResponse, RedirectResponse
+    from services import social, social_accounts
+    if error:
+        return HTMLResponse(f"<h3>Google Drive authorization failed: {escape(error)}</h3>", status_code=400)
+    uid = await social_accounts.pop_oauth_state(state)
+    if not uid:
+        return HTMLResponse("<h3>This Drive connection link expired. Start again from Settings → Integrations.</h3>",
+                            status_code=400)
+    base = (os.environ.get("PUBLIC_BASE_URL") or os.environ.get("REACT_APP_BACKEND_URL") or "").rstrip("/")
+    try:
+        app = social_accounts.app_of(await social_accounts.load(uid))
+        refresh = await asyncio.to_thread(
+            social.drive_exchange_code, code, f"{base}/api/oauth/drive/callback", app)
+        await social_accounts.save_drive(uid, refresh)
+        return RedirectResponse("/settings?drive=connected", status_code=303)
+    except Exception as exc:
+        return HTMLResponse(f"<h3>Google Drive connect failed: {escape(str(exc)[:300])}</h3>", status_code=400)
 
 
 @router.get("/router-status")

@@ -13,7 +13,7 @@ from models import utcnow
 from services import agents, captions, media, render_opts, scene_direction, shots
 from services.catalog import CLIP_ENGINES
 from services.ocr import MEDIA_ROOT
-from services.limits import MAX_SCENES, MAX_SECONDS
+from services.limits import MAX_SCENES, render_chunks, story_limits
 
 
 def _add_cost(cost: dict, kind: str, amount: float):
@@ -60,8 +60,12 @@ async def _source_text(story):
     book = await db.books.find_one({"_id": story["book_id"]}) if story.get("book_id") else None
     if story.get("policy", {}).get("summary"):
         return story["policy"]["summary"]
+    if book and story.get("source_text"):
+        return story["source_text"]  # the story's own pages (tasks.run_segment_job), not the book's opening pages
     if book and book.get("pages"):
-        return "\n".join(p["text"] for p in book["pages"] if p.get("text"))
+        a, b = int(story.get("page_start") or 0), int(story.get("page_end") or 0)
+        own = [p["text"] for p in book["pages"] if p.get("text") and a and a <= p.get("page", 0) <= max(a, b) + 1]
+        return "\n".join(own or [p["text"] for p in book["pages"] if p.get("text")])
     return story.get("conflict", "") + " " + story.get("climax", "") + " " + story.get("moral", "")
 
 
@@ -216,6 +220,18 @@ async def _narrator(story: dict) -> str:
     return choice
 
 
+async def _voice_cast(story: dict, channel: dict):
+    """The video's narrator + character voices (channel.narrator_rotation, owner 2026-11-21) — None on channels
+    without a rotation (they keep their single channel voice)."""
+    from services import voice_cast
+    if not voice_cast.enabled(channel) or (story.get("mode") or "") == "stitch":
+        return None
+    m = story.get("media") or {}
+    if not m.get("voice_cast") and any((MEDIA_ROOT / "audio" / story["_id"]).glob("[0-9][0-9].mp3")):
+        return None  # narrated before the rotation existed: its remaining scenes keep that voice (one voice per video)
+    return await voice_cast.ensure(story, channel)
+
+
 def _voice_kwargs(ctx, chunk) -> dict:
     channel, opts = ctx["channel"], ctx["opts"]
     # a scene may carry its own voice (a character's line in a supplied screenplay: "edge:hi-IN-MadhurNeural@pitch=-12Hz,rate=-8%")
@@ -259,6 +275,9 @@ def _audio_ok(p) -> bool:
 async def _synthesize(ctx, chunk, aud: Path) -> float:
     """TTS + narration QC: Whisper must hear the script (services/voice_qc); one re-voice with another engine if not."""
     from services import voice_qc
+    if ctx.get("cast"):  # a channel with a narrator rotation: the video's voice cast (services/voice_cast)
+        from services import voice_cast
+        return await voice_cast.synthesize(ctx, chunk, aud)
     kw = _voice_kwargs(ctx, chunk)
     text, voice, speed = chunk.get("voiceover", ""), kw.pop("voice"), kw.pop("speed")
     dur = await media.synthesize_voice(text, voice, speed, aud, **kw)
@@ -372,6 +391,15 @@ async def _ai_frame(ctx, i, chunk, frame):
                 return {"provider": "studio_repair_scene"}
             except Exception as e:
                 print(f"[pipeline] single-scene redraw of {i + 1} failed, studio batch instead: {str(e)[:160]}", flush=True)
+    if (ctx["story"].get("script") or {}).get("history"):
+        from services import history_render
+        prompt = history_render.painting_prompt(ctx, chunk)
+        res = await router.image(prompt, frame, ref_image=ctx["char_path"], session=f"frame-{aid}-{i}",
+                                 query_hint=chunk.get("visual") or "", require_reference=bool(ctx["char_path"]),
+                                 quality_required=True, segment_index=i)
+        if res.get("provider") not in ("procedural",):
+            await _save_cost(aid, "image", media.IMAGE_PRICE)
+        return res
     res = await router.image(
         f"STRICT CONTINUITY LOCK — copy every visible recurring character from the attached reference image and this bible exactly: {ctx['anchor']} "
         f"ART DIRECTION LOCK: {ctx['style']}. "
@@ -439,6 +467,10 @@ async def _render_segment(ctx, i, chunk, audio_urls, frame_urls, sem, setp, job_
         async def _image():
             if frame.exists() or ctx["mode"] == "stock":  # stock scenes are picked once the narration length is known
                 return None
+            if chunk.get("scene_kind") in ("map", "photo"):  # Ages of India: an accurate map / a real photograph
+                from services import history_render
+                if await history_render.frame(ctx, i, chunk, frame):
+                    return {"provider": f"history_{chunk['scene_kind']}"}
             return await _ai_frame(ctx, i, chunk, frame)
 
         adur, _img_res = await asyncio.gather(_voice(), _image())
@@ -448,7 +480,14 @@ async def _render_segment(ctx, i, chunk, audio_urls, frame_urls, sem, setp, job_
             if not await pexels.fetch_photo(chunk.get("video_prompt") or chunk.get("visual") or "", frame):
                 await _ai_frame(ctx, i, chunk, frame)
 
-        if ctx["mode"] != "stock":
+        if ctx["mode"] != "stock" and chunk.get("scene_kind") in ("map", "photo") and frame.exists() \
+                and not chunk.get("history_fallback"):
+            # a drawn map / a licensed photograph has no story characters to check (tourists in a temple photo are
+            # not "extra figures")
+            ctx["frame_qc"][str(i)] = {"ok": True, "issues": [], "advisory": [], "attempts": 0,
+                                       "actions": [f"{chunk['scene_kind']} scene — no character check"]}
+            await db.stories.update_one({"_id": aid}, {"$set": {f"media.frame_qc.{i}": ctx["frame_qc"][str(i)]}})
+        elif ctx["mode"] != "stock":
             async def _qc_note(_p, text):
                 await set_story_async(aid, stage=text)
             ctx["frame_qc"][str(i)] = await frame_gate(ctx, i, chunk, frame, setp=_qc_note)
@@ -466,7 +505,9 @@ async def _render_segment(ctx, i, chunk, audio_urls, frame_urls, sem, setp, job_
         cap = await _caption(ctx, i, chunk.get("voiceover", ""), aud, dur + silence_pad, offset=silence_pad)
         rate_mult = {"climax": 1.7, "action": 1.4, "twist": 1.2, "hook": 1.15}.get(chunk.get("beat"), 1.0)
         hook_card = None
-        if i == 0:
+        # the hook card repeated scene 1's narration in a top band while the captions showed the same words below
+        # (owner review 2026-11-21: two text bands, the top one cut off) — only on a channel that asks for it
+        if i == 0 and ctx["channel"].get("hook_card"):
             hook_card = await asyncio.to_thread(
                 media.render_hook_card, chunks[0].get("voiceover", ""),
                 MEDIA_ROOT / "tmp" / f"{aid}-hook.png")
@@ -535,6 +576,9 @@ def clip_plan(story: dict, chunks: list) -> list:
     n = len(chunks)
     chosen = [i for i in (story.get("clip_scenes") or []) if isinstance(i, int) and 0 <= i < n]
     driven = [i for i in range(n) if chunks[i].get("motion_ref")]  # a motion reference always animates its scene
+    if (story.get("script") or {}).get("history"):
+        selected = chosen or [i for i, chunk in enumerate(chunks) if chunk.get("animate")]
+        return sorted(i for i in set(selected + driven) if chunks[i].get("scene_kind") == "painting")
     if chosen:  # the owner picked exactly which scenes to animate
         return sorted(set(chosen) | set(driven))
     if (story.get("clip_coverage") or "mix") == "full":
@@ -561,7 +605,7 @@ def clip_plan(story: dict, chunks: list) -> list:
 
 async def pending_clip_scenes(story: dict) -> list:
     """Planned clip scenes that a render would actually animate (no cached segment clip, or settings changed)."""
-    chunks = ((story.get("script") or {}).get("chunks") or [])[:MAX_SCENES]
+    chunks = render_chunks(story)
     plan = clip_plan(story, chunks)
     if not plan:
         return []
@@ -1209,6 +1253,8 @@ async def animate_segment(story: dict, seg: dict, style: str, job_id: str = "", 
 
     aid, i, chunk = story["_id"], seg["index"], seg["chunk"]
     engine = clip_engine(story)
+    if i in (story.get("media") or {}).get("paid_scene_indices", []):
+        engine = "studio"
     if engine == "cloud" and story.get("autopilot"):
         from services import cloud_budget, cloud_video
         est = cloud_video.seconds_for(story.get("clip_cloud_model") or "", seg["dur"]) * \
@@ -1497,7 +1543,10 @@ async def _tagline_clip(story, channel, opts, aid) -> Path | None:
     if not text or text == "-":
         return None
     spoken = _re.sub(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F]", "", text).strip()
-    key = hashlib.sha256(f"{text}|{opts.get('voice_spec')}|{media.canvas()}".encode()).hexdigest()[:10]
+    # the card also shows where the katha is from (owner 2026-12-04: "mention skandha and adhyay"), not spoken
+    from services import book_source
+    source = book_source.viewer_label(story.get("source_ref") if isinstance(story.get("source_ref"), dict) else {})
+    key = hashlib.sha256(f"{text}|{source}|{opts.get('voice_spec')}|{media.canvas()}".encode()).hexdigest()[:10]
     clip = MEDIA_ROOT / "tmp" / f"{aid}-tagline-{key}.mp4"
     if clip.exists():
         await db.stories.update_one({"_id": aid}, {"$set": {"media.outro_sec": round(media.ffprobe_duration(clip) + 3.2, 1),
@@ -1509,7 +1558,7 @@ async def _tagline_clip(story, channel, opts, aid) -> Path | None:
                          direction="devotional emotion, slow pace", expressive=True,
                          speed=min(1.0, float(channel.get("voice_speed", 1.0))))
         png = MEDIA_ROOT / "tmp" / f"{aid}-tagline-{key}.png"
-        await asyncio.to_thread(media.render_tagline_card, text, png)
+        await asyncio.to_thread(media.render_tagline_card, text, png, source)
         await media.make_voiced_card_clip(png, audio, clip)
         # the final gate skips the designed ending (tagline + end card) when looking for frozen pictures / silence
         await db.stories.update_one({"_id": aid}, {"$set": {"media.outro_sec": round(media.ffprobe_duration(clip) + 3.2, 1),
@@ -1588,13 +1637,44 @@ async def _metadata_pass(story, channel):
                 "note": "auto-metadata unavailable (API quota) — rerun later"}
 
 
+THUMB_EMOTIONS = {"fear", "anger", "rage", "shock", "surprise", "terror", "grief", "sorrow", "awe", "tension", "arrogance",
+                  "determination", "mystery", "fury", "despair", "horror", "defiance", "devotion", "suspense"}
+
+
+def thumb_scene(story: dict) -> int:
+    """Scene whose still makes the best thumbnail: a close shot of the main character at a strong emotion on a key
+    beat, among stills that passed character QC. Wide / crowd shots read as noise at thumbnail size."""
+    chunks = (story.get("script") or {}).get("chunks") or []
+    qc = (story.get("media") or {}).get("frame_qc") or {}
+    main = ((story.get("characters") or [{}])[0] or {}).get("id")
+    frames = MEDIA_ROOT / "frames" / str(story.get("_id"))
+    best, best_score = 0, None
+    for i, c in enumerate(chunks):
+        if c.get("excluded") or (qc.get(str(i)) or {}).get("ok") is False or not (frames / f"{i:02d}.png").exists():
+            continue
+        shot = str(c.get("image_prompt") or c.get("visual") or "").lower()[:40]
+        score = (3 if "close-up" in shot or "close up" in shot else 1 if "medium" in shot else -2 if "wide" in shot else 0)
+        score += 2 if str(c.get("emotion") or "").lower() in THUMB_EMOTIONS else 0
+        score += 2 if str(c.get("beat") or "").lower() in ("climax", "twist", "hook") else 0
+        score += 1 if main and main in (c.get("cast") or []) else 0
+        score -= 2 if c.get("crowd") else 0
+        score -= 1 if len(c.get("cast") or []) > 2 else 0
+        if best_score is None or score > best_score:
+            best, best_score = i, score
+    return best
+
+
 async def _thumbnail(story, channel, ctx, meta, char_path):
     from services import router
 
     aid = ctx["story_id"]
     main_char = (story.get("characters") or [{}])[0]
-    # reuse the hook slide as thumbnail art — zero extra image-API calls (this was the slow tail)
-    thumb_art = MEDIA_ROOT / "frames" / aid / "00.png"
+    # the most striking still of the video as thumbnail art — zero extra image calls (owner 2026-11-21: a stiff
+    # standing figure from scene 1 got no clicks; the Krishna video's close-up face did)
+    fresh = await _load_story(aid) or story  # this render's character-QC results
+    thumb_art = MEDIA_ROOT / "frames" / aid / f"{thumb_scene({**story, 'media': fresh.get('media') or {}}):02d}.png"
+    if not thumb_art.exists():
+        thumb_art = MEDIA_ROOT / "frames" / aid / "00.png"
     if not thumb_art.exists():
         thumb_art = MEDIA_ROOT / "tmp" / f"{aid}-thumb-raw.png"
         result = await router.image(
@@ -1629,10 +1709,9 @@ async def produce_video(story_id: str, setp, job_id=""):
     async def set_story(**kw):
         await set_story_async(story_id, **kw)
 
-    chunks = (story.get("script") or {}).get("chunks") or []
+    chunks = render_chunks(story)
     if not chunks:
         raise RuntimeError("story has no script — generate the script first")
-    chunks = chunks[:MAX_SCENES]
 
     consistency_sheet = story.get("character_sheet") or {}
     if consistency_sheet.get("visuals_stale"):
@@ -1649,7 +1728,8 @@ async def produce_video(story_id: str, setp, job_id=""):
         editor = (story.get("script") or {}).get("editor") or {}
         await setp(2, "Using supplied dialogue and visuals verbatim")
         await set_story(stage="Supplied script locked")
-        if ((story.get("script") or {}).get("flow") or {}).get("version") != agents.FLOW_EVENTS_VERSION:
+        if ((story.get("script") or {}).get("flow") or {}).get("version") != agents.FLOW_EVENTS_VERSION \
+                and not (story.get("script") or {}).get("history"):  # history: checked against its facts sheet instead
             # a supplied/locked script is never rewritten, but its storyline result and virality must come from the
             # current checker: Yayati carried a v1 result (a moral counted as an event, capped 55) that would have
             # blocked the finished video at the final gate (2026-10-26)
@@ -1680,25 +1760,27 @@ async def produce_video(story_id: str, setp, job_id=""):
             _fact_gate(story, editor)
         await _story_gate(story_id, story, set_story, setp)
         await _viral_tune(story_id, story, channel, set_story, setp)
-        chunks = story["script"]["chunks"]
         if story["script"].get("editor", {}).get("factual_ok") is not False:
             story["script"]["editor"]["approved_hash"] = _script_hash(story)
             await set_story(script=story["script"])
-    chunks = chunks[:MAX_SCENES]
+    chunks = render_chunks(story)
     chunks = await _native_narration(story_id, story, channel, chunks, setp)
 
     # cast must match what each shot's text shows, before any still is drawn (covers scripts written earlier); a
     # render that already has stills keeps the casts they were drawn and checked against
     has_stills = any((MEDIA_ROOT / "frames" / story_id).glob("[0-9][0-9].png"))
-    if not has_stills:
+    if not has_stills and not (story.get("script") or {}).get("history"):
         # a shot cut mid-sentence by the old multi-shot splitter is joined back before anything is drawn or voiced:
         # the final gate blocked such videos for "unfinished sentences" after the whole render (2026-11-11)
         from services import multishot
         n = multishot.rejoin_fragments(story["script"]["chunks"])
         if n:
-            chunks = story["script"]["chunks"][:MAX_SCENES]
+            chunks = render_chunks(story)
             await set_story(script=story["script"])
             print(f"[pipeline] {story_id}: {n} mid-sentence shot cut(s) joined back before drawing", flush=True)
+    from services import production_images
+    paid_production = (not has_stills and mode in {"clip", "slide"} and not story.get("source_story_id")
+                       and production_images.enabled())
     fixed = [] if has_stills else scene_direction.reconcile_cast(story, chunks)
     if fixed:
         print(f"[pipeline] cast reconciled with the shot text for {story_id}: shots {fixed}", flush=True)
@@ -1707,7 +1789,9 @@ async def produce_video(story_id: str, setp, job_id=""):
 
     # one frozen moment per still, fitting its framing (calibration 2026-10-23: 47 % of first-pass stills were
     # collages / duplicates / extra people because clip-style shot text was drawn all at once) — services/frame_text.py
-    if not has_stills and os.environ.get("FRAME_TEXT", "1") == "1":
+    # history scripts are written as one frozen moment per painting already (services/history_script) — the local
+    # rewrite would cost hours of CPU and could change checked text (Ages of India pilot, 2026-11-22)
+    if not has_stills and os.environ.get("FRAME_TEXT", "1") == "1" and not (story.get("script") or {}).get("history"):
         from services import frame_text
         await setp(None, "Writing one still-image moment per scene")
         done = await frame_text.apply(story, chunks)
@@ -1768,6 +1852,10 @@ async def produce_video(story_id: str, setp, job_id=""):
             print(f"[pipeline] cast built for {story_id}: {built}", flush=True)
             return built
 
+        paid_portraits = {}
+        if paid_production:
+            await _cast_note("Checking reference portraits before scene production")
+            paid_portraits = await production_images.portraits(story, chunks, render_opts.art_style(story, channel), _cast_note)
         built = await _build_cast()
         # render contract before any scene is drawn (owner 2026-10-28): a part of the cast that failed, a stage that was
         # never drawn, a cast id the stills request cannot resolve, a woman's portrait with a beard → ONE repair (the
@@ -1783,6 +1871,8 @@ async def produce_video(story_id: str, setp, job_id=""):
             problems = preflight.check(story, chunks, channel, report=built) + await portrait_qc.problems(story, chunks)
         if problems:
             raise StoryHeld(problems)
+        if paid_portraits:
+            await production_images.save_verified_portraits(story, paid_portraits)
         # script ↔ visual consistency on the text, before anything is drawn (owner 2026-10-26): contradictory hair
         # colours in a scene's visual are corrected for the age the character has there; the rest is reported
         from services import script_consistency
@@ -1822,15 +1912,19 @@ async def produce_video(story_id: str, setp, job_id=""):
         f"{c.get('name')}: {c.get('description')}" for c in story.get("characters", []))
     style = render_opts.art_style(story, channel)
     # stock mode uses real footage, so there is no character sheet to keep generated stills consistent with
+    if paid_production:
+        await _cast_note("Generating difficult scene stills with Gemini")
+        await production_images.scenes(story, chunks, style, opts["aspect"], MEDIA_ROOT, _cast_note)
     char_path = None if mode == "stock" else await _character_sheet(story_id, story, mode, anchor, style)
 
     plan = clip_plan(story, chunks)
+    _, max_seconds = story_limits(story)
     ctx = {"story_id": story_id, "story": story, "channel": channel, "chunks": chunks,
            "mode": mode, "style": style, "anchor": anchor, "char_path": char_path, "opts": opts,
            "editor": editor, "clip_plan": set(plan), "deferred": [], "seg_span": 22 if plan else 50,
-           "narrator": await _narrator(story),
+           "narrator": await _narrator(story), "cast": await _voice_cast(story, channel),
            "stock_picks": dict((story.get("media") or {}).get("stock") or {}), "stock_used": set(), "frame_qc": {},
-           "seg_budget": max(4.0, (max(30, min(MAX_SECONDS, int(story.get("target_seconds") or 90))) - 3.2)
+           "seg_budget": max(4.0, (max(30, min(max_seconds, int(story.get("target_seconds") or 90))) - 3.2)
                              / max(len(chunks), 1))}
     if mode == "stock":
         from services import stock
@@ -1847,13 +1941,25 @@ async def produce_video(story_id: str, setp, job_id=""):
 
     if plan:
         await db.stories.update_one({"_id": story_id}, {"$set": {"media.clip_plan": plan}})
+    if ctx.get("cast"):
+        from services import voice_cast
+        await voice_cast.prepare(ctx, setp)
     audio_urls, frame_urls = await _render_all_segments(ctx, setp, job_id)
     await _render_clips(ctx, setp, job_id)
+    if (story.get("script") or {}).get("history"):  # name cards, place/date stamps, photo credits, title card
+        from services import history_render
+        await history_render.overlays(ctx)
     main, mixed, final = await _assemble_video(ctx, setp)
 
     await setp(72, "QA & metadata")
     await set_story(stage="QA & metadata")
     qa, meta = await asyncio.gather(_qa_pass(story, channel), _metadata_pass(story, channel))
+    if (story.get("script") or {}).get("history") and isinstance(meta, dict):
+        try:  # Ages of India: chapters, the books used, photo credits (services/history_meta)
+            from services import history_meta
+            meta["description"] = await history_meta.description(await _load_story(story_id), meta)
+        except Exception as e:
+            print(f"[pipeline] history description kept plain: {str(e)[:160]}", flush=True)
 
     picked = (story.get("metadata") or {}).get("thumbnail_text")
     if isinstance(meta, dict) and picked and (story.get("variants") or {}).get("applied_thumbnail") is not None:
@@ -1903,7 +2009,9 @@ async def produce_video(story_id: str, setp, job_id=""):
 
     # dotted keys: clip_report / clip_plan written during the render must survive
     await set_story(**{
-        "status": final_status, "stage": final_stage,
+        "status": "needs_rework" if hard_fail else "rendering", "stage": "Verifying final video",
+        "media.final_stale": False, "media.content_block": hard_fail,
+        "media.paid_repair_id": f"{story_id}/{utcnow().isoformat()}",
         "character_sheet": {**(story.get("character_sheet") or {}), "visuals_stale": False},
         "qa": qa if isinstance(qa, dict) else {},
         "metadata": meta if isinstance(meta, dict) else {},
@@ -1935,7 +2043,7 @@ async def _segment_ctx(story, channel, chunks) -> dict:
     picks = dict((story.get("media") or {}).get("stock") or {})
     return {"story_id": story["_id"], "story": story, "channel": channel, "chunks": chunks, "opts": opts,
             "mode": story.get("mode") or "slide", "editor": {}, "clip_plan": set(clip_plan(story, chunks)),
-            "narrator": await _narrator(story),
+            "narrator": await _narrator(story), "cast": await _voice_cast(story, channel),
             "style": render_opts.art_style(story, channel),
             "anchor": (story.get("character_sheet") or {}).get("anchor", ""),
             "char_path": char_path if char_path.exists() else None,
@@ -1946,7 +2054,7 @@ REGEN_KINDS = {"script", "voice", "visual", "all", "motion", "edit"}
 
 
 async def regenerate_segment(story_id: str, index: int, setp, kind: str = "all", notes: str = "", payload: dict = None,
-                             gate: bool = True, fresh: bool = False):
+                             gate: bool = True, fresh: bool = False, assemble: bool = True, recovery_take=None):
     """Re-make one scene. kinds: script | voice | visual | all, and the director's
       motion — keep the approved still, re-animate it (notes = optional motion direction; always a NEW take)
       edit   — image edit of the approved still (payload op: edit | background | relight | inpaint), then character QC and
@@ -1977,12 +2085,12 @@ async def regenerate_segment(story_id: str, index: int, setp, kind: str = "all",
         story["script"]["chunks"] = chunks
         await _save_cost(story_id, "llm", cost)
         await set_story_async(
-            story_id, script=story["script"],
-            status="in_review" if had_video else "script_ready",
+            story_id, **{"media.final_stale": True, "media.quality": {}}, script=story["script"],
+            status="edits_requested" if had_video else "script_ready",
             stage=f"Script updated · segment {index + 1} ready to render")
         return
 
-    await set_story_async(story_id, stage=f"Regenerating segment {index + 1}", status="rendering")
+    await set_story_async(story_id, **{"media.final_stale": True}, stage=f"Regenerating segment {index + 1}", status="rendering")
     await setp(10, f"Segment {index + 1}")
     ctx = await _segment_ctx(story, channel, chunks)
     mode = ctx["mode"]
@@ -2064,38 +2172,51 @@ async def regenerate_segment(story_id: str, index: int, setp, kind: str = "all",
     if kind in {"motion", "edit"}:
         if not frame.exists():
             raise RuntimeError("this scene has no approved still yet — render the video first")
-        retake = int(((story.get("media") or {}).get("retakes") or {}).get(str(index), 0)) + 1
+        retake = recovery_take or (int(((story.get("media") or {}).get("retakes") or {}).get(str(index), 0)) + 1)
         await db.stories.update_one({"_id": story_id}, {"$set": {f"media.retakes.{index}": retake}})
     if kind == "edit":
         await _edit_frame(ctx, index, chunk, frame, payload or {}, setp)
     if mode != "stock" and kind in {"all", "visual", "edit"}:
-        gate = await frame_gate(ctx, index, chunk, frame, repair=(kind != "edit"))
-        await db.stories.update_one({"_id": story_id}, {"$set": {f"media.frame_qc.{index}": gate}})
+        frame_result = await frame_gate(ctx, index, chunk, frame, repair=(kind != "edit"))
+        await db.stories.update_one({"_id": story_id}, {"$set": {f"media.frame_qc.{index}": frame_result}})
     cap = await _caption(ctx, index, chunk.get("voiceover", ""), aud, dur)
     clip = MEDIA_ROOT / "clips" / aid / f"{index:02d}.mp4"
     if kind == "voice" and clip.exists() and mode == "clip" and index in ctx["clip_plan"]:
         # keep the animated clip, only swap narration (captions are re-timed by the next full re-render)
         tmp_clip = clip.with_suffix(".voice.mp4")
         await media.run_ffmpeg("ffmpeg", "-y", "-i", str(clip), "-i", str(aud),
-                               "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac",
-                               "-b:a", "192k", "-shortest", str(tmp_clip))
+                               "-map", "0:v", "-map", "1:a", "-vf", f"tpad=stop_mode=clone:stop_duration={adur + 0.6}",
+                               "-c:v", "libx264", "-preset", "fast", "-c:a", "aac",
+                               "-b:a", "192k", "-t", str(adur + 0.6), str(tmp_clip))
         tmp_clip.replace(clip)
+    elif kind == "edit" and (payload or {}).get("camera_only"):
+        await _render_still(ctx, index, chunk, frame, aud, cap, clip, dur)      # camera motion on the still, no GPU
+        if index in ctx["clip_plan"]:
+            await _record_clip(aid, {"index": index, "engine": "camera", "takes": 0, "status": "fallback", "qc": {},
+                                     "reason": "replacement still with camera motion (owner repair)"})
     elif index in ctx["clip_plan"] and kind in {"visual", "all", "motion", "edit"}:
         async def note(text):
             await setp(40, text)
             await set_story_async(story_id, stage=text)
-        await animate_segment(story, dict(index=index, chunk=chunk, frame=frame, aud=aud, cap=cap, clip=clip, dur=dur,
+        animation_story = story
+        if (payload or {}).get("local_animation"):
+            animation_story = {**story, "clip_engine": "studio", "media": {**story["media"], "reuse_raw": []}}
+        await animate_segment(animation_story, dict(index=index, chunk=chunk, frame=frame, aud=aud, cap=cap, clip=clip, dur=dur,
                                           voice_volume=_voice_volume, retake=retake,
                                           direction=notes if kind == "motion" else ""),
                               ctx["style"], note=note, ctx=ctx)
     else:
         await _render_still(ctx, index, chunk, frame, aud, cap, clip, dur)
 
+    if str(index) in ctx.get("frame_qc", {}):
+        await db.stories.update_one({"_id": story_id}, {"$set": {f"media.frame_qc.{index}": ctx["frame_qc"][str(index)]}})
+    if not assemble:
+        return
     await setp(70, "Re-stitching")
     final = await _restitch(story, channel, aid, chunks)
 
     await set_story_async(story_id, **{
-        "status": "in_review", "stage": "Awaiting review",
+        "status": "rendering", "stage": "Verifying corrected video", "media.final_stale": False,
         # versioned like every other rebuild: a director re-stitch kept the old URL and the browser played the cached
         # cut (Arjuna scene 33 still showed the child after the fix, 2026-10-28)
         "media.final": f"/api/media/final/{aid}.mp4?v={int(time.time())}",
@@ -2109,7 +2230,8 @@ async def regenerate_segment(story_id: str, index: int, setp, kind: str = "all",
 AUTO_REPAIR_MAX = int(os.environ.get("AUTO_REPAIR_MAX", "2"))  # round 2 escalates the strategy (auto_repair)
 
 
-async def quality_gate(story_id: str, content_block: bool = False, allow_repair: bool = True) -> dict:
+async def quality_gate(story_id: str, content_block: bool = False, allow_repair: bool = True,
+                       audit_attempt: int = 0, run_gemini: bool = False, audit_progress=None) -> dict:
     """Final in-build quality gate (services/video_qc) on the finished video. Pass → in review. Fail → one automatic
     repair of the failing scenes (AUTO_REPAIR_MAX), then the gate again; what still fails → needs_rework with reasons.
     content_block: the QA agent already failed the script content (stays needs_rework whatever the video checks say)."""
@@ -2129,12 +2251,61 @@ async def quality_gate(story_id: str, content_block: bool = False, allow_repair:
         rep = await video_qc.run(story)
     except Exception as e:
         print(f"[pipeline] quality gate unavailable: {str(e)[:200]}", flush=True)
-        return {}
+        rep = {"ok": False, "score": 0, "blocking": ["verification_error"],
+               "checks": [{"name": "verification_error", "ok": False, "blocking": True,
+                           "detail": str(e)[:200]}], "repair": {}}
     media_ = story.get("media") or {}
-    upd = {"media.quality": {**rep, "checked_at": utcnow().isoformat()}, "media.improve_wanted": False}
+    audit_cut = media_.get("final")
+    if (os.getenv("GEMINI_PAID_STILL_REPAIR") == "1" and os.getenv("GEMINI_REPAIR_ENABLED") == "1"
+            and audit_cut and not media_.get("final_stale") and story.get("mode") not in {"stock", "stitch"}):
+        from tools import free_audit
+        if not run_gemini:
+            status = "in_review" if rep["ok"] and not (content_block or media_.get("content_block")) else "needs_rework"
+            retry = {"final": audit_cut, "attempt": 0, "due_at": utcnow(), "allow_repair": allow_repair}
+            pending = {**rep, "ok": False, "final": audit_cut, "gemini_audit_status": "pending",
+                       "gemini_audit_profile": free_audit.AUDIT_PROFILE, "checked_at": utcnow().isoformat()}
+            await db.stories.update_one({"_id": story_id}, {"$set": {
+                "status": status, "stage": "Gemini audit queued", "media.quality": pending, "media.audit_retry": retry}})
+            await enqueue("audit_recheck", story_id, "Audit the current final video with Gemini",
+                          payload={"final": audit_cut, "attempt": 0})
+            return pending
+        try:
+            async with asyncio.timeout(600):
+                options = {"progress": audit_progress} if audit_progress else {}
+                await free_audit.check_final(story, rep, MEDIA_ROOT / "final" / f"{story_id}.mp4", **options)
+        except Exception as exc:
+            rep["gemini_audit_status"] = "unavailable"
+            rep["gemini_audit_reason"] = str(exc) if str(exc).startswith("Drive ") else type(exc).__name__
+            print(f"[quality gate] free audit unavailable ({type(exc).__name__}); using local checks", flush=True)
+        rep["gemini_audit_profile"] = free_audit.AUDIT_PROFILE
+    content_block = content_block or bool(media_.get("content_block"))
+    if content_block or media_.get("final_stale"):
+        reason = "content_review" if content_block else "stale_final"
+        rep["ok"] = False
+        rep.setdefault("blocking", []).append(reason)
+        rep.setdefault("checks", []).append({"name": reason, "ok": False, "blocking": True, "detail": "Correct and rebuild before approval"})
+    upd = {"media.quality": {**rep, "final": media_.get("final"), "checked_at": utcnow().isoformat()}, "media.improve_wanted": False}
+    if rep.get("gemini_audit_status") == "unavailable" and audit_attempt < 2 and not media_.get("final_stale"):
+        from datetime import timedelta
+        upd["media.audit_retry"] = {"final": media_.get("final"), "attempt": audit_attempt + 1,
+                                    "due_at": utcnow() + timedelta(minutes=20 * (audit_attempt + 1)),
+                                    "allow_repair": allow_repair}
+    else:
+        upd["media.audit_retry"] = None
+    if rep.get("gemini_audit_status") == "unavailable" and rep["ok"]:
+        # Missing evidence cannot certify the cut. Infrastructure failures do not trigger visual repairs.
+        rep["ok"] = False
+        rep.setdefault("blocking", []).append("gemini_audit")
+        reason = rep.get("gemini_audit_reason") or "No verdict"
+        stage = "retry scheduled" if upd.get("media.audit_retry") else "needs attention"
+        upd.update(status="in_review", stage=f"Local QC {rep['score']}/100 · Gemini audit incomplete ({reason}) · {stage}")
+        upd["media.quality"].update(ok=False, blocking=rep["blocking"])
+        await db.stories.update_one({"_id": story_id, "media.final": audit_cut,
+                                     "status": {"$nin": ["approved", "published", "rejected"]}}, {"$set": upd})
+        return rep
     repairs = int(media_.get("auto_repairs") or 0)
     if rep["ok"]:
-        if not content_block and story.get("status") in ("in_review", "needs_rework", "rendering"):
+        if not content_block and not media_.get("final_stale") and story.get("status") in ("in_review", "needs_rework", "rendering"):
             upd.update(status="in_review", stage=f"Awaiting review · quality {rep['score']}/100")
     else:
         why = "; ".join(f"{c['name']}: {c['detail']}" for c in rep["checks"] if c["blocking"] and not c["ok"])
@@ -2183,6 +2354,9 @@ async def quality_gate(story_id: str, content_block: bool = False, allow_repair:
                                 f"https://storyforge.driftquant.com/stories/{story_id}")
             except Exception:
                 pass
+    if not rep["ok"]:
+        from services.recovery import plan
+        upd["media.recovery"] = plan({**story, "media": {**media_, "quality": rep}})
     await db.stories.update_one({"_id": story_id}, {"$set": upd})
     print(f"[pipeline] quality gate {story_id}: {'PASS' if rep['ok'] else 'FAIL'} {rep['score']}/100 {rep['blocking']}", flush=True)
     try:  # every video's stage-by-stage numbers, compared with the calibrated levels (services/quality_record)
@@ -2193,9 +2367,277 @@ async def quality_gate(story_id: str, content_block: bool = False, allow_repair:
     return rep
 
 
+def _gemini_repair_scenes(story, work, edited, overlap, timed=True):
+    """The flagged visual / motion scenes Gemini reviews: their place in the final video (timed=True and every clip
+    present) and everything the checks found. Owner-edited, lip-synced and motion-transfer scenes stay local (their
+    picture or motion is directed). Untimed (out-of-date final): no timestamps — Gemini judges the stills."""
+    chunks = story["script"]["chunks"]
+    m = story.get("media") or {}
+    aid = story["_id"]
+    clips = {i: MEDIA_ROOT / "clips" / aid / f"{i:02d}.mp4" for i, chunk in enumerate(chunks) if not chunk.get("excluded")}
+    durations = {i: (media.ffprobe_duration(p) if p.is_file() else 0.0) for i, p in clips.items()} if timed else {}
+    starts = {}
+    if durations and all(durations.values()):
+        overlap = min(overlap, min(durations.values()) / 3)
+        start = 0.0
+        for i, dur in durations.items():
+            starts[i] = start
+            start += dur - overlap
+    names = {c.get("id"): c.get("name") for c in story.get("characters") or []}
+    scenes = []
+    for i, kind in work:
+        chunk = chunks[i] if i < len(chunks) else {}
+        if (kind not in {"visual", "motion"} or i in edited or i not in clips or chunk.get("lipsync")
+                or chunk.get("motion_ref") or not (MEDIA_ROOT / "frames" / aid / f"{i:02d}.png").is_file()):
+            continue
+        frame_qc = (m.get("frame_qc") or {}).get(str(i)) or {}
+        clip_qc = (m.get("clip_report") or {}).get(str(i)) or {}
+        scenes.append({
+            "scene": i + 1, **({"start_seconds": round(starts[i], 2), "end_seconds": round(starts[i] + durations[i], 2)}
+                               if i in starts else {}),
+            "fault": kind, "image_issues": frame_qc.get("issues", []), "clip_issues": frame_qc.get("clip_issues", []),
+            "clip_failure": clip_qc.get("reason", ""),
+            "cast": [names.get(x) or x for x in chunk.get("cast") or []],
+            "cast_looks": scene_direction.direction(story, chunk),
+            "still_description": chunk.get("image_prompt") or chunk.get("visual"),
+            "motion_description": chunk.get("video_prompt"), "narration": chunk.get("voiceover"),
+        })
+    return scenes
+
+
+async def _gemini_still_details(ctx, i, note):
+    from services import character_library
+
+    story, chunk = ctx["story"], ctx["chunks"][i]
+    cast = scene_direction.cast_chars(story, chunk)
+    frame = MEDIA_ROOT / "frames" / ctx["story_id"] / f"{i:02d}.png"
+    instruction = (
+        f"Edit scene {i + 1} ({ctx['style']}). Fix exactly this: {note['instruction'] or note['problem']}. "
+        f"Preserve the scene composition: {note['visual'] or chunk.get('image_prompt') or chunk.get('visual') or ''}. "
+        "Keep other faces, poses, costumes, lighting and painting style. No text, captions or logos. "
+    )
+    refs = []
+    names = character_library.keys({"name": "Vishnu", "aliases": ["Narayana", "Hari", "Narayan", "विष्णु"]})
+    if any(character_library.keys(c) & names for c in cast):
+        canonical = await db.characters.find_one({"_id": "std_vishnu"})
+        ref = character_library.portrait_for(canonical or {}, "painterly_cinematic")
+        if ref:
+            refs.append(ref)
+    for char in cast:
+        ref = (story.get("library_refs") or {}).get(char.get("id"))
+        if ref and ref not in refs and Path(ref).is_file():
+            refs.append(ref)
+    bible = " ".join(str(c.get("description") or c.get("name") or "") for c in cast)
+    # The image endpoint's budget reservation allows a limited prompt and three reference inputs.
+    instruction = (instruction + "Approved cast appearance: " + bible).encode()[:3950].decode(errors="ignore")
+    return frame, instruction, refs[:3]
+
+
+async def _apply_gemini_still(cfg, ctx, i, note, link, model, setp, candidate=None):
+    """Verify a candidate, replace the still and animate locally, restoring media on failure."""
+    from tempfile import TemporaryDirectory
+    from services import gemini_repair, vision_qc
+
+    story, aid, chunk = ctx["story"], ctx["story_id"], ctx["chunks"][i]
+    frame = MEDIA_ROOT / "frames" / aid / f"{i:02d}.png"
+    (MEDIA_ROOT / "tmp").mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix="gemini-repair-", dir=MEDIA_ROOT / "tmp") as temp:
+        cand = Path(temp) / "still.png"
+        if candidate:
+            from tools import paid_repair
+            shutil.copyfile(candidate, cand)
+            image_model = paid_repair.MODEL
+        else:
+            _, instruction, refs = await _gemini_still_details(ctx, i, note)
+            ref_args = {"refs": refs} if refs else {}
+            image_model = await gemini_repair.edit_still(cfg, frame, instruction, cand, **ref_args)
+        if not image_model or cand.read_bytes() == frame.read_bytes():
+            return False
+        qc = await vision_qc.frame_check(story, chunk, cand)
+
+        async def quiet(_):
+            pass
+
+        stage = await _stage_gate(ctx, i, chunk, cand, quiet, [], repair=False)
+        if not qc.get("ok") or not stage.get("ok"):
+            print(f"[gemini repair] scene {i + 1}: Gemini still failed QC ({'; '.join(qc.get('issues') or [])[:160]})",
+                  flush=True)
+            return False
+        backup = Path(temp) / "old.png"
+        backup.write_bytes(frame.read_bytes())
+        clip = MEDIA_ROOT / "clips" / aid / f"{i:02d}.mp4"
+        old_clip = Path(temp) / "old.mp4"
+        if clip.is_file():
+            shutil.copyfile(clip, old_clip)
+        cand.replace(frame)
+        try:
+            args = {"payload": {"local_animation": True}} if os.getenv("GEMINI_PAID_STILL_REPAIR") == "1" else {}
+            await regenerate_segment(aid, i, setp, kind="motion", notes="", gate=False, assemble=False, **args)
+        except BaseException:
+            backup.replace(frame)
+            if old_clip.exists():
+                old_clip.replace(clip)
+            raise
+        await db.stories.update_one({"_id": aid}, {"$set": {
+            f"media.frame_qc.{i}": {"ok": True, "issues": [], "advisory": qc.get("advisory", []), "attempts": 1,
+                                    "actions": [f"Gemini still edit ({image_model}) passed character QC"]},
+            f"media.gemini_repair.{i}": {**note, "drive_link": link, "review_model": model, "image_model": image_model,
+                                         "applied": "gemini_still", "at": utcnow().isoformat()}}})
+    return True
+
+
+async def _apply_gemini_text(story, i, kind, note, link, model) -> bool:
+    """Gemini's corrected description written into scene i (originals kept), so the local repair that follows draws /
+    animates from it. A still text must pass frame_text's code checks; a motion text may name only the cast."""
+    from services import frame_text
+    chunk = story["script"]["chunks"][i]
+    upd = {}
+    if kind == "visual" and note["visual"]:
+        if not frame_text.acceptable(story, chunk, note["visual"], note["crowd"]):
+            return False
+        before = {k: chunk.get(k) for k in ("image_prompt", "crowd", "frame_text", "video_prompt")}
+        frame_text._set(chunk, note["visual"], note["crowd"] or bool(frame_text.extras_named(
+            note["visual"], [c.get("name") for c in scene_direction.cast_chars(story, chunk)])))
+        upd = {f"script.chunks.{i}.{k}": chunk.get(k) for k in ("image_prompt", "crowd", "frame_text", "video_prompt",
+                                                                "video_prompt_original") if k in chunk}
+        # the ORIGINAL text is kept: a second repair round must not overwrite it with round 1's Gemini text
+        upd[f"script.chunks.{i}.before_gemini"] = {**before, **(chunk.get("before_gemini") or {})}
+    elif kind == "motion" and note["motion"]:
+        others = [x for x in scene_direction.mentioned(story, note["motion"]) if x not in (chunk.get("cast") or [])]
+        if others or len(note["motion"].split()) < 4:
+            return False
+        upd = {f"script.chunks.{i}.video_prompt": note["motion"],
+               f"script.chunks.{i}.before_gemini": {"video_prompt": chunk.get("video_prompt"),
+                                                      **(chunk.get("before_gemini") or {})}}
+        chunk["video_prompt"] = note["motion"]
+    if not upd:
+        return False
+    upd[f"media.gemini_repair.{i}"] = {**note, "drive_link": link, "review_model": model, "applied": f"{kind}_text",
+                                      "at": utcnow().isoformat()}
+    await db.stories.update_one({"_id": story["_id"]}, {"$set": upd})
+    return True
+
+
+async def _try_gemini_repairs(story, setp, work, edited):
+    """Gemini's part of an automatic repair (GEMINI_REPAIR_ENABLED=1, services/gemini_repair). Returns the scenes it
+    finished (Gemini still + local animation); every other scene goes through the existing local repair unchanged —
+    with Gemini's corrected description when it gave one. Any failure, no quota, no key → nothing changes."""
+    from job_queue import JobCancelled, is_cancelled
+    from services import gemini_repair, vision_qc
+    from services.generation import generation_context
+
+    completed = set()
+    try:
+        cfg = gemini_repair.config_for(story)
+        m = story.get("media") or {}
+        if story.get("mode") in {"stock", "stitch"} or not work:
+            return completed
+        audit_notes = {}
+        if os.getenv("GEMINI_PAID_STILL_REPAIR") == "1" and not m.get("final_stale"):
+            for issue in (m.get("quality") or {}).get("audit_issues") or []:
+                i = issue["scene"] - 1
+                if issue.get("where") not in {"still", "motion"} or i in edited:
+                    continue
+                note = audit_notes.setdefault(i, {"problem": "", "instruction": "", "visual": "", "motion": "", "crowd": False})
+                note["problem"] += " " + str(issue.get("seen", ""))[:400]
+                field = "instruction" if issue["where"] == "still" else "motion"
+                note[field] += " " + str(issue.get("fix", ""))[:500]
+        if not cfg:
+            if not audit_notes:
+                return completed
+            cfg = gemini_repair.Config(str(story.get("owner_id") or ""), 0, str(m.get("paid_repair_id") or ""))
+        if not audit_notes and not await gemini_repair.budget_left(cfg):
+            return completed
+        final = MEDIA_ROOT / "final" / f"{story['_id']}.mp4"
+        # a current final: Gemini watches the flagged segments; out of date / missing (a recovery mid-way, Yayati
+        # 2026-11-21): it reviews the scenes' current stills — every repair goes through Gemini (owner 2026-11-21)
+        fresh = bool(m.get("final")) and not m.get("final_stale") and final.is_file()
+        channel = await _load_channel(story)
+        opts = render_opts.resolve(story, channel)
+        scenes = _gemini_repair_scenes(story, work, edited, _transition(opts), timed=fresh)[:gemini_repair.MAX_SCENES]
+        if not scenes:
+            return completed
+        fresh = fresh and all("start_seconds" in s for s in scenes)
+        style = render_opts.art_style(story, channel)
+        await setp(5, "Gemini: uploading the finished video to Drive and reviewing the flagged scenes" if fresh
+                   else "Gemini: reviewing the flagged scenes' stills (the final video is out of date)")
+        notes = {s["scene"] - 1: audit_notes[s["scene"] - 1] for s in scenes if s["scene"] - 1 in audit_notes}
+        link, model = "", "free final-video audit"
+        pending = [s for s in scenes if s["scene"] - 1 not in notes]
+        if pending and cfg.daily_calls and (not notes or await gemini_repair.budget_left(cfg)):
+            link = await gemini_repair.drive_link(cfg, final) if fresh else ""
+            try:
+                stills = {s["scene"]: await asyncio.to_thread(gemini_repair.jpeg, MEDIA_ROOT / "frames" / story["_id"]
+                                                              / f"{s['scene'] - 1:02d}.png") for s in pending}
+                extra, model = await gemini_repair.review(cfg, final if fresh else None, pending, stills,
+                                                          story.get("title_english") or story.get("title") or "", style, link)
+                notes.update(extra)
+            except JobCancelled:
+                raise
+            except Exception as exc:
+                if not notes:
+                    raise
+                print(f"[gemini repair] targeted review unavailable ({type(exc).__name__}); retaining audit findings",
+                      flush=True)
+            finally:
+                if link:
+                    await gemini_repair.drive_delete(cfg, link)
+        print(f"[gemini repair] {story['_id']}: {model} reviewed scenes {[s['scene'] for s in scenes]} "
+              f"({'video segments' if fresh else 'stills only'}), fixes for {sorted(i + 1 for i in notes)}; "
+              f"drive {'yes' if link else 'no'}", flush=True)
+        kinds = dict(work)
+        ctx = {"story": story, "story_id": story["_id"], "chunks": story["script"]["chunks"], "opts": opts,
+               "style": style}
+        job_id = (generation_context.get() or {}).get("job_id")
+        paid = os.getenv("GEMINI_PAID_STILL_REPAIR") == "1"
+        candidates = {}
+        if job_id and is_cancelled(job_id):
+            raise JobCancelled()
+        if paid and vision_qc.enabled():
+            edits = []
+            for i, note in notes.items():
+                if kinds.get(i) == "visual" and (note["instruction"] or note["visual"] or note["problem"]):
+                    try:
+                        frame, instruction, refs = await _gemini_still_details(ctx, i, note)
+                        edits.append(gemini_repair.paid_edit(cfg, frame, instruction, refs))
+                    except (OSError, ValueError):
+                        continue
+            if edits:
+                await setp(5, f"Gemini: preparing {len(edits)} faulty stills for budgeted batch repair")
+                candidates = await gemini_repair.edit_stills(edits)
+        for i, note in notes.items():
+            if job_id and is_cancelled(job_id):
+                raise JobCancelled()
+            kind = kinds.get(i)
+            try:
+                if kind == "visual" and vision_qc.enabled() and (i in candidates or (not paid and (note["instruction"] or note["visual"]))):
+                    await setp(5, f"Gemini: correcting the still of scene {i + 1}")
+                    args = {"candidate": candidates[i]} if i in candidates else {}
+                    if await _apply_gemini_still(cfg, ctx, i, note, link, model, setp, **args):
+                        completed.add(i)
+                        continue
+                # no image quota / failed QC: the local redraw draws from Gemini's corrected text
+                await _apply_gemini_text(story, i, kind, note, link, model)
+            except JobCancelled:
+                raise
+            except Exception as exc:
+                print(f"[gemini repair] scene {i + 1}: local repair as before ({type(exc).__name__}: {str(exc)[:160]})",
+                      flush=True)
+    except JobCancelled:
+        raise
+    except Exception as exc:
+        print(f"[gemini repair] local repair as before ({type(exc).__name__}: {str(exc)[:200]})", flush=True)
+    return completed
+
+
 async def auto_repair(story_id: str, setp, repair: dict):
     """Re-make the scenes the quality gate failed (fresh still + animation with the scene direction, or new narration),
     then run the gate again without a further repair."""
+    from job_queue import JobCancelled
+
+    current = await _load_story(story_id)
+    valid = {i for i, c in enumerate((current.get("script") or {}).get("chunks") or []) if not c.get("excluded")}
+    repair = {k: sorted(set(v) & valid) if isinstance(v, list) else v for k, v in repair.items()}
     visual, voice = list(repair.get("visual") or []), list(repair.get("voice") or [])
     # a scene the owner edited in the director panel is final (owner 2026-10-27: "restrain from generating images from
     # scratch") — never redrawn by a repair; the gate keeps reporting it
@@ -2242,11 +2684,19 @@ async def auto_repair(story_id: str, setp, repair: dict):
     # line is completed for the picture already drawn, then re-voiced — a redrawn scene re-voices with it ("all")
     fixed = await _complete_fragments(story_id, list(repair.get("text") or []))
     work = [(i, "all" if i in fixed else "visual") for i in visual] \
-        + [(i, "voice") for i in sorted(set(voice) | (set(fixed) - set(visual)))] \
+        + [(i, "voice") for i in sorted((set(voice) | set(fixed)) - set(visual))] \
         + [(i, "motion") for i in (repair.get("motion") or []) if i not in visual]
+    gemini_done = set()
+    if os.environ.get("GEMINI_REPAIR_ENABLED") == "1" and work:
+        current = await _load_story(story_id)
+        local_only = edited | set(voice) | set(fixed)
+        gemini_done = await _try_gemini_repairs(current, setp, work, local_only)
     n = len(work)
+    failures = {}
     unchanged = {}  # scene → why: a redraw that left the old picture (2026-11-12: 11-09/11-11 repairs changed nothing for hours)
     for k, (i, kind) in enumerate(work):
+        if i in gemini_done:
+            continue
         await setp(5 + int(85 * k / max(1, n)), f"Auto-repair {k + 1}/{n}: scene {i + 1} ({kind})")
         frame = MEDIA_ROOT / "frames" / story_id / f"{i:02d}.png"
         before = hashlib.sha1(frame.read_bytes()).hexdigest() if kind in ("visual", "all") and frame.exists() else None
@@ -2255,10 +2705,13 @@ async def auto_repair(story_id: str, setp, repair: dict):
             # 240 s limit) for an edit plan; under CPU load it timed out on every failing scene of Neelkanth, Upamanyu
             # and Indra (11-09, 11-11), the FAILED decision stays cached, and no scene was redrawn. Empty notes = the
             # studio's deterministic fresh composition, which needs no model.
-            await regenerate_segment(story_id, i, setp, kind=kind, notes="", gate=False, fresh=kind in ("visual", "all"))
+            await regenerate_segment(story_id, i, setp, kind=kind, notes="", gate=False, fresh=kind in ("visual", "all"), assemble=False)
             if before and frame.exists() and hashlib.sha1(frame.read_bytes()).hexdigest() == before:
                 unchanged[i + 1] = "the redraw returned the same picture"
+        except JobCancelled:
+            raise
         except Exception as e:
+            failures[str(i + 1)] = str(e)[:160]
             print(f"[pipeline] auto-repair of scene {i + 1} failed: {str(e)[:200]}", flush=True)
             if before:
                 unchanged[i + 1] = str(e)[:160]
@@ -2273,7 +2726,15 @@ async def auto_repair(story_id: str, setp, repair: dict):
             health.telegram(msg)
         except Exception:
             pass
-    await quality_gate(story_id, allow_repair=True)   # bounded by AUTO_REPAIR_MAX rounds (media.auto_repairs)
+    if work:
+        current = await _load_story(story_id)
+        final = await _restitch(current, await _load_channel(current), story_id, current["script"]["chunks"])
+        await set_story_async(story_id, **{
+            "status": "rendering", "stage": "Verifying repaired video",
+            "media.final": f"/api/media/final/{story_id}.mp4?v={time.time_ns()}",
+            "media.final_stale": bool(failures), "media.repair_errors": failures,
+            "media.duration_sec": round(media.ffprobe_duration(final), 1)})
+    report = await quality_gate(story_id, allow_repair=True)   # bounded by AUTO_REPAIR_MAX rounds (media.auto_repairs)
 
 
 # a clause that needs its main sentence: "जब राजा ने देखा," — never closed with a full stop
@@ -2398,6 +2859,22 @@ async def _edit_frame(ctx, i, chunk, frame: Path, payload: dict, setp=None):
     from services import studio_repair
     op = str(payload.get("op") or "edit")
     text = str(payload.get("prompt") or "").strip()[:800]
+    if op == "apply":   # an already reviewed still (apply_stills). A copy, never a swap: a job re-run after an API
+        src = Path(payload["still"])                    # restart must not bring the old picture back
+        if not src.is_file():
+            raise RuntimeError(f"reviewed still missing: {src.name}")
+        if frame.read_bytes() != src.read_bytes():
+            shutil.copyfile(frame, frame.with_suffix(".prev.png"))
+            tmp = frame.with_suffix(".apply.png")
+            shutil.copyfile(src, tmp)
+            tmp.replace(frame)
+            for side in frame.parent.glob(f"{frame.name}.*.json"):
+                side.unlink(missing_ok=True)
+            sid = ctx["story"]["_id"]
+            await db.stories.update_one({"_id": sid}, {"$push": {f"media.image_edits.{i}": {
+                "op": "apply", "prompt": "reviewed replacement still", "box": None, "asset_id": "", "source": str(src),
+                "at": utcnow().isoformat(), "prev_url": f"/api/media/frames/{sid}/{i:02d}.prev.png"}}})
+        return
     if op == "undo":  # director undo: the still from before the last image edit comes back (a swap, so undo is undoable)
         from services.generation import record_event
         prev = frame.with_suffix(".prev.png")
@@ -2468,16 +2945,27 @@ async def _edit_frame(ctx, i, chunk, frame: Path, payload: dict, setp=None):
 def _included_clips(aid: str, chunks: list) -> list:
     """Segment clips in order, without the segments the owner excluded (chunk "excluded": true — owner 2026-10-25:
     a box on each segment to include / exclude it and re-compile the video)."""
-    out = []
-    for p in sorted((MEDIA_ROOT / "clips" / aid).glob("*.mp4")):
-        i = int(p.stem) if p.stem.isdigit() else -1
-        if 0 <= i < len(chunks) and (chunks[i] or {}).get("excluded"):
-            continue
-        out.append(p)
+    out = [MEDIA_ROOT / "clips" / aid / f"{i:02d}.mp4" for i, c in enumerate(chunks) if not c.get("excluded")]
+    missing = [p.name for p in out if not p.is_file()]
+    if not out or missing:
+        raise RuntimeError(f"Cannot assemble final: missing included clips {missing}" if missing else "No included scenes")
     return out
 
 
-async def recompile(story_id: str, setp):
+async def apply_stills(story_id: str, items: list, setp, *, auto_followup=False):
+    """Several reviewed replacement stills in ONE job: each scene re-made, then one stitch and one final gate
+    (2026-11-22: one job per scene re-stitched and re-gated the whole video every time, 4-7 min a scene).
+    items = [{"index", "still", "camera_only"}]; no items = only the stitch and the gate."""
+    for it in items:
+        await regenerate_segment(story_id, int(it["index"]), setp, kind="edit", gate=False, assemble=False,
+                                 payload={"op": "apply", "still": it["still"], "camera_only": bool(it.get("camera_only"))})
+    if auto_followup:
+        await recompile(story_id, setp, allow_repair=True)
+    else:
+        await recompile(story_id, setp)
+
+
+async def recompile(story_id: str, setp, *, allow_repair=False, audit_now=False):
     """Rebuild the final video from the existing segment clips (nothing is regenerated), honouring excluded segments;
     the video goes back to review and through the final gate."""
     story = await _load_story(story_id)
@@ -2500,8 +2988,10 @@ async def recompile(story_id: str, setp):
         "media.final": f"/api/media/final/{story_id}.mp4?v={int(time.time())}",   # browsers fetch the new cut
         "media.duration_sec": round(media.ffprobe_duration(final), 1), "media.recompiled_at": utcnow().isoformat(),
         "media.excluded": [i for i, c in enumerate(chunks) if (c or {}).get("excluded")],
-        "status": "in_review", "stage": "Re-compiled — awaiting review"}})
-    await quality_gate(story_id, allow_repair=False)   # changed content is re-checked; a person approves again
+        "status": "rendering", "stage": "Verifying recompiled video", "media.final_stale": False}})
+    if audit_now:
+        return await quality_gate(story_id, allow_repair=False, run_gemini=True, audit_progress=setp)
+    await quality_gate(story_id, allow_repair=allow_repair)
 
 
 async def _restitch(story, channel, aid, chunks):
@@ -2594,7 +3084,8 @@ async def prepare_script(story_id: str, setp) -> bool:
 def frames_pending(story) -> bool:
     """Scenes still without their still-image text (frame_text) and nothing drawn yet."""
     from services import frame_text
-    if os.environ.get("FRAME_TEXT", "1") != "1" or any((MEDIA_ROOT / "frames" / story["_id"]).glob("[0-9][0-9].png")):
+    if os.environ.get("FRAME_TEXT", "1") != "1" or any((MEDIA_ROOT / "frames" / story["_id"]).glob("[0-9][0-9].png")) \
+            or (story.get("script") or {}).get("history"):
         return False
     # a scene the writer could not do (frame_text_tried) keeps its original text, as inside a render — not pending, or
     # the autopilot re-queued the same prepare every 20 min (Kapila scenes 8 and 13, 2026-11-12)
@@ -2908,6 +3399,8 @@ async def improve_video(story_id: str, setp, job_id=""):
     import json as _json
 
     story = await _load_story(story_id)
+    if (story.get("script") or {}).get("owner_locked") or (story.get("script") or {}).get("imported_verbatim"):
+        raise RuntimeError("Owner-locked scripts require directed scene edits")
     attempts = story.get("improvements") or []
     if len(attempts) >= 2:
         raise RuntimeError("improvement budget exhausted (2 rounds max)")
@@ -2941,7 +3434,9 @@ async def improve_video(story_id: str, setp, job_id=""):
 
     fresh = await db.stories.find_one({"_id": story_id})
     new_score = ((fresh.get("script") or {}).get("viral_score") or {}).get("total")
-    accepted = new_score is not None and new_score > base
+    previous_blocks = set(((story.get("media") or {}).get("quality") or {}).get("blocking") or [])
+    current_blocks = set(((fresh.get("media") or {}).get("quality") or {}).get("blocking") or [])
+    accepted = current_blocks < previous_blocks or (not current_blocks - previous_blocks and new_score is not None and new_score > base)
     if not accepted:
         await set_story_async(story_id, script=prev_script, stage="Reverting — no score gain")
         # the edited scenes' narration and pictures were made from the REJECTED text: re-made from the restored one

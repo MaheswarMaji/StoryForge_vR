@@ -1,0 +1,9 @@
+[Unit]
+Description=StoryForge daily upload: the oldest owner-approved video goes to the live YouTube channel (services/daily_publish.py)
+
+[Service]
+Type=oneshot
+TimeoutStartSec=3600
+WorkingDirectory=/home/siddhesh/apps/storyforge/backend
+Environment=PATH=/home/siddhesh/studio/runtime/miniforge/envs/storyforge/bin:/home/siddhesh/studio/bin:/usr/local/bin:/usr/bin
+ExecStart=/bin/bash -c 'exec /home/siddhesh/studio/runtime/miniforge/envs/storyforge/bin/python tools/publish_tick.py >> /home/siddhesh/logs/storyforge-publish.log 2>&1'

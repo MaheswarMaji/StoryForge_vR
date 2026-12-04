@@ -10,8 +10,8 @@ import httpx
 from services.llm import parse_json
 
 BASE = "https://generativelanguage.googleapis.com/v1beta"
-TEXT_MODELS = ["gemini-3.5-flash", "gemini-3-flash-preview", "gemini-flash-latest"]
-IMAGE_MODELS = ["gemini-3.1-flash-image-preview", "gemini-2.5-flash-image"]
+TEXT_MODELS = ["gemini-3.1-flash-lite"]
+IMAGE_MODELS = ["gemini-3.1-flash-lite-image"]
 TTS_MODEL = "gemini-2.5-flash-preview-tts"
 RATE_PER_MIN = 8  # conservative free-tier budget shared by text+tts+image
 
@@ -61,7 +61,7 @@ def gemini_keys() -> list:
     out = []
     for name in ["GEMINI_API_KEY"] + [f"GEMINI_API_KEY_{n}" for n in range(2, 10)]:
         k = (_get(name) or "").strip()
-        if k and k not in out:
+        if k and k != os.getenv("GEMINI_API_KEY_Paid", "").strip() and k not in out:
             out.append(k)
     return out
 

@@ -673,7 +673,19 @@ def _stills_busy_mtime() -> float:
     return _BUSY[1]
 
 
-async def _wait_for(launch: Launch, response_path: Path, scene_id: str, config, ctx: dict):
+def _completed_scene(run_dir, scene_id, revision):
+    """The worker commits each scene before it publishes the whole-batch response."""
+    folder = run_dir / "scenes" / scene_id / revision
+    record = _read_json(folder / "job.json") or {}
+    request = record.get("request") or {}
+    path = folder / "candidate.png"
+    if (record.get("status") == "complete" and request.get("kind") == "scene"
+            and request.get("key") == scene_id and record.get("output_sha256") and path.is_file()):
+        return {"scene_id": scene_id, "status": "COMPLETE", "path": str(path),
+                "sha256": record["output_sha256"], "qc_status": record.get("qc", "NOT_RUN")}
+
+
+async def _wait_for(launch: Launch, response_path: Path, scene_id: str, config, ctx: dict, revision="r001"):
     poll, stall = max(1, config.studio_poll_seconds), config.studio_timeout_seconds
     seen, last_progress = -1, time.monotonic()
     while True:
@@ -681,7 +693,7 @@ async def _wait_for(launch: Launch, response_path: Path, scene_id: str, config, 
             from job_queue import JobCancelled
             raise JobCancelled()
         data  = _read_json(response_path)
-        found = _find_output(data, scene_id)
+        found = _find_output(data, scene_id) or _completed_scene(response_path.parent.parent, scene_id, revision)
         if found:
             return found
         fresh = bool(data)
@@ -719,6 +731,14 @@ async def _wait_for(launch: Launch, response_path: Path, scene_id: str, config, 
             if ctx.get("job_id"):  # a long queue wait is not a stuck job (health self-heal reads heartbeat_at)
                 from job_queue import now as _queue_now
                 await db.jobs.update_one({"_id": ctx["job_id"]}, {"$set": {"heartbeat_at": _queue_now()}})
+        # Waiting to acquire the shared GPU is outside the inference stall window.
+        if not launch.started.is_set() and not launch.done.is_set():
+            if time.monotonic() - last_progress > 60:
+                last_progress = time.monotonic()
+                if ctx.get("job_id"):
+                    from job_queue import now
+                    await db.jobs.update_one({"_id": ctx["job_id"]}, {"$set": {
+                        "heartbeat_at": now(), "stage": f"Studio {scene_id}: waiting for the shared GPU"}})
         if time.monotonic() - last_progress > stall:
             raise ProviderFailure(
                 f"No Studio progress for {stall}s (scene {scene_id}, stage {stage}). "
@@ -843,11 +863,23 @@ def _character_sheet_artifact(run_dir: Path, request: dict) -> dict:
 # ───────────────────────────────────── public entry point ────────────────────
 
 def _pid_alive(pid) -> bool:
+    """`pid` is a live stills supervisor / worker. os.kill(pid, 0) alone also answers for a THREAD id and for any
+    process that got a recycled number (2026-11-22: October records pointed at the idle ComfyUI's own threads, so it
+    was never released and every clip waited until POLL_TIMEOUT)."""
     try:
-        os.kill(int(pid), 0)
-        return True
+        proc = Path(f"/proc/{int(pid)}")
+        if f"\nTgid:\t{int(pid)}\n" not in (proc / "status").read_text():
+            return False        # a thread of some other process
+        return b"studio_storyforge_stills" in (proc / "cmdline").read_bytes()
     except (OSError, TypeError, ValueError):
         return False
+
+
+def _worker_alive(st: dict) -> bool:
+    """The supervisor writes COMPLETE / FAILED only after its worker has exited."""
+    if st.get("status") in ("COMPLETE", "FAILED"):
+        return False
+    return any(_pid_alive(st.get(k)) for k in ("worker_pid", "supervisor_pid") if st.get(k))
 
 
 def any_stills_alive() -> bool:
@@ -856,7 +888,7 @@ def any_stills_alive() -> bool:
     stills ComfyUI as "idle" and failed the render with Connection refused)."""
     for jf in (paths()[0] / "projects").glob("storyforge_*/stills_v*/run_*/jobs/*.json"):
         st = _read_json(jf) or {}
-        if any(_pid_alive(st.get(k)) for k in ("worker_pid", "supervisor_pid") if st.get(k)):
+        if _worker_alive(st):
             return True
     return False
 
@@ -865,7 +897,7 @@ def stills_alive(story_id: str) -> bool:
     """A stills worker of this story is still running (it may be drawing the remaining scenes of a failed render)."""
     for jf in (paths()[0] / "projects").glob(f"storyforge_{_safe_id(story_id)}*/stills_v*/run_*/jobs/*.json"):
         st = _read_json(jf) or {}
-        if any(_pid_alive(st.get(k)) for k in ("worker_pid", "supervisor_pid") if st.get(k)):
+        if _worker_alive(st):
             return True
     return False
 
@@ -999,14 +1031,14 @@ async def generate_image(prompt, out_path, config, segment=None):
             else:
                 revision = "r001"
 
-    output = _find_output(_read_json(response_path), scene_id)
+    output = _find_output(_read_json(response_path), scene_id) or _completed_scene(run_dir, scene_id, revision)
     try:
         if output is None:
             await _record(story_id, sig, record_scene_id, segment, "running", run_dir.name, revision)
             _recover_interrupted(run_dir)
             launch = _launch(launch_key, argv, root, run_dir / "storyforge_worker.log")
             try:
-                output = await _wait_for(launch, response_path, scene_id, config, ctx)
+                output = await _wait_for(launch, response_path, scene_id, config, ctx, revision)
             except ProviderFailure as error:
                 if len(launch_key) == 4:
                     # a single-scene redraw the caller gives up on is stopped, not left running: its picture would be
@@ -1031,7 +1063,7 @@ async def generate_image(prompt, out_path, config, segment=None):
                 _recover_interrupted(run_dir, force=True)
                 _LAUNCHES.pop(launch_key, None)
                 launch = _launch(launch_key, argv, root, run_dir / "storyforge_worker.log")
-                output = await _wait_for(launch, response_path, scene_id, config, ctx)
+                output = await _wait_for(launch, response_path, scene_id, config, ctx, revision)
             except BaseException:  # the job was cancelled / anything else: a single-scene redraw stops with it
                 if len(launch_key) == 4:
                     launch.stop()

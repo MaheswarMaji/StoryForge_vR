@@ -32,8 +32,14 @@ FX = {  # bloom, rays, mist, haze, grain (strengths); rays need a bright region 
 }
 
 
-def depth_map(img: np.ndarray, cache: Path) -> np.ndarray:
-    if cache.exists():
+def cache_fresh(cache: Path, image: Path) -> bool:
+    """The depth map belongs to the picture it was computed from (2026-11-22: a replaced still was warped with the old
+    picture's map — the removed queen came back as a dark silhouette)."""
+    return cache.exists() and cache.stat().st_mtime >= Path(image).stat().st_mtime
+
+
+def depth_map(img: np.ndarray, cache: Path, image: Path) -> np.ndarray:
+    if cache_fresh(cache, image):
         d = np.load(cache).astype(np.float32)
         if d.shape == img.shape[:2]:
             return d
@@ -188,7 +194,7 @@ def main():
         raise SystemExit(f"cannot read {args.image}")
     img = fit(src, args.w, args.h)
     cache = Path(f"{args.image}.depth{args.w}x{args.h}.npy")
-    disp = depth_map(img, cache)
+    disp = depth_map(img, cache, args.image)
     if disp.shape != img.shape[:2]:
         disp = cv2.resize(disp, (img.shape[1], img.shape[0]), interpolation=cv2.INTER_LINEAR)
     render(img, disp, args.seconds, args.fps, args.camera, args.fx, args.seed, args.out)

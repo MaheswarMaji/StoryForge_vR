@@ -128,7 +128,11 @@ async def _gemini(system: str, prompt: str, images: list = None, temperature: fl
             key = gemini.gemini_key()
             used = await _requests_used()
             kid = _key_id(key)
-            models = [m for m in gemini.TEXT_MODELS if used.get(f"{kid}:{m.replace('.', '_')}", 0) < PER_MODEL_DAY]
+            # a few requests per key stay held for the Gemini repair (services/gemini_repair.script_cap, 2026-11-21:
+            # the scripts used every model of every key to 20/20 and a repair would never get one)
+            from services.gemini_repair import script_cap
+            models = [m for m in gemini.TEXT_MODELS
+                      if used.get(f"{kid}:{m.replace('.', '_')}", 0) < min(PER_MODEL_DAY, script_cap(used, kid, m))]
             if not models:  # every model of this key has had its 20 requests today (Google's free-tier unit)
                 gemini.mark_key_spent(key)
                 continue
@@ -173,6 +177,84 @@ async def _gemini(system: str, prompt: str, images: list = None, temperature: fl
             else:
                 raise RuntimeError(last)  # 5xx / per-minute limits twice on this key: not a daily-quota matter
     raise RuntimeError(last or "no Gemini key with quota left today")
+
+
+# ---------- paid key: fallback for WRITING once the free keys are used up (owner 2026-12-04: "If free quota is
+# exhausted, keep paid key as fall back") — costed from Google's token counts, recorded in
+# its own ledger and ceilings (text_ledger.json below) — the image budget in tools/paid_repair.py is never touched ----------
+PAID_TEXT_MODEL = os.environ.get("GEMINI_PAID_TEXT_MODEL", "gemini-3.1-flash-lite")
+# USD per 1M tokens — deliberately at or above list price (thinking tokens are billed as output)
+PAID_TEXT_PRICE = {"in": float(os.environ.get("GEMINI_PAID_TEXT_USD_IN", "0.30")),
+                   "out": float(os.environ.get("GEMINI_PAID_TEXT_USD_OUT", "2.50"))}
+PAID_TEXT_DAY_INR = float(os.environ.get("GEMINI_PAID_TEXT_DAY_INR", "25"))
+PAID_TEXT_MONTH_INR = float(os.environ.get("GEMINI_PAID_TEXT_MONTH_INR", "250"))
+
+
+# its OWN ledger (owner 2026-12-04: the paid key's image generation and repairs must not change): text spend never
+# touches tools/paid_repair's ledger, so the image budget, caps and allowances are exactly as before
+TEXT_LEDGER = Path(os.environ.get("GEMINI_PAID_TEXT_LEDGER",
+                                  "/home/siddhesh/apps/storyforge/storage/gemini_paid/text_ledger.json"))
+
+
+def _text_ledger(change):
+    import fcntl
+    import tempfile
+    TEXT_LEDGER.parent.mkdir(parents=True, exist_ok=True)
+    with TEXT_LEDGER.with_suffix(".lock").open("a+") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        rows = json.loads(TEXT_LEDGER.read_text()) if TEXT_LEDGER.exists() else []
+        result = change(rows)
+        with tempfile.NamedTemporaryFile(mode="w", dir=TEXT_LEDGER.parent, delete=False) as tmp:
+            json.dump(rows, tmp, indent=1)
+        os.replace(tmp.name, TEXT_LEDGER)
+        return result
+
+
+def paid_text_room() -> float:
+    """₹ the paid text fallback may still spend now (0 = off / over a ceiling)."""
+    if os.environ.get("GEMINI_PAID_TEXT_FALLBACK", "1") != "1" or not os.getenv("GEMINI_API_KEY_Paid", "").strip():
+        return 0.0
+
+    def room(rows):
+        today, mon = datetime.utcnow().strftime("%Y-%m-%d"), datetime.utcnow().strftime("%Y-%m")
+        day = sum(r["inr"] for r in rows if r.get("day") == today)
+        month = sum(r["inr"] for r in rows if r.get("month") == mon)
+        return max(0.0, min(PAID_TEXT_DAY_INR - day, PAID_TEXT_MONTH_INR - month))
+    return _text_ledger(room)
+
+
+async def _gemini_paid(system: str, prompt: str, temperature: float, session: str) -> dict:
+    import uuid
+    from tools import paid_repair as pr
+    if paid_text_room() < 2.0:
+        raise RuntimeError("paid text fallback: daily/monthly ceiling reached")
+    key = os.getenv("GEMINI_API_KEY_Paid", "").strip()
+    from services import gemini
+    body = {"system_instruction": {"parts": [{"text": system}]}, "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": {"temperature": temperature, "responseMimeType": "application/json", "maxOutputTokens": 60000}}
+    async with httpx.AsyncClient(timeout=httpx.Timeout(600, connect=30)) as c:
+        r = await c.post(f"{gemini.BASE}/models/{PAID_TEXT_MODEL}:generateContent?key={key}", json=body)
+    u = (r.json() if r.headers.get("content-type", "").startswith("application/json") else {}).get("usageMetadata") or {}
+    tin = int(u.get("promptTokenCount") or 0)
+    tout = int(u.get("candidatesTokenCount") or 0) + int(u.get("thoughtsTokenCount") or 0)
+    if r.status_code == 200 and not (tin or tout):
+        tin, tout = len(system + prompt) // 3, 8000  # no usage reported: book a safe guess
+    cost = (tin * PAID_TEXT_PRICE["in"] + tout * PAID_TEXT_PRICE["out"]) / 1e6 * pr.INR_PER_USD
+    if cost > 0:
+        _text_ledger(lambda rows: rows.append({
+            "id": uuid.uuid4().hex, "month": datetime.utcnow().strftime("%Y-%m"), "day": datetime.utcnow().strftime("%Y-%m-%d"),
+            "model": PAID_TEXT_MODEL, "what": f"text:{session}", "inr": round(cost, 4), "purpose": "text",
+            "state": "done", "story": "", "repair_id": "", "request_id": "", "tokens_in": tin, "tokens_out": tout}))
+    print(f"[director] PAID key ({PAID_TEXT_MODEL}) for {session}: {r.status_code}, {tin}+{tout} tokens, ₹{cost:.2f}",
+          flush=True)
+    if r.status_code != 200:
+        raise RuntimeError(f"paid {PAID_TEXT_MODEL}: {r.status_code} {r.text[:120]}".replace(key, "<key>"))
+    cand = (r.json().get("candidates") or [{}])[0]
+    txt = "".join(p.get("text", "") for p in (cand.get("content") or {}).get("parts") or [])
+    if not txt.strip():
+        raise RuntimeError(f"paid {PAID_TEXT_MODEL}: empty answer ({cand.get('finishReason', '?')})")
+    from services.llm import parse_json
+    return parse_json(txt)
 
 
 def _jpeg(path) -> bytes:
@@ -230,18 +312,31 @@ async def ask(prompt: str, images: list = None, schema: dict = None, system: str
     # calls"): checks (storyline labels ×6-10 per script, virality critic) and storyboard/dailies spent it first and the
     # script fell back to the local writer (Satrujit's flat dialogue). Judgements run locally, at temperature 0 as before.
     writing, check = local_session in CLOUD_SESSIONS, local_session in CHECK_SESSIONS
+    temp = 0.0 if local_session in JUDGE_SESSIONS else 0.4
     if MODE == "gemini" and (writing or check) and not images \
             and await _count_call(story=True, share=1.0 if writing else CHECK_SHARE, session=local_session):
         try:
-            return await _paced_gemini(system or SYSTEM, prompt, images,
-                                       temperature=0.0 if local_session in JUDGE_SESSIONS else 0.4)
+            return await _paced_gemini(system or SYSTEM, prompt, images, temperature=temp)
         except Exception as e:
             await _mark_exhausted(str(e))
+            if writing and _quota_gone(str(e)):
+                try:
+                    return await _gemini_paid(system or SYSTEM, prompt, temp, local_session)
+                except Exception as pe:
+                    print(f"[director] paid fallback unavailable ({str(pe)[:120]})", flush=True)
             defer = require_cloud and (not local or not _local_creative_ok(images))
             print(f"[director] gemini unavailable ({type(e).__name__}: {str(e)[:120]})"
                   + (" — deferring" if defer else " — local model"), flush=True)
             if defer:
                 raise CloudUnavailable(str(e)[:200])
+    elif MODE == "gemini" and writing and not images and paid_text_room() >= 2.0:
+        # the free day's budget is used up: writing goes to the paid key instead of waiting a day
+        try:
+            return await _gemini_paid(system or SYSTEM, prompt, temp, local_session)
+        except Exception as pe:
+            print(f"[director] paid fallback unavailable ({str(pe)[:120]})", flush=True)
+            if require_cloud and (not local or not _local_creative_ok(images)):
+                raise CloudUnavailable(str(pe)[:200])
     elif require_cloud and (not local or not _local_creative_ok(images)):
         raise CloudUnavailable("director model off or over its daily cap")
     if images:
@@ -249,6 +344,11 @@ async def ask(prompt: str, images: list = None, schema: dict = None, system: str
         return await vision_qc._ask(images, SYSTEM, prompt, schema or {"type": "object"}, max_tokens=500)
     from services.llm import ask_json
     return await ask_json(system or SYSTEM, prompt, session=local_session, reasoning=reasoning, fast=fast)
+
+
+def _quota_gone(err: str) -> bool:
+    """The free keys cannot answer today (daily quota / no key left) — not a transient error."""
+    return any(k in err for k in ("no Gemini key", "quota left today", "PerDay", "per day", "perDay", "RESOURCE_EXHAUSTED"))
 
 
 def _local_creative_ok(images) -> bool:

@@ -31,15 +31,21 @@ def _load() -> dict:
         return {}
 
 
-async def _woman_ok(path: Path) -> dict:
+async def _woman_ok(path: Path, child=False) -> dict:
     """{"ok", "why", "by"} for a woman's portrait."""
     from services import vision_qc
     try:
         r = await vision_qc._ask([path], SYSTEM, PROMPT, SCHEMA, max_tokens=120)
+        if child and type(r.get("facial_hair")) is not bool:
+            raise ValueError("missing facial hair verdict")
         if r.get("facial_hair"):
+            if child:
+                return {"ok": False, "why": "child portrait has facial hair", "by": "vision"}
             return {"ok": False, "why": "a woman drawn with a beard or moustache", "by": "vision"}
         return {"ok": True, "why": "", "by": "vision"}
     except Exception as e:  # vision model unavailable: insightface's gender estimate as the fallback
+        if child:
+            return {"ok": False, "why": "child facial hair check unavailable", "by": "unchecked"}
         from services import face_id
         try:
             g = await asyncio.to_thread(face_id.gender_age, path)
@@ -53,26 +59,30 @@ async def _woman_ok(path: Path) -> dict:
 async def problems(story: dict, chunks: list, drop: bool = False) -> list:
     """Problems with the portraits of the characters the scenes use. drop=True also removes a failed portrait from
     the story's references, so the cast builder draws that character again."""
-    from services import cast_design
+    from services import cast_design, life_stages
     used = {cid for ch in chunks if isinstance(ch, dict) for cid in (ch.get("cast") or [])}
     refs = story.get("library_refs") or {}
     cache, out, dropped = _load(), [], []
     for c in story.get("characters") or []:
         cid = c.get("id") if isinstance(c, dict) else None
         p = Path(refs.get(cid) or "") if cid else None
-        if cid not in used or not p or not p.is_file() or not cast_design._human(c) or cast_design.gender(c) != "f":
+        if cid not in used or not p or not p.is_file() or not cast_design._human(c):
             continue
-        k = _key(p)
+        age = cast_design.age(c)
+        child = (age if age is not None else life_stages.implied_age(c)) < 13
+        if not child and cast_design.gender(c) != "f":
+            continue
+        k = _key(p) + ("-child" if child else "")
         if k not in cache:
-            cache[k] = await _woman_ok(p)
+            cache[k] = await _woman_ok(p, child=True) if child else await _woman_ok(p)
             try:
-                CACHE.write_text(json.dumps(cache))
+                CACHE.write_text(json.dumps({k: v for k, v in cache.items() if v.get("by") != "unchecked"}))
             except OSError:
                 pass
         r = cache[k]
         if not r.get("ok"):
             out.append(f"portrait of {c.get('name') or cid}: {r.get('why')}")
-            if drop:
+            if drop and r.get("by") != "unchecked":
                 refs.pop(cid, None)
                 dropped.append(cid)
     if dropped:

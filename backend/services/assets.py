@@ -22,7 +22,7 @@ from services import render_opts
 
 TOOL = os.environ.get("STUDIO_ASSETS_TOOL", "studio_storyforge_assets_v002/assets.py")  # v002 = Qwen-Image-2512 (2026-10-23); v001 = FLUX klein
 BATCH = int(os.environ.get("ASSET_BATCH", "4"))  # ~4 min: a video that starts waits at most this long
-TEXT_PHASE_MAX = 3  # pipeline.produce_video progress before its first GPU job (cast portraits = 5)
+TEXT_PHASE_MAX = 4  # pipeline.produce_video progress before its first GPU job (cast portraits = 5); 4 = asset matching, an LLM call on the CPU (2026-12-04: it held the GPU idle)
 PRIORITY = 9
 STYLE_ORDER = ["painterly_cinematic", "anime_2d", "amar_chitra_katha", "watercolor_storybook", "miniature", "pattachitra"]
 ASR_PY = Path.home() / "studio/runtime/envs/asr-v001/bin/python"
@@ -328,14 +328,30 @@ async def cutout_harvested(limit: int = 6) -> int:
 
 
 async def tick() -> dict:
-    got = await ingest()
+    # the next batch is submitted BEFORE the finished one is ingested (CPU: cut-outs, look-alike checks), so the GPU draws
+    # while the CPU files the last batch (2026-12-04: ingest-first left the A2 idle 25-90 min after each 5-min batch)
+    r = await _submit_step()
+    r["ingested"] = await ingest()
     await cutout_harvested()
+    return r
+
+
+def _drawing(bid: str) -> bool:
+    """The batch's studio job is still queued / running on the GPU (not merely waiting to be ingested)."""
+    from services.studio_video import _read
+    st = str((_read(_paths()["jobs"] / f"{bid}.json") or {}).get("status") or "")
+    return st in ("queued", "running", "retry_pending")
+
+
+async def _submit_step() -> dict:
+    got = 0
     from job_queue import background_allowed
     if await paused() or not await background_allowed():
         return {"ingested": got, "submitted": None, "reason": "paused"}
     # a calibration render is a video job like any other below: in its CPU text phase the GPU is free (2026-10-26: the
     # Savitri calibration render held the library for its whole fact-check/storyline phase with the GPU at 0 %)
-    if await db.asset_batches.count_documents({"status": "submitted"}):
+    pending = [b["_id"] async for b in db.asset_batches.find({"status": "submitted"}, {"_id": 1})]
+    if any(_drawing(b) for b in pending) or len(pending) >= 2:
         return {"ingested": got, "submitted": None, "reason": "batch pending"}
     # videos first: a StoryForge render has CPU phases (QC, director, editor) between its GPU jobs — never squeeze a
     # library batch into those gaps (2026-10-21: 27 batches delayed two renders by hours). The one exception is a render
@@ -364,7 +380,10 @@ async def tick() -> dict:
     idle, why = gpu_idle()
     if not idle:
         return {"ingested": got, "submitted": None, "reason": why}
-    items = await missing(BATCH)
+    # no render running at all: nothing can be kept waiting by a longer batch (a render's first GPU job waits at most
+    # one batch), so draw more per batch
+    big = not any(j["type"] == "produce" and j["status"] == "running" for j in active)
+    items = await missing(int(os.environ.get("ASSET_BATCH_IDLE", "12")) if big else BATCH)
     if not items:
         return {"ingested": got, "submitted": None, "reason": "library complete"}
     return {"ingested": got, "submitted": await submit(items), "reason": "GPU idle"}

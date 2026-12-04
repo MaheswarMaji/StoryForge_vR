@@ -1,0 +1,7 @@
+[Unit]
+Description=StoryForge channel learning hourly (2026-11-21: the autopilot tick's detached child was killed with the oneshot's cgroup, so stats stopped)
+[Timer]
+OnCalendar=*-*-* *:17:00
+Persistent=true
+[Install]
+WantedBy=timers.target

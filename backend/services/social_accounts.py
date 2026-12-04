@@ -39,6 +39,17 @@ def app_of(doc: dict) -> dict:
     return {"yt_client_id": app.get("client_id", ""), "yt_client_secret": app.get("client_secret", "")}
 
 
+async def drive_config(user_id: str) -> dict:
+    doc = await load(user_id)
+    drive = doc.get("drive") or {}
+    return {"refresh_token": drive.get("refresh_token", ""), "app": app_of(doc)}
+
+
+async def save_drive(user_id: str, refresh_token: str):
+    await db.social_accounts.update_one({"_id": user_id}, {"$set": {
+        "drive": {"refresh_token": refresh_token, "connected_at": _now()}, "updated_at": _now()}}, upsert=True)
+
+
 async def set_youtube_app(user_id: str, client_id: str, client_secret: str = None):
     """Store an account's own Google OAuth client. Changing the client invalidates the old channel link (a refresh
     token only works with the client that issued it), so the link is cleared and must be made again."""
@@ -62,12 +73,14 @@ def public(doc: dict) -> dict:
     """Connection status without any secret values."""
     yt, ig = doc.get("youtube") or {}, doc.get("instagram") or {}
     app = doc.get("youtube_app") or {}
+    drive = doc.get("drive") or {}
     fb = doc.get("facebook") or {}
     return {
         "youtube_app": {"own_client": bool(app.get("client_id")), "client_id": app.get("client_id", ""),
                         "has_secret": bool(app.get("client_secret"))},
         "youtube": {"connected": bool(yt.get("refresh_token")), "channel_id": yt.get("channel_id", ""),
                     "title": yt.get("title", ""), "connected_at": yt.get("connected_at")},
+        "drive": {"connected": bool(drive.get("refresh_token")), "connected_at": drive.get("connected_at")},
         "facebook": {"connected": bool(fb.get("page_token") and fb.get("page_id")),
                      "page_id": fb.get("page_id", ""), "page_name": fb.get("page_name", ""),
                      "connected_at": fb.get("connected_at")},

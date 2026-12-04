@@ -50,7 +50,7 @@ def gender(c: dict) -> str:
 
 
 def age(c: dict):
-    m = re.search(r"(\d{1,3})\s*(?:years?|yrs?)[\s-]*old", str(c.get("description") or ""), re.I)
+    m = re.search(r"(\d{1,3})[\s-]*(?:years?|yrs?)[\s-]*old", str(c.get("description") or ""), re.I)  # also "5-year-old"
     return int(m.group(1)) if m else None
 
 
